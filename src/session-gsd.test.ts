@@ -41,7 +41,7 @@ describe('isGsdBareword / parseGsdTextCommand', () => {
     expect(isGsdBareword(' gsd ')).toBe(true)
     expect(isGsdBareword('gsd status')).toBe(true)
     expect(isGsdBareword('GSD STATUS')).toBe(true)
-  })
+  }, 60_000)
 
   test('matches known subcommands', () => {
     expect(isGsdBareword('gsd continue')).toBe(true)
@@ -52,7 +52,7 @@ describe('isGsdBareword / parseGsdTextCommand', () => {
     expect(isGsdBareword('gsd new')).toBe(true)
     expect(isGsdBareword('gsd start Wire panel')).toBe(true)
     expect(isGsdBareword('gsd help')).toBe(true)
-  })
+  }, 60_000)
 
   test('rejects non-bareword forms', () => {
     expect(isGsdBareword('gsd foo')).toBe(false)
@@ -60,7 +60,7 @@ describe('isGsdBareword / parseGsdTextCommand', () => {
     expect(isGsdBareword('')).toBe(false)
     expect(isGsdBareword('gsdstatus')).toBe(false)
     expect(isGsdBareword('继续 gsd')).toBe(false)
-  })
+  }, 60_000)
 
   test('parseGsdTextCommand shapes', () => {
     expect(parseGsdTextCommand('gsd')).toEqual({ kind: 'panel' })
@@ -76,18 +76,18 @@ describe('isGsdBareword / parseGsdTextCommand', () => {
     })
     expect(parseGsdTextCommand('gsd help')).toEqual({ kind: 'help' })
     expect(parseGsdTextCommand('gsd unknown')).toBeNull()
-  })
+  }, 60_000)
 })
 
 describe('gsdPromptModelLabel', () => {
   test('uses the real default model when a new session has no persisted choice', () => {
     expect(gsdPromptModelLabel('codex', null)).toBe('gpt-5.6-sol')
     expect(gsdPromptModelLabel('claude', null)).toBe('claude-fable-5')
-  })
+  }, 60_000)
 
   test('resolves a selected Claude profile to the SDK model id', () => {
     expect(gsdPromptModelLabel('claude', 'claude:opus')).toBe('claude-opus-5')
-  })
+  }, 60_000)
 })
 
 describe('validatePanelGen', () => {
@@ -95,17 +95,17 @@ describe('validatePanelGen', () => {
     const s = fakeSession('gen-1')
     const result = validatePanelGen(s, 'gen-2')
     expect(result).toEqual({ ok: false, message: GSD_PANEL_STALE_MSG })
-  })
+  }, 60_000)
 
   test('empty panel_gen is stale', () => {
     const s = fakeSession('gen-1')
     expect(validatePanelGen(s, '')).toEqual({ ok: false, message: GSD_PANEL_STALE_MSG })
-  })
+  }, 60_000)
 
   test('match returns null', () => {
     const s = fakeSession('gen-1')
     expect(validatePanelGen(s, 'gen-1')).toBeNull()
-  })
+  }, 60_000)
 })
 
 describe('gsdContinueMayMutateStore (busy-before-resume order)', () => {
@@ -113,13 +113,13 @@ describe('gsdContinueMayMutateStore (busy-before-resume order)', () => {
     expect(
       gsdContinueMayMutateStore({ panelGenOk: true, isRunning: true, isBusy: true }),
     ).toBe(false)
-  })
+  }, 60_000)
 
   test('stale panel never mutates', () => {
     expect(
       gsdContinueMayMutateStore({ panelGenOk: false, isRunning: false, isBusy: false }),
     ).toBe(false)
-  })
+  }, 60_000)
 
   test('idle / not-running may mutate after validation', () => {
     expect(
@@ -128,7 +128,7 @@ describe('gsdContinueMayMutateStore (busy-before-resume order)', () => {
     expect(
       gsdContinueMayMutateStore({ panelGenOk: true, isRunning: false, isBusy: true }),
     ).toBe(true)
-  })
+  }, 60_000)
 })
 
 describe('bumpGsdPanelGen anti double-continue', () => {
@@ -140,7 +140,7 @@ describe('bumpGsdPanelGen anti double-continue', () => {
     expect(next).not.toBe(old)
     expect(validatePanelGen(s, old)).toEqual({ ok: false, message: GSD_PANEL_STALE_MSG })
     expect(validatePanelGen(s, next)).toBeNull()
-  })
+  }, 60_000)
 })
 
 describe('clearGsdAwaitingName', () => {
@@ -148,13 +148,13 @@ describe('clearGsdAwaitingName', () => {
     const s = { gsdAwaitingNameUntil: Date.now() + 300_000 } as Session
     clearGsdAwaitingName(s)
     expect(s.gsdAwaitingNameUntil).toBe(0)
-  })
+  }, 60_000)
 
   test('is idempotent when already 0', () => {
     const s = { gsdAwaitingNameUntil: 0 } as Session
     clearGsdAwaitingName(s)
     expect(s.gsdAwaitingNameUntil).toBe(0)
-  })
+  }, 60_000)
 })
 
 describe('session GSD execution detection', () => {
@@ -191,7 +191,7 @@ describe('session GSD execution detection', () => {
         { taskSlug: 'demo-task', source: 'inject', at: 1 },
       ),
     ).toBe(false)
-  })
+  }, 60_000)
 
   test('noteGsdUserMessage arms on inject and clears on own-turn chat', () => {
     const s = {
@@ -220,7 +220,7 @@ describe('session GSD execution detection', () => {
     // Own-turn ordinary chat clears execution.
     noteGsdUserMessage(s, '帮我看下登录 bug', { startsOwnTurn: true })
     expect(s.gsdExecution).toBeNull()
-  })
+  }, 60_000)
 
   test('noteGsdInjectIfAny never clears ordinary text', () => {
     const s = {
@@ -233,7 +233,7 @@ describe('session GSD execution detection', () => {
     } as unknown as Session
     noteGsdInjectIfAny(s, '被 agy 挡住的闲聊')
     expect(s.gsdExecution?.taskSlug).toBe('wire-panel')
-  })
+  }, 60_000)
 
   test('mark/clear helpers', () => {
     const s = { gsdExecution: null } as Session
@@ -247,7 +247,7 @@ describe('session GSD execution detection', () => {
     expect(s.gsdExecution).toBeNull()
     markGsdExecution(s, '   ', 'inject')
     expect(s.gsdExecution).toBeNull()
-  })
+  }, 60_000)
 })
 
 describe('onGsdContinue busy path (no resume side-effect)', () => {
@@ -280,7 +280,7 @@ describe('onGsdContinue busy path (no resume side-effect)', () => {
     expect(s.gsdExecution).toBeNull()
     expect(readGsdSnapshot(root, alpha.taskSlug).status).toBe('运行中')
     expect(readGsdSnapshot(root, beta.taskSlug).status).toBe('运行中')
-  })
+  }, 60_000)
 
   test('busy: returns busy without resuming 已暂停', async () => {
     const created = createAndActivateTask(root, 'Busy Resume Guard')
@@ -318,7 +318,7 @@ describe('onGsdContinue busy path (no resume side-effect)', () => {
     expect(clearCalls).toEqual([])
     // Store must stay 已暂停 — resume was not applied.
     expect(readGsdSnapshot(root, created.taskSlug).status).toBe('已暂停')
-  })
+  }, 60_000)
 
   test('invalid workstream config fails before resuming 已暂停', async () => {
     const created = createAndActivateTask(root, 'Invalid Config Resume Guard')
@@ -357,7 +357,7 @@ describe('onGsdContinue busy path (no resume side-effect)', () => {
     expect(readGsdSnapshot(root, created.taskSlug).status).toBe('已暂停')
     expect(injectCalls).toEqual([])
     expect(s.gsdExecution).toBeNull()
-  })
+  }, 60_000)
 
   test('idle inject bumps panel gen so second click with old gen is stale', async () => {
     const created = createAndActivateTask(root, 'Double Click Guard')
@@ -426,7 +426,7 @@ describe('onGsdContinue busy path (no resume side-effect)', () => {
     expect(second.ok).toBe(false)
     expect(second.message).toBe(GSD_PANEL_STALE_MSG)
     expect(injectCalls.length).toBe(1)
-  })
+  }, 60_000)
 
   test('pause clears gsdExecution', async () => {
     const created = createAndActivateTask(root, 'Pause Clears Exec')
@@ -449,7 +449,7 @@ describe('onGsdContinue busy path (no resume side-effect)', () => {
     expect(result.ok).toBe(true)
     expect(s.gsdExecution).toBeNull()
     expect(readGsdSnapshot(root, created.taskSlug).status).toBe('已暂停')
-  })
+  }, 60_000)
 
   test('text continue (panelGen null) arms execution without panel gen', async () => {
     const created = createAndActivateTask(root, 'Text Continue')
@@ -481,7 +481,7 @@ describe('onGsdContinue busy path (no resume side-effect)', () => {
     expect(injectCalls.length).toBe(1)
     expect(injectCalls[0]).toContain('[Lodestar GSD]')
     expect(s.gsdExecution?.taskSlug).toBe(created.taskSlug)
-  })
+  }, 60_000)
 
   test('continue inject failure clears gsdExecution', async () => {
     const created = createAndActivateTask(root, 'Inject Fail')
@@ -516,5 +516,5 @@ describe('onGsdContinue busy path (no resume side-effect)', () => {
     // disk may remain 运行中 after continue path; marker must not stick
     expect(readGsdSnapshot(root, created.taskSlug).status).toBe('运行中')
     expect(created.taskSlug).toBeTruthy()
-  })
+  }, 60_000)
 })

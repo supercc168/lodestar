@@ -22317,7 +22317,7 @@ describe('Session with Antigravity CLI', () => {
       // session/cancel 只结束本轮：同一个进程接着用。
       expect(spawns()).toHaveLength(1)
     } finally { await session.stop('测试收尾', { announce: false }) }
-  })
+  }, 60_000)
 
   test('after hi agy is initialized but no agy conversation exists yet: the first message opens it, gets its own card and publishes the session id', async () => {
     const { session, prompts, requests, idle } = await realAgySession('agy-hi', () => ({ acp: { newSessionId: 'conv-hi', prompts: [
@@ -22338,7 +22338,7 @@ describe('Session with Antigravity CLI', () => {
       expect(session.pendingUserMessageCount).toBe(0)
       expect(boundResumes).toContainEqual([session.sessionName, 'conv-hi', 'agy'])
     } finally { await session.stop('测试收尾', { announce: false }) }
-  })
+  }, 60_000)
 
   test('a message sent while a turn runs is steered into it: agy takes it, the card switches to 📥 追加, and nothing is left unconfirmed', async () => {
     const { session, prompts, spawns, idle } = await realAgySession('agy-steer', () => ({ acp: { prompts: [
@@ -22359,7 +22359,7 @@ describe('Session with Antigravity CLI', () => {
       expect(session.pendingMidTurnMsgs).toEqual([])
       expect(spawns()).toHaveLength(1)
     } finally { await session.stop('测试收尾', { announce: false }) }
-  })
+  }, 60_000)
 
   test('a steer agy rejects is reported once as not delivered (and not resent), released, and never warned about as unconfirmed', async () => {
     const { session, prompts, idle } = await realAgySession('agy-steer-rejected', () => ({ acp: { prompts: [
@@ -22378,7 +22378,7 @@ describe('Session with Antigravity CLI', () => {
       expect(sentRawTexts.some(text => text.includes('缺少原生处理位置确认'))).toBe(false)
       expect(session.submittedSteering.size).toBe(0)
     } finally { await session.stop('测试收尾', { announce: false }) }
-  })
+  }, 60_000)
 
   test('🧠 for Antigravity is the plain share of the real context window reported by usage_update (no Codex baseline)', async () => {
     const { session, prompts, idle } = await realAgySession('agy-context', () => ({ acp: { prompts: [
@@ -22390,7 +22390,7 @@ describe('Session with Antigravity CLI', () => {
       // 100K / 1M：纯除法是 10%；扣 Codex 的 12K 基线会变成 8%。
       expect(JSON.stringify(calls)).toContain('🧠 10% · 100K/1M')
     } finally { await session.stop('测试收尾', { announce: false }) }
-  })
+  }, 60_000)
 
   test('a daemon restart restores the saved conversation with session/resume and the continuation runs in it', async () => {
     const { session, fake, prompts, requests, idle } = await realAgySession('agy-restore', () => ({ acp: { prompts: [
@@ -22408,7 +22408,7 @@ describe('Session with Antigravity CLI', () => {
       expect(prompts()[0]).toContain('[宿主重启自动续接]')
       expect(boundResumes).toContainEqual([session.sessionName, 'conv-saved', 'agy'])
     } finally { await session.stop('测试收尾', { announce: false }) }
-  })
+  }, 60_000)
 
   function agySession(name: string) {
     const session = new Session(name, 'chat_id') as any
@@ -22450,7 +22450,7 @@ describe('Session with Antigravity CLI', () => {
       expect(session.lastSessionId).toBe(ref.sessionId)
       expect(boundResumes).toContainEqual([session.sessionName, ref.sessionId, 'agy'])
     } finally { await session.stop('测试收尾', { announce: false }) }
-  })
+  }, 60_000)
 
   test('an unexpected exit tells the group the reason the CLI gave', async () => {
     const { session, proc } = agySession('agy-exit-reason')
@@ -22465,7 +22465,7 @@ describe('Session with Antigravity CLI', () => {
       .toBe(`⚠️ Antigravity 异常退出 (code=1, signal=null)：${reason}。回复任意消息将重新启动。`)
     expect(session.status).toBe('stopped')
     session.dispose()
-  })
+  }, 60_000)
 
   test('fk and bk explain that agy itself cannot fork or rewind', async () => {
     const { session } = agySession('agy-no-fork')
@@ -22482,7 +22482,7 @@ describe('Session with Antigravity CLI', () => {
       }
       expect(sentCards).toEqual([])
     } finally { session.dispose() }
-  })
+  }, 60_000)
 
   /** rs 选择卡上某一行的 panel/choice（回调只带这两个不透明 id）。 */
   function resumePick(card: any, preview: string): { panelId: string; choiceId: string } {
@@ -22544,7 +22544,7 @@ describe('Session with Antigravity CLI', () => {
       expect(JSON.stringify(calls)).toContain('接着上次的工作继续。')
       expect(spawns()).toHaveLength(1)
     } finally { await session.stop('测试收尾', { announce: false }) }
-  })
+  }, 60_000)
 
   test('rs refuses a conversation another group is bound to or running, leaving this group unchanged; its own binding is fine', async () => {
     const { session, fake, spawns, requests } = await realAgySession('agy-rs-guard', dir => ({ acp: {
@@ -22586,7 +22586,7 @@ describe('Session with Antigravity CLI', () => {
       peer.dispose()
       await session.stop('测试收尾', { announce: false })
     }
-  })
+  }, 60_000)
 
   test('rs while the Antigravity process runs keeps the restart semantics', async () => {
     const { session, proc } = agySession('agy-rs-running')
@@ -22598,7 +22598,7 @@ describe('Session with Antigravity CLI', () => {
       expect(await session.runCommand('rs', 'ou_user')).toBe(true)
       expect(resumes).toEqual([true])
     } finally { session.dispose() }
-  })
+  }, 60_000)
 
   const statusFooters = () => calls
     .filter(call => call.method === 'PUT' && call.path.endsWith('/elements/footer'))
@@ -22632,7 +22632,7 @@ describe('Session with Antigravity CLI', () => {
       expect(JSON.stringify(calls)).toContain('第二轮完成。')
       expect(spawns()).toHaveLength(1)
     } finally { await session.stop('测试收尾', { announce: false }) }
-  })
+  }, 60_000)
 
   test('a stop during cm cancels the Antigravity compaction with session/cancel and keeps the session running', async () => {
     const { session, fake, prompts, spawns, idle } = await realAgySession('agy-cm-stop', () => ({ acp: {
@@ -22653,7 +22653,7 @@ describe('Session with Antigravity CLI', () => {
       expect(session.isRunning()).toBe(true)
       expect(spawns()).toHaveLength(1)
     } finally { await session.stop('测试收尾', { announce: false }) }
-  })
+  }, 60_000)
 
   test('effort, account label and footer quota follow the Antigravity source', async () => {
     const source = {
@@ -22684,7 +22684,7 @@ describe('Session with Antigravity CLI', () => {
       expect(session.currentEffortLabel()).toBeNull()
       expect(() => session.agyEffortForSpawn()).toThrow('Antigravity 模型档位 MISS')
     } finally { session.dispose() }
-  })
+  }, 60_000)
 
   /** 一张卡的元素插入（POST），按写入顺序；每项是插入的元素 JSON。 */
   const insertedInto = (cardId: string) => calls
@@ -22737,7 +22737,7 @@ describe('Session with Antigravity CLI', () => {
       expect(sentTexts.some(text => text.includes('后台轮输出'))).toBe(false)
       expect(session.status).toBe('idle')
     } finally { session.dispose() }
-  })
+  }, 60_000)
 
   test('a real Antigravity resident command: its card closes with the command moved to the background, and agy waking up when it ends gets its own 🔁 card with its text and tool in order', async () => {
     const server = { CommandLine: 'npm run dev', WaitMsBeforeAsync: 500, IsDaemon: true, toolSummary: 'Dev server' }
@@ -22770,7 +22770,7 @@ describe('Session with Antigravity CLI', () => {
       expect(calls.some(call => call.method === 'PUT' && call.path === `/cards/${wakeCard}/elements/tool_0`)).toBe(true)
       expect(sentTexts.some(text => text.includes('后台轮输出'))).toBe(false)
     } finally { await session.stop('测试收尾', { announce: false }) }
-  })
+  }, 60_000)
 
   test('a message sent while an Antigravity wake-up card is open joins that wake-up: the reply lands on a 📥 追加 card and nothing closes early or is dropped', async () => {
     // 实测 agy 收到新 prompt 后先写完正在进行的这次唤醒（WAKE-TAIL），再回答（REPLY 稍后才到）。
@@ -22796,7 +22796,7 @@ describe('Session with Antigravity CLI', () => {
       expect(session.pendingMidTurnMsgs).toEqual([])
       expect(session.pendingUserMessageCount).toBe(0)
     } finally { await session.stop('测试收尾', { announce: false }) }
-  })
+  }, 60_000)
 
   test('the Antigravity-only open-window buffer leaves Claude and DSH scheduled wake-ups as they were: ⏰ card, nothing held back while it opens', async () => {
     for (const provider of ['claude', 'dsh'] as const) {
@@ -22819,7 +22819,7 @@ describe('Session with Antigravity CLI', () => {
         session.dispose()
       }
     }
-  })
+  }, 60_000)
 })
 
   test('GLM→DeepSeek (same provider, different token source) respawns to swap base_url/env', async () => {

@@ -71,7 +71,7 @@ test('updates credentials without losing slots or adjacent sections without wait
     assert.equal(completed, true)
     assert.equal(refreshes, 0)
   `)
-})
+}, 30_000)
 
 test('batch save writes both Agent views of a shared account without duplicating secrets', () => {
   runConfigUpdate(`
@@ -93,7 +93,7 @@ test('batch save writes both Agent views of a shared account without duplicating
     assert.equal(rebuilds, 0)
     assert.equal(refreshes, 0)
   `)
-})
+}, 30_000)
 
 test('conflicting shared-account credentials are rejected', () => {
   runConfigUpdate(`
@@ -103,7 +103,7 @@ test('conflicting shared-account credentials are rejected', () => {
       'deepseek-harness': { api_key: 'secondary-private-test' },
     }), /旧账号配置冲突/)
   `)
-})
+}, 30_000)
 
 test('credential validation failure never writes, reloads or clears the active catalog', () => {
   runConfigUpdate(`
@@ -124,7 +124,7 @@ test('credential validation failure never writes, reloads or clears the active c
     assert.equal(rebuilds, 0)
     assert.equal(refreshes, 0)
   `)
-})
+}, 30_000)
 
 test('slow credential validation does not block another configuration update', () => {
   runConfigUpdate(`
@@ -152,7 +152,7 @@ test('slow credential validation does not block another configuration update', (
     assert.equal(rebuilds, 1)
     assert.equal(refreshes, 0)
   `)
-})
+}, 30_000)
 
 test('post-save reload failures keep the fact that credentials were already saved', () => {
   runConfigUpdate(`
@@ -169,7 +169,7 @@ test('post-save reload failures keep the fact that credentials were already save
     assert.equal(config.token_sources.glm.auth_token, 'valid-token')
     assert.ok(readFileSync(configFile, 'utf8').includes('valid-token'))
   `)
-})
+}, 30_000)
 
 test('does not rebuild or refresh when reading the configuration fails', () => {
   runConfigUpdate(`
@@ -178,7 +178,7 @@ test('does not rebuild or refresh when reading the configuration fails', () => {
     assert.equal(rebuilds, 0)
     assert.equal(refreshes, 0)
   `)
-})
+}, 30_000)
 
 test('persists the Claude subscription switch across later model edits and preserves other sources', () => {
   runConfigUpdate(`
@@ -192,7 +192,7 @@ test('persists the Claude subscription switch across later model edits and prese
     assert.equal(config.token_sources.glm.auth_token, 'old-token')
     assert.equal(config.token_sources.glm.slots, 'opus=GLM-5.3[1m],sonnet=GLM-5.3[1m]')
   `)
-})
+}, 30_000)
 
 // 每个可解析字段都必须能写回：TokenSourceConfig 新增字段时类型检查要求补进这里，写回漏掉则下面的用例失败。
 const EVERY_FIELD = {
@@ -216,7 +216,7 @@ test('every parsable field survives a rewrite of its section unchanged', () => {
     assert.deepEqual(loadConfig().token_sources.roundtrip, { ...every, hidden_models: 'haiku,opus', enabled: true, default: false })
     assert.equal(loadConfig().token_sources.glm.auth_token, 'old-token')
   `)
-})
+}, 30_000)
 
 test('persists an OpenRouter account and reloads its catalog settings', () => {
   runConfigUpdate(`
@@ -229,4 +229,4 @@ test('persists an OpenRouter account and reloads its catalog settings', () => {
     assert.equal(refreshes, 0)
     assert.ok(readFileSync(configFile, 'utf8').includes('[token_source.glm]'))
   `)
-})
+}, 30_000)

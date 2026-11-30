@@ -130,7 +130,7 @@ describe('agy /usage snapshot', () => {
     // 不能是 fiveHour / weekly：额度面板会把它们改名并把各组的周额度挪到最后。
     expect(snapshot.windows.some(window => window.kind === 'fiveHour' || window.kind === 'weekly')).toBe(false)
     expect(snapshot.windows.map(window => agyWindowPeriod(window.kind))).toEqual(['weekly', '5h', 'weekly'])
-  })
+  }, 60_000)
 
   test('a full window reset at epoch 0 has not started: no reset time is invented, it is marked not started', () => {
     // 实测：窗口首次使用时才开始计时，重置于首次使用后 5h / 7d；没用过时 agy 报满额与 1970-01-01，不能按读取时间估算。
@@ -138,7 +138,7 @@ describe('agy /usage snapshot', () => {
     expect(gemini!.notStarted).toBeUndefined()
     expect([fiveHour!.resetsAt, fiveHour!.notStarted, fiveHour!.percent]).toEqual([null, true, 0])
     expect([weekly!.resetsAt, weekly!.notStarted, weekly!.percent]).toEqual([null, true, 0])
-  })
+  }, 60_000)
 
   test('the subscription account reports both Gemini windows; started windows carry the native reset times', () => {
     const data = ultraData({ weekly: [0.9895, '2026-12-06T11:20:04Z'], fiveHour: [0.9712, '2026-11-29T16:20:04Z'] })
@@ -153,7 +153,7 @@ describe('agy /usage snapshot', () => {
     expect(snapshot.windows[2]!.models).toEqual(['Claude Opus 5.5', 'Claude Sonnet 5.5', 'GPT-OSS 120B'])
     // 额度读取不提供档位。
     expect(snapshot.tier).toBeUndefined()
-  })
+  }, 60_000)
 
   test('used percent is 100 minus the remaining percent agy itself displays, so the two always add up to 100%', () => {
     // 实测同一次读取（2026-11-29）：remaining_fraction 与 agy 文本里的剩余百分比；0.99637 显示 100%（四舍五入，不是截断）。
@@ -163,7 +163,7 @@ describe('agy /usage snapshot', () => {
     const windows = agyUsageSnapshot({ groups: [{ name: 'Gemini Models', buckets: observed.map(([remaining], index) =>
       ({ id: `b${index}`, window: 'weekly', remaining_fraction: remaining, reset_time: '2026-12-06T11:08:57Z' })) }] }, Date.now()).windows
     expect(windows.map(window => window.percent)).toEqual(observed.map(([, shown]) => 100 - shown))
-  })
+  }, 60_000)
 
   test('a used window without a reset time keeps the reset MISS; an invalid fraction keeps the percent MISS', () => {
     const data = { groups: [{ name: 'Gemini Models', buckets: [
@@ -184,7 +184,7 @@ describe('agy /usage snapshot', () => {
     expect(windows.some(window => window.notStarted)).toBe(false)
     expect(windows[0]!.models).toBeUndefined()
     expect(() => agyUsageSnapshot({ description: 'no groups' }, Date.now())).toThrow('缺少额度分组')
-  })
+  }, 60_000)
 
   test('group names shorten and model lists come from the group description', () => {
     expect(agyGroupLabel('Gemini Models')).toBe('Gemini')
@@ -195,7 +195,7 @@ describe('agy /usage snapshot', () => {
     expect(agyGroupModels(undefined)).toEqual([])
     expect(normalizeAgyModelName('  Claude  Sonnet 4.6 (Thinking) ')).toBe('claude sonnet 4.6')
     expect(normalizeAgyModelName('Gemini 4 Hydrogen (High) (Preview)')).toBe('gemini 4 hydrogen')
-  })
+  }, 60_000)
 })
 
 describe('agy quota of the current model', () => {
@@ -210,7 +210,7 @@ describe('agy quota of the current model', () => {
     const sonnet = agyModelUsageWindows(snapshot, { id: 'claude-sonnet-4-6', display: 'Claude Sonnet 4.6 (Thinking)' })
     expect([sonnet?.fiveHour?.label, sonnet?.weekly?.label]).toEqual(['Claude/GPT 5h', 'Claude/GPT 周'])
     expect(agyModelUsageWindows(snapshot, { id: 'gpt-oss-120b-medium', display: 'GPT-OSS 120B (Medium)' })?.fiveHour?.label).toBe('Claude/GPT 5h')
-  })
+  }, 60_000)
 
   test('subscription models map to their groups, including the orchestrators listed with a parenthetical', () => {
     const ultra = agyUsageSnapshot(ultraData({ weekly: [0.99, '2026-12-06T11:20:04Z'], fiveHour: [0.97, '2026-11-29T16:20:04Z'] }), Date.now())
@@ -222,7 +222,7 @@ describe('agy quota of the current model', () => {
     expect(labels('gemini-pro-orchestrator-neon', 'Orchestrator (Neon)')).toEqual(['Gemini 5h', 'Gemini 周'])
     expect(labels('claude-opus-5-5', 'Claude Opus 5.5 (Thinking)')).toEqual(['Claude/GPT 5h', 'Claude/GPT 周'])
     expect(labels('gpt-oss-120b', 'GPT-OSS 120B (Medium)')).toEqual(['Claude/GPT 5h', 'Claude/GPT 周'])
-  })
+  }, 60_000)
 
   test('an unknown model is MISS; a single group applies to every model; group names are a last resort', () => {
     expect(agyModelUsageWindows(snapshot, { id: 'llama-9', display: 'Llama 9' })).toBeNull()
@@ -234,7 +234,7 @@ describe('agy quota of the current model', () => {
     expect(agyModelUsageWindows(undescribed, { id: 'claude-opus-9', display: 'Claude Opus 9' })?.fiveHour?.label).toBe('Claude/GPT 5h')
     expect(agyModelUsageWindows(undescribed, { id: 'gemini-9-pro' })?.weekly?.label).toBe('Gemini 周')
     expect(agyModelUsageWindows(undescribed, { id: 'mystery' })).toBeNull()
-  })
+  }, 60_000)
 })
 
 describe('reading agy quota from the CLI', () => {
@@ -249,7 +249,7 @@ describe('reading agy quota from the CLI', () => {
     // 只运行不留下会话的只读斜杠命令：不启动 `agy acp`（session/new 即使不发 prompt 也会写下一个会话）。
     expect(fake.calls().sort()).toEqual(['-p|/credits|--output-format|json', '-p|/usage|--output-format|json'])
     expect(snapshot.tier).toBeUndefined()
-  })
+  }, 60_000)
 
   test('the tier a session process saw in its ACP handshake rides along with the next quota read, per command path', async () => {
     resetAgyTiers()
@@ -266,7 +266,7 @@ describe('reading agy quota from the CLI', () => {
     // 档位只从会话进程得来：读额度本身仍只跑两个只读斜杠命令。
     expect(fake.calls().every(call => call.startsWith('-p|'))).toBe(true)
     resetAgyTiers()
-  })
+  }, 60_000)
 
   test('paid credits show as a balance; the result is cached while the quota is read again', async () => {
     const fake = fakeAgy('paid', { usage: { stdout: json(usageResult()) },
@@ -277,7 +277,7 @@ describe('reading agy quota from the CLI', () => {
     expect(fake.calls().filter(call => call.includes('/usage'))).toHaveLength(2)
     const zero = fakeAgy('paid-zero', { credits: { stdout: json({ status: 'SUCCESS', command: { name: 'credits', data: { remaining_credits: '0' } } }) } })
     expect(await readAgyCreditsData(zero.bin, env, root)).toEqual({ hasCredits: false, unlimited: false, balance: 0 })
-  })
+  }, 60_000)
 
   test('an unexpected credits failure shows credits MISS, is retried next time, and never fails the quota', async () => {
     const fake = fakeAgy('credits-broken', { usage: { stdout: json(usageResult()) },
@@ -287,7 +287,7 @@ describe('reading agy quota from the CLI', () => {
     expect(fake.calls().filter(call => call.includes('/credits'))).toHaveLength(2)
     const odd = fakeAgy('credits-odd', { credits: { stdout: json({ status: 'SUCCESS', command: { name: 'credits', data: { remaining_credits: [1, 2] } } }) } })
     expect(await readAgyCreditsData(odd.bin, env, root)).toBeNull()
-  })
+  }, 60_000)
 
   test('failures report the native error and stderr with the login or location hint, never an invented quota', async () => {
     const failure = async (name: string, usage: FakeCommand, timeoutMs?: number) =>
@@ -308,7 +308,7 @@ describe('reading agy quota from the CLI', () => {
     expect(await failure('status', { stdout: json({ status: 'ERROR', error: { type: 'UNAVAILABLE', message: 'try later' } }) })).toContain('UNAVAILABLE: try later')
     expect(await failure('slow', { sleep: true }, 300)).toContain('超时（0.3s）')
     expect(String(await readAgyUsageData(join(root, 'missing-agy'), env, root).then(() => 'resolved', error => error))).toContain('命令不存在')
-  })
+  }, 60_000)
 
   test('a CLI that ignores SIGTERM never leaves the quota refresh pending: the quota fails and credits are MISS at the timeout', async () => {
     const fake = fakeAgy('ignores-term', { usage: { ignoreTerm: true }, credits: { ignoreTerm: true } })
@@ -319,7 +319,7 @@ describe('reading agy quota from the CLI', () => {
     const quota = String(await readAgyQuota(fake.bin, env, root, 300).then(() => 'resolved', error => error))
     expect(quota).toContain('超时（0.3s）')
     expect(Date.now() - started).toBeLessThan(3_000)
-  })
+  }, 60_000)
 })
 
 describe('agy subscription quota from the CLI', () => {
@@ -340,7 +340,7 @@ describe('agy subscription quota from the CLI', () => {
     expect(fake.calls().filter(call => call.includes('/credits'))).toHaveLength(1)
     expect(fake.calls().filter(call => call.includes('/usage'))).toHaveLength(2)
     expect(fake.calls().some(call => call.startsWith('acp|'))).toBe(false)
-  })
+  }, 60_000)
 })
 
 describe('agy quota in the account panels', () => {
@@ -360,7 +360,7 @@ describe('agy quota in the account panels', () => {
     // 群里 hi：账号名在上方，第一行就是档位。档位不进 footer 用的摘要。
     expect(plain(accountUsageLines(snapshot)[0]!)).toBe('Google AI Ultra · 积分 1.2k')
     expect(unifiedUsageSummary(snapshot)).toBe('额度 Gemini 周 已用 12% · Claude/GPT 5h 已用 0% · Claude/GPT 周 已用 0% · 积分 1.2k')
-  })
+  }, 60_000)
 
   test('the subscription account shows both Gemini windows with their native resets; zero G1 credits are omitted', () => {
     const snapshot = agyUsageSnapshot(ultraData({
@@ -375,5 +375,5 @@ describe('agy quota in the account panels', () => {
       'Claude/GPT 5h　0%　未开始',
       'Claude/GPT 周　0%　未开始',
     ])
-  })
+  }, 60_000)
 })

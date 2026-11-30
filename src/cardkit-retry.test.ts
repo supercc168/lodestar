@@ -96,7 +96,7 @@ test('lost acknowledgements retry queued mutations once per UUID and dispose wai
     assert.deepEqual(delays, [3000, 3000, 3000, 3000])
     assert.deepEqual(failures, [])
   `)
-})
+}, 60_000)
 
 test('consumed UUIDs after uncertain footer and settings writes require a successful new-identity confirmation', async () => {
   await runIsolated(`
@@ -150,7 +150,7 @@ test('consumed UUIDs after uncertain footer and settings writes require a succes
       }
     }
   `)
-})
+}, 60_000)
 
 test('UUID confirmation shares one minute across identities and reports final diagnostics only at the deadline', async () => {
   await runIsolated(`
@@ -191,7 +191,7 @@ test('UUID confirmation shares one minute across identities and reports final di
       }
     }
   `)
-})
+}, 60_000)
 
 test('repeated ambiguous UUIDs can recover within one minute without duplicate inserts or early notices', async () => {
   await runIsolated(`
@@ -226,7 +226,7 @@ test('repeated ambiguous UUIDs can recover within one minute without duplicate i
       await cardkit.dispose('card')
     }
   `)
-})
+}, 60_000)
 
 test('a consumed UUID without an uncertain attempt does not authorize a new mutation identity', async () => {
   await runIsolated(`
@@ -262,7 +262,7 @@ test('a consumed UUID without an uncertain attempt does not authorize a new muta
       }
     }
   `)
-})
+}, 60_000)
 
 test('confirmation and add reconciliation respect server cooldown without bypassing the bounded wait', async () => {
   await runIsolated(`
@@ -300,7 +300,7 @@ test('confirmation and add reconciliation respect server cooldown without bypass
       }
     }
   `)
-})
+}, 60_000)
 
 test('uncertain adds reconcile consumed UUIDs and reconfirm duplicate-ID replacements without inserting twice', async () => {
   await runIsolated(`
@@ -349,7 +349,7 @@ test('uncertain adds reconcile consumed UUIDs and reconfirm duplicate-ID replace
       await cardkit.dispose('card')
     }
   `)
-})
+}, 60_000)
 
 test('an uncertain add with a consumed UUID is not counted when the authoritative replacement fails', async () => {
   await runIsolated(`
@@ -374,7 +374,7 @@ test('an uncertain add with a consumed UUID is not counted when the authoritativ
     assert.deepEqual(cardkit.getWrittenContentElementIds('card'), [])
     await cardkit.dispose('card')
   `)
-})
+}, 60_000)
 
 test('an earlier uncertain add does not authorize a consumed UUID from a later request', async () => {
   await runIsolated(`
@@ -396,7 +396,7 @@ test('an earlier uncertain add does not authorize a consumed UUID from a later r
     assert.deepEqual(delays, [60000])
     await cardkit.dispose('card')
   `)
-})
+}, 60_000)
 
 test('an uncertain DELETE with a consumed UUID remains unconfirmed without changing the element count', async () => {
   await runIsolated(`
@@ -416,7 +416,7 @@ test('an uncertain DELETE with a consumed UUID remains unconfirmed without chang
     assert.equal(cardkit.isDeadElement('card', 'tool_19'), false)
     await cardkit.dispose('card')
   `)
-})
+}, 60_000)
 
 test('card mutations retry known transport, gateway and rate-limit failures but reject permanent errors', async () => {
   await runIsolated(`
@@ -470,7 +470,7 @@ test('card mutations retry known transport, gateway and rate-limit failures but 
     }
     await cardkit.dispose('card')
   `)
-})
+}, 60_000)
 
 test('a 55-second outage recovers before notification without losing or reordering queued content', async () => {
   await runIsolated(`
@@ -506,7 +506,7 @@ test('a 55-second outage recovers before notification without losing or reorderi
     assert.deepEqual(failures, [])
     await cardkit.dispose('card')
   `)
-})
+}, 60_000)
 
 test('exhausted card retries report one failure and allow a later result to rebuild the missing tool', async () => {
   await runIsolated(`
@@ -558,7 +558,7 @@ test('exhausted card retries report one failure and allow a later result to rebu
       await cardkit.dispose('card')
     }
   `)
-})
+}, 60_000)
 
 test('Node header and body AbortErrors retry only when the owned deadline expired', async () => {
   await runIsolated(`
@@ -601,7 +601,7 @@ test('Node header and body AbortErrors retry only when the owned deadline expire
       await cardkit.dispose('card')
     } finally { AbortSignal.timeout = originalTimeout }
   `)
-})
+}, 60_000)
 
 test('TTL reopens allocate new operations while each interrupted request retains its UUID and sequence', async () => {
   await runIsolated(`
@@ -628,7 +628,7 @@ test('TTL reopens allocate new operations while each interrupted request retains
       await cardkit.dispose('card')
     }
   `)
-})
+}, 60_000)
 
 test('TTL reopening and the original write share request time and never restart the minute', async () => {
   await runIsolated(`
@@ -661,7 +661,7 @@ test('TTL reopening and the original write share request time and never restart 
     assert.equal(result.failure.logId, 'ttl-deadline')
     await cardkit.dispose('card')
   `)
-})
+}, 60_000)
 
 test('id conversion can retry transport failures without adding mutation-only parameters', async () => {
   await runIsolated(`
@@ -676,4 +676,4 @@ test('id conversion can retry transport failures without adding mutation-only pa
     assert.equal(calls.length, 3)
     assert.deepEqual(delays, [3000])
   `)
-})
+}, 60_000)

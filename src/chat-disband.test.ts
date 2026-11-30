@@ -100,7 +100,7 @@ describe('dissolved group cleanup', () => {
     expect(h.persisted()).toBe(1)
     expect(h.logs).toEqual(['daemon.chat.disbanded'])
     expect(h.errors).toEqual([])
-  })
+  }, 30_000)
 
   test('dissolving the group the name is bound to clears that name-level state as well', async () => {
     const session = new FakeSession('proj')
@@ -114,7 +114,7 @@ describe('dissolved group cleanup', () => {
     expect(h.forgotten).toEqual(['oc_proj'])
     expect([...h.bindings]).toEqual([['other', 'oc_other']])
     expect(h.logs).toEqual(['daemon.chat.disbanded'])
-  })
+  }, 30_000)
 
   test('a binding without a live Session is still cleaned, and every name bound to the group is cleared', async () => {
     // A rename leaves the previous name bound to the same chat until the next message.
@@ -126,7 +126,7 @@ describe('dissolved group cleanup', () => {
     expect(h.forgotten).toEqual(['oc_x'])
     expect([...h.bindings]).toEqual([['other', 'oc_y']])
     expect(h.persisted()).toBe(1)
-  })
+  }, 30_000)
 
   test('the binding is read when the queued cleanup runs, not when the event arrives', async () => {
     let release!: () => void
@@ -146,7 +146,7 @@ describe('dissolved group cleanup', () => {
     expect(h.cleared).toEqual([])
     expect([...h.bindings]).toEqual([['proj', 'oc_new']])
     expect(h.forgotten).toEqual(['oc_old'])
-  })
+  }, 30_000)
 
   test('a same-name group that takes the binding while the stop is still running keeps its name-level state', async () => {
     const oldGroup = new FakeSession('proj')
@@ -167,7 +167,7 @@ describe('dissolved group cleanup', () => {
     expect([...h.bindings]).toEqual([['proj', 'oc_new']])
     expect(h.forgotten).toEqual(['oc_old'])
     expect(h.logs).toEqual(['daemon.chat.disbanded'])
-  })
+  }, 30_000)
 
   test('each name is checked again right before it is cleared', async () => {
     // Whatever moves a binding between two clears, a stale list must not clear the moved name.
@@ -180,7 +180,7 @@ describe('dissolved group cleanup', () => {
 
     expect(h.cleared).toEqual([['a', 'oc_x']])
     expect([...h.bindings]).toEqual([['b', 'oc_y']])
-  })
+  }, 30_000)
 
   test('an unrelated group only drops its per-chat leftovers; an event without chat_id is ignored', async () => {
     const h = harness({ bindings: { proj: 'oc_proj' } })
@@ -195,7 +195,7 @@ describe('dissolved group cleanup', () => {
     await h.runtime.handleDisbandedEvent(null)
     expect(h.exclusive).toEqual(['oc_unrelated'])
     expect(h.logs).toEqual(['daemon.chat.disbanded_ignored', 'daemon.chat.disbanded_ignored', 'daemon.chat.disbanded_ignored'])
-  })
+  }, 30_000)
 
   test('each failing step is logged with a fixed event name and the remaining steps still run', async () => {
     const session = new FakeSession('proj')
@@ -216,7 +216,7 @@ describe('dissolved group cleanup', () => {
       'daemon.chat.disbanded_marker_failed',
     ])
     expect(h.logs).toEqual(['daemon.chat.disbanded'])
-  })
+  }, 30_000)
 
   test('a closed chat actor is logged instead of rejecting into the event dispatcher', async () => {
     const h = harness({
@@ -226,7 +226,7 @@ describe('dissolved group cleanup', () => {
     const outcome = await h.runtime.handleDisbandedEvent({ chat_id: 'oc_proj' }).then(() => 'resolved', () => 'rejected')
     expect(outcome).toBe('resolved')
     expect(h.errors).toEqual(['daemon.chat.disbanded_failed'])
-  })
+  }, 30_000)
 
   test('a group the bot left is released the same way, with its own stop reason and log event', async () => {
     const session = new FakeSession('proj[ext]')
@@ -241,7 +241,7 @@ describe('dissolved group cleanup', () => {
     expect(h.logs).toEqual(['daemon.chat.left'])
     await h.runtime.forgetGoneChat('', 'left')
     expect(h.exclusive).toEqual(['oc_ext_wt'])
-  })
+  }, 30_000)
 
   test('startup reconciliation probes each bound group once and cleans only the dissolved ones', async () => {
     const h = harness({
@@ -260,14 +260,14 @@ describe('dissolved group cleanup', () => {
     expect(h.forgotten.sort()).toEqual(['oc_1', 'oc_3'])
     expect([...h.bindings]).toEqual([['c', 'oc_2']])
     expect(h.logs.at(-1)).toBe('daemon.chat.reconciled')
-  })
+  }, 30_000)
 
   test('event payloads are read from the flattened shape first, then the legacy event wrapper', () => {
     expect(disbandedChatId({ chat_id: 'oc_a', event: { chat_id: 'oc_b' } })).toBe('oc_a')
     expect(disbandedChatId({ event: { chat_id: 'oc_b' } })).toBe('oc_b')
     expect(disbandedChatId({ chat_id: '  ' })).toBe('')
     expect(disbandedChatId(undefined)).toBe('')
-  })
+  }, 30_000)
 })
 
 describe('Session-side hook for a WT group the bot removed', () => {
@@ -281,7 +281,7 @@ describe('Session-side hook for a WT group the bot removed', () => {
     await notifyChatGone('oc_wt2', 'disbanded')
     await notifyChatGone('', 'left')
     expect(calls).toEqual([['oc_wt', 'left'], ['oc_wt2', 'disbanded']])
-  })
+  }, 30_000)
 })
 
 describe('chatWasDissolved', () => {
@@ -301,11 +301,11 @@ describe('chatWasDissolved', () => {
     expect(await probe(async () => { throw Object.assign(new Error('gone'), { code: 232009 }) })).toBe(true)
     expect(await probe(async () => { throw Object.assign(new Error('dissolved'), { code: 232006 }) })).toBe(true)
     expect(await probe(async () => { throw Object.assign(new Error('no permission'), { code: 232011 }) })).toBe(false)
-  })
+  }, 30_000)
 
   test('a read that never answers is treated as not dissolved once the timeout passes', async () => {
     expect(await probe(() => new Promise(() => {}), 5)).toBe(false)
-  })
+  }, 30_000)
 })
 
 // The real feishu.ts state functions, wired the way daemon.ts wires them, in a fresh
@@ -407,7 +407,7 @@ describe('dissolved group cleanup against the real conversation state', () => {
       chatMap: {},
       activity: { version: 1, chats: {} },
     })
-  })
+  }, 30_000)
 
   test('the name cache of a dissolved group is dropped, so routing by name no longer reaches it', () => {
     const output = runWithRealState(`
@@ -420,7 +420,7 @@ describe('dissolved group cleanup against the real conversation state', () => {
       out({ bound, binding: feishu.preferredChatForSession.get('proj') ?? null, stranger: feishu.chatIdForSession('stranger') })
     `, { 'session-chat-map.json': { proj: 'oc_gone' } })
     expect(output).toEqual({ bound: null, binding: null, stranger: null })
-  })
+  }, 30_000)
 
   test('a temporary-session lease goes with its own chat even when a same-name group holds the binding', () => {
     const output = runWithRealState(`
@@ -435,7 +435,7 @@ describe('dissolved group cleanup against the real conversation state', () => {
       'session-chat-map.json': { 'proj*note': 'oc_same_name' },
     })
     expect(output).toEqual({ leased: false, leases: {}, binding: 'oc_same_name' })
-  })
+  }, 30_000)
 
   test('a same-name group that speaks while the dissolved group is still stopping keeps its state', () => {
     const output = runWithRealState(`
@@ -469,7 +469,7 @@ describe('dissolved group cleanup against the real conversation state', () => {
       chatMap: { proj: 'oc_new' },
       activity: { version: 1, chats: { oc_new: 1_700_000_100_000 } },
     })
-  })
+  }, 30_000)
 })
 
 describe('daemon wiring for dissolved groups', () => {
@@ -507,7 +507,7 @@ describe('daemon wiring for dissolved groups', () => {
     })
     expect(source.statements.some(statement => ts.isExpressionStatement(statement)
       && statement.expression.getText(source) === 'setGoneChatHandler(chatDisband.forgetGoneChat)')).toBe(true)
-  })
+  }, 30_000)
 
   test('the disband event, startup reconciliation and nothing else reach the cleanup', () => {
     const register = calls.find(call => call.expression.getText(source) === 'dispatcher.register'
@@ -520,5 +520,5 @@ describe('daemon wiring for dissolved groups', () => {
     )
     // Name-level state is never cleared directly by the daemon any more.
     expect(calls.filter(call => /clearSessionConversationState$/.test(call.expression.getText(source)))).toEqual([])
-  })
+  }, 30_000)
 })

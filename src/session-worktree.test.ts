@@ -113,7 +113,7 @@ describe('worktree disband cascades to its temp groups', () => {
     expect(result.message).toContain('dir removed')
     // 主项目下的临时群不受影响，也不会被解散。
     expect(h.tempCalls.some(([name]) => name === 'feishu*修复登录')).toBe(false)
-  })
+  }, 60_000)
 
   test('an external temp group the bot could only leave is reported separately, not as disbanded', async () => {
     const { repo } = initRepo()
@@ -131,7 +131,7 @@ describe('worktree disband cascades to its temp groups', () => {
     expect(result.message).toContain('临时群 1 个已解散')
     expect(result.message).toContain('外部临时群 1 个机器人已退出，请群主手动解散')
     expect(result.message).not.toContain('无临时群')
-  })
+  }, 60_000)
 
   test('refuses while a temp group session is still running and keeps everything', async () => {
     const { repo } = initRepo()
@@ -148,7 +148,7 @@ describe('worktree disband cascades to its temp groups', () => {
     expect(result.message).toContain('临时群还在运行')
     expect(h.tempCalls).toEqual([])
     expect(disbandedChats).toEqual([])
-  })
+  }, 60_000)
 
   test('stops at the first temp group that cannot be disbanded and reports it', async () => {
     const { repo } = initRepo()
@@ -167,7 +167,7 @@ describe('worktree disband cascades to its temp groups', () => {
     // 没有删除 worktree 群，也没有删除目录。
     expect(disbandedChats).toEqual([])
     expect(worktree.listProjectWorktrees(repo, 'feishu').some(entry => entry.slug === 'feature' && entry.mounted)).toBe(true)
-  })
+  }, 60_000)
 
   test('refuses ambiguous duplicate temp group names instead of guessing', async () => {
     const { repo } = initRepo()
@@ -183,7 +183,7 @@ describe('worktree disband cascades to its temp groups', () => {
     expect(result.message).toContain('临时群重名')
     expect(h.tempCalls).toEqual([])
     expect(disbandedChats).toEqual([])
-  })
+  }, 60_000)
 
   test('removes a worktree without temp groups exactly as before', async () => {
     const { repo } = initRepo()
@@ -200,7 +200,7 @@ describe('worktree disband cascades to its temp groups', () => {
     expect(disbandedChats).toEqual([chatName])
     // 不依赖解散事件（应用可能没订阅）：被删 WT 群的 Session 交给 daemon 释放。
     expect(goneChats).toEqual([['oc_wt', 'disbanded']])
-  })
+  }, 60_000)
 
   test('a WT group that no longer exists releases nothing', async () => {
     const { repo } = initRepo()
@@ -214,7 +214,7 @@ describe('worktree disband cascades to its temp groups', () => {
     expect(result.message).not.toContain('group removed')
     expect(disbandedChats).toEqual([])
     expect(goneChats).toEqual([])
-  })
+  }, 60_000)
 
   test('an external WT group is left by the bot for its owner; the directory is still removed', async () => {
     const { repo } = initRepo()
@@ -234,7 +234,7 @@ describe('worktree disband cascades to its temp groups', () => {
     expect(worktree.listProjectWorktrees(repo, 'feishu').some(entry => entry.slug === 'feature' && entry.mounted)).toBe(false)
     // 退群后收不到解散事件：daemon 里该群的 Session 由这次删除释放。
     expect(goneChats).toEqual([['oc_wt', 'left']])
-  })
+  }, 60_000)
 })
 
 describe('wt groups follow the temp group rule for internal and external groups', () => {
@@ -249,7 +249,7 @@ describe('wt groups follow the temp group rule for internal and external groups'
     expect(externalChatChecks).toEqual(['oc_main'])
     expect(ensuredWorktreeChats).toEqual([{ sessionName: worktree.worktreeChatName('feishu', 'feature'), userOpenId: 'ou_member' }])
     expect(mounted(repo)).toBe(true)
-  })
+  }, 60_000)
 
   test('in an external group a member owns a new external WT group, so external members can join later', async () => {
     const { repo } = initRepo()
@@ -263,7 +263,7 @@ describe('wt groups follow the temp group rule for internal and external groups'
       { sessionName: worktree.worktreeChatName('feishu', 'feature'), userOpenId: 'ou_member', ownerOpenId: 'ou_member' },
     ])
     expect(mounted(repo)).toBe(true)
-  })
+  }, 60_000)
 
   test('an external contact creates a WT group owned by the source group owner', async () => {
     const { repo } = initRepo()
@@ -279,7 +279,7 @@ describe('wt groups follow the temp group rule for internal and external groups'
       { sessionName: chatName, userOpenId: 'ou_guest', ownerOpenId: 'ou_group_owner', externalRequester: true },
     ])
     expect(mounted(repo)).toBe(true)
-  })
+  }, 60_000)
 
   test('an external contact joining an existing WT group needs no owner', async () => {
     const { repo } = initRepo()
@@ -292,7 +292,7 @@ describe('wt groups follow the temp group rule for internal and external groups'
 
     expect(resolvedTempGroupOwners).toEqual([])
     expect(ensuredWorktreeChats).toEqual([{ sessionName: chatName, userOpenId: 'ou_guest', externalRequester: true }])
-  })
+  }, 60_000)
 
   test('an unreadable group type fails before any worktree or branch is created', async () => {
     const { repo } = initRepo()
@@ -306,5 +306,5 @@ describe('wt groups follow the temp group rule for internal and external groups'
     expect(sentTexts).toHaveLength(1)
     expect(sentTexts[0]).toContain('❌ wt 失败: 读取当前群类型失败')
     expect(sentTexts[0]).toContain('log_id=wt-type-log')
-  })
+  }, 60_000)
 })

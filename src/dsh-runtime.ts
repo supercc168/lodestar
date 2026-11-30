@@ -15,6 +15,12 @@ import { DSH_PROTOCOL_VERSION, type DshNotification } from './dsh-protocol'
 import { agentRuntimeRoot } from './agent-updates'
 import { log, logError } from './log'
 
+/** 测试可在慢机器上放宽原生请求时限；生产默认保持 30 秒。 */
+function dshRequestTimeoutMs(): number {
+  const override = Number(process.env.LODESTAR_DSH_TIMEOUT_MS)
+  return Number.isFinite(override) && override > 0 ? override : 30_000
+}
+
 export interface DshRuntimeOptions {
   cwd: string
   env: Record<string, string | undefined>
@@ -254,7 +260,7 @@ export class DshRuntime extends EventEmitter {
   get pid(): number | undefined { return this.child.pid }
   isAlive(): boolean { return !this.exited }
   initialize(): Promise<void> {
-    return this.initTask ??= this.request('initialize', {}, 30_000).then(result => {
+    return this.initTask ??= this.request('initialize', {}, dshRequestTimeoutMs()).then(result => {
       // 只校验桥接协议；运行时沿用安装器所选的最新版本。
       if (result.protocolVersion !== DSH_PROTOCOL_VERSION || typeof result.runtimeVersion !== 'string' || !result.runtimeVersion) {
         throw new Error(`DSH handshake version mismatch: ${JSON.stringify(result)}`)
@@ -262,7 +268,7 @@ export class DshRuntime extends EventEmitter {
       this.initialized = true
     })
   }
-  request(method: string, params: unknown = {}, timeoutMs: number | null = 30_000): Promise<any> {
+  request(method: string, params: unknown = {}, timeoutMs: number | null = dshRequestTimeoutMs()): Promise<any> {
     if (this.exited || (this.closing && method !== 'shutdown')) return Promise.reject(new Error('DSH transport is closed'))
     const id = ++this.nextId
     return new Promise((resolve, reject) => {

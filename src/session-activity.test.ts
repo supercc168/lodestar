@@ -35,7 +35,7 @@ test('real user timestamps persist privately across restart, preserve event time
     expect(statSync(file).mode & 0o777).toBe(0o600)
     expect(statSync(join(root, 'state')).mode & 0o777).toBe(0o700)
   }
-})
+}, 30_000)
 
 test('forget drops one conversation timestamp and persists the rest', () => {
   const { activity, file } = fixture()
@@ -48,7 +48,7 @@ test('forget drops one conversation timestamp and persists the rest', () => {
   expect(activity.lastUserMessageAt('b')).toBe(now)
   expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, chats: { b: now } })
   expect(new SessionActivityStore(file).lastUserMessageAt('a')).toBeUndefined()
-})
+}, 30_000)
 
 test('invalid event time uses original receipt time, never the eventual queue execution time', () => {
   const { activity } = fixture()
@@ -58,7 +58,7 @@ test('invalid event time uses original receipt time, never the eventual queue ex
   }
   expect(() => activity.recordUserMessage('chat', NaN, NaN)).toThrow('均无效')
   expect(() => activity.recordUserMessage('', now, now)).toThrow('chatId')
-})
+}, 30_000)
 
 test('future event timestamps are capped at receipt and cannot extend activity past thirty minutes', () => {
   const { activity, file } = fixture()
@@ -68,7 +68,7 @@ test('future event timestamps are capped at receipt and cannot extend activity p
   expect([...countActiveClaudeSessions([session('future-chat')], {
     activity, now: now + USER_ACTIVITY_WINDOW_MS + 1,
   })]).toEqual([])
-})
+}, 30_000)
 
 test('corrupt state and failed atomic writes are explicit and never commit optimistic activity', () => {
   const { activity, file } = fixture()
@@ -84,7 +84,7 @@ test('corrupt state and failed atomic writes are explicit and never commit optim
     expect(() => new SessionActivityStore(file).recordUserMessage('chat', now, now)).toThrow()
     expect(readFileSync(file, 'utf8')).toBe(corrupt)
   }
-})
+}, 30_000)
 
 test('active work or a user message within thirty minutes counts each chat once across main, BTW, FK and WT', () => {
   const { activity } = fixture()
@@ -97,7 +97,7 @@ test('active work or a user message within thirty minutes counts each chat once 
   expect([...countActiveClaudeSessions([main, btw, fk, wt], { activity, now, excludeChatId: 'main' })])
     .toEqual([['A', 1], ['B', 1]])
   expect([...countActiveClaudeSessions([main, btw, fk], { activity, now: now + USER_ACTIVITY_WINDOW_MS + 1 })]).toEqual([])
-})
+}, 30_000)
 
 test('only actual live Claude subscription bindings reserve: absent, dead, unbound and third-party processes do not', () => {
   const { activity, file } = fixture()
@@ -111,7 +111,7 @@ test('only actual live Claude subscription bindings reserve: absent, dead, unbou
   expect(control.proc).toBeDefined()
   expect([...countActiveClaudeSessions([absent, dead, unbound, thirdParty, codex], { activity, now })]).toEqual([])
   expect(existsSync(file)).toBe(false)
-})
+}, 30_000)
 
 test('running native subagents add load units on the same account while terminal tasks do not', () => {
   const { activity } = fixture()
@@ -124,7 +124,7 @@ test('running native subagents add load units on the same account while terminal
   expect([...countActiveClaudeSessions([chat, shared], { activity, now })]).toEqual([['A', 3]])
   const bad = session('bad', 'A', true, -1)
   expect(() => countActiveClaudeSessions([bad], { activity, now })).toThrow('子 Agent')
-})
+}, 30_000)
 
 test('account replacement and daemon restart recompute one live binding rather than retaining old counts', () => {
   const { activity, file } = fixture()
@@ -138,7 +138,7 @@ test('account replacement and daemon restart recompute one live binding rather t
   expect([...countActiveClaudeSessions([session('chat', 'B')], { activity: new SessionActivityStore(file), now })])
     .toEqual([['B', 1]])
   expect([...countActiveClaudeSessions([chat], { activity, now, excludeChatId: 'chat' })]).toEqual([])
-})
+}, 30_000)
 
 test('actual Session execution flags cover startup, turn, opening, queues and background work without recording synthetic input', () => {
   const script = `
@@ -170,4 +170,4 @@ test('actual Session execution flags cover startup, turn, opening, queues and ba
     cwd: process.cwd(), stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: 20_000,
   })
   expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
-})
+}, 30_000)

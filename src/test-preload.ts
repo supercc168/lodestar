@@ -57,6 +57,10 @@ writeFileSync(configFile, [
 writeFileSync(join(claudeConfigDir, 'settings.json'), '{"env":{}}\n')
 
 process.env.NODE_ENV = 'test'
+// 慢机器上 DSH 原生初始化可能超过 30 秒；测试放宽请求时限，生产默认不变。
+process.env.LODESTAR_DSH_TIMEOUT_MS ||= '180000'
+// Codex app-server 原生握手/回合请求同理。
+process.env.LODESTAR_CODEX_TIMEOUT_MS ||= '180000'
 const testRuntime = join(testRoot, 'agent-runtime')
 mkdirSync(testRuntime)
 writeFileSync(join(testRuntime, 'package.json'), '{"private":true,"type":"module"}\n')

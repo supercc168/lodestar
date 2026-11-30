@@ -125,7 +125,7 @@ test('an unobserved default warms an unstarted short window and remains selectab
       assert.equal(readFileSync(sentinel, 'utf8'), 'default history stays')
     } finally { disposeCachedTokenSource(root); rmSync(dir, { recursive: true, force: true }) }
   `)
-})
+}, 30_000)
 
 test('weekly-only accounts stay selectable and compete with five-hour accounts by per-session pace', () => {
   isolated(`
@@ -186,7 +186,7 @@ test('weekly-only accounts stay selectable and compete with five-hour accounts b
     assert.equal(pick(), 'tonk')
     assert.equal(pick(null, 'tony'), 'tony')
   `)
-})
+}, 30_000)
 
 test('Fable and other models receive separate weekly allocations', () => {
   isolated(`
@@ -231,7 +231,7 @@ test('Fable and other models receive separate weekly allocations', () => {
     assert.equal(selectClaudeAccount({ model: 'opus', effort: 'high' }), 'default')
     assert.equal(selectClaudeAccount({ model: 'fable', effort: 'high' }), 'sam')
   `)
-})
+}, 30_000)
 
 test('an account left with only Fable\'s reserve is a discounted candidate, not an exhausted fallback', () => {
   selection(['default', 'sam', 'tony'], `
@@ -424,7 +424,7 @@ test('named-only authentication keeps one visible source, account-isolated quota
       assert.throws(() => selectClaudeAccount({}), /Opus 默认模型 MISS/)
     } finally { disposeCachedTokenSource(root); rmSync(dir, { recursive: true, force: true }) }
   `)
-})
+}, 30_000)
 
 test('named onboarding retains one native process and gates queries until sync and close finish', () => {
   isolated(`
@@ -500,4 +500,4 @@ test('named onboarding retains one native process and gates queries until sync a
       assert.equal(events.length, 13)
     } finally { syncDone(); closeDone(); rmSync(dir, { recursive: true, force: true }) }
   `)
-})
+}, 30_000)

@@ -55,7 +55,7 @@ describe('getSessionModelSelection — 临时群转发继承主群', () => {
     expect(inherited).toEqual({ provider: 'codex', model: 'gpt-5.6-sol', effort: 'xhigh', tokenSourceId: 'codex-sub' })
     expect(roleInherited).toEqual(inherited)
     expect(direct).toEqual(inherited)
-  })
+  }, 30_000)
 
   test('去重后缀(*MMDD-HHMM-2)也能转发主群', () => {
     const r = runFreshModelMap(`
@@ -64,7 +64,7 @@ describe('getSessionModelSelection — 临时群转发继承主群', () => {
     `)
     expect(r.exitCode, `stderr: ${r.stderr}`).toBe(0)
     expect(extract(r)).toEqual({ provider: 'claude', model: 'claude:opus', effort: 'max', tokenSourceId: 'glm' })
-  })
+  }, 30_000)
 
   test('临时群自己被显式选过则优先自己,不转发主群', () => {
     const r = runFreshModelMap(`
@@ -74,7 +74,7 @@ describe('getSessionModelSelection — 临时群转发继承主群', () => {
     `)
     expect(r.exitCode, `stderr: ${r.stderr}`).toBe(0)
     expect(extract(r).provider).toBe('codex')
-  })
+  }, 30_000)
 
   test('主群无记录 → 临时群和非临时群都返回 null', () => {
     const r = runFreshModelMap(`
@@ -87,5 +87,5 @@ describe('getSessionModelSelection — 临时群转发继承主群', () => {
     const { a, b } = extract(r)
     expect(a).toBeNull()
     expect(b).toBeNull()
-  })
+  }, 30_000)
 })

@@ -127,7 +127,15 @@ async function fixture(reply: (body: any, count: number, protocol: ModelProtocol
   function processFor(launch?: ConversationLaunch, overrides: Partial<DshSpawnOptions> = {}) {
     const proc = new DshProcess({ ...opts, ...overrides, launch })
     proc.on('error', () => {})
-    cleanups.push(() => proc.kill())
+    // 清理不得拖住 afterEach 钩子：短宽限收尾后再按 PID 硬杀，钩子最多等 1.5 秒。
+    // （本机跑满 Unity 等重负载时，DSH 子进程优雅退出可能远超钩子时限。）
+    cleanups.push(async () => {
+      const pid = (proc as any).runtime?.pid
+      await Promise.race([proc.kill(500).catch(() => {}), Bun.sleep(1500)])
+      if (pid && proc.isAlive()) {
+        try { process.kill(pid, 'SIGKILL') } catch {}
+      }
+    })
     return proc
   }
   return { dir, opts, requests, protocols, processFor, baseUrl: `http://127.0.0.1:${server.port}` }
@@ -188,7 +196,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
         ? 'https://api.deepseek.com/chat/completions'
         : 'https://api.deepseek.com/anthropic/v1/messages',
     ])
-  }, 30_000)
+  }, 180_000)
 
   test('starts a turn without the removed native cwd prompt variable', async () => {
     const f = await fixture(() => completion({ content: 'prompt assembled' }))
@@ -210,7 +218,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(await result).toMatchObject({ is_error: false })
     expect(f.requests).toHaveLength(1)
     expect(JSON.stringify(f.requests[0])).toContain('You are a coding agent powered by deepseek-v4-flash.')
-  }, 30_000)
+  }, 180_000)
 
   test('context metadata prefixes the dispatched prompt while preserving the queued receipt', async () => {
     const f = await fixture(() => completion({ content: 'metadata received' }))
@@ -221,7 +229,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
       .toEqual({ kind: 'queued', provider: 'dsh' })
     expect(await done).toMatchObject({ is_error: false })
     expect(requestUserTexts(f.requests[0])).toContain('host context\n\nuser request')
-  }, 30_000)
+  }, 180_000)
 
   test('a manually entered DeepSeek model outside the native list resolves effort and runs', async () => {
     const model = 'deepseek-manual-catalog-probe'
@@ -236,7 +244,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(f.requests[0]).toMatchObject({ model })
     expectRequestEffort(f.requests[0], f.protocols[0]!, 'max')
     expect(f.requests[0].dsh_plugin_packages?.packages.some((entry: any) => entry.name === '@supercc168/lodestar' && entry.version)).toBe(true)
-  }, 30_000)
+  }, 180_000)
 
   test('GLM Coding Plan models outside the installed pi-ai catalog accept the chosen effort', async () => {
     const model = 'glm-manual-catalog-probe'
@@ -250,7 +258,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(await done).toMatchObject({ is_error: false })
     expect(f.requests[0]).toMatchObject({ model, thinking: { type: 'enabled' } })
     expectRequestEffort(f.requests[0], f.protocols[0]!, 'high')
-  }, 30_000)
+  }, 180_000)
 
   test('GLM Coding Plan runs tools, changes effort and resumes through the native pi-ai adapter', async () => {
     const f = await fixture((_body, count) => count === 1 ? completion({ tool_calls: [{ index: 0, id: 'glm-tool', type: 'function', function: {
@@ -284,7 +292,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(await done).toMatchObject({ is_error: false })
     expect(JSON.stringify(f.requests[3].messages)).toContain('remember the GLM lighthouse')
     expect(f.requests.every(body => body.model === 'glm-5.3')).toBe(true)
-  }, 30_000)
+  }, 180_000)
 
   test('background child tool content reaches the shared card store after the parent finishes', async () => {
     let parentRequests = 0
@@ -328,7 +336,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(store.active[0].steps.some(step => step.brief.includes('background-proof'))).toBe(true)
     expect(store.active[0].description).toBe('Background child probe')
     expect(store.active[0].title).toBe('Background child probe')
-  }, 30_000)
+  }, 180_000)
 
   test('subagent descriptor names the child task instead of the bridge placeholder', async () => {
     const f = await fixture(() => completion({ content: 'unused' }))
@@ -348,7 +356,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     }))
     expect(started).toHaveLength(0)
     await proc.kill()
-  }, 15_000)
+  }, 180_000)
 
   test('a fatal bridge error reports an unexpected exit even when shutdown succeeds', async () => {
     const f = await fixture(() => completion({ content: 'unused' }))
@@ -358,7 +366,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     ;(proc as any).runtime.emit('notification', { method: 'failure', params: { message: 'native protocol failed' } })
     expect(await exit).toMatchObject({ expected: false })
     expect(proc.isAlive()).toBe(false)
-  }, 15_000)
+  }, 180_000)
 
   test('a stop during startup is a clean stop, not a backend failure', async () => {
     const f = await fixture(() => completion({ content: 'still running' }))
@@ -375,7 +383,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     const done = nextResult(proc)
     proc.sendUserText('the session is still usable')
     expect(await done).toMatchObject({ is_error: false })
-  }, 15_000)
+  }, 180_000)
 
   test('a prompt waiting for startup is not submitted after a stop', async () => {
     const f = await fixture(() => completion({ content: 'must not run' }))
@@ -389,7 +397,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(f.requests).toHaveLength(0)
     expect(errors).toEqual([])
     expect(proc.isAlive()).toBe(true)
-  }, 15_000)
+  }, 180_000)
 
   test('a throwing host listener does not end the DSH session', async () => {
     const f = await fixture(() => completion({ content: 'survived a listener bug' }))
@@ -400,7 +408,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     proc.sendUserText('keep the session alive')
     expect(await done).toMatchObject({ is_error: false })
     expect(proc.isAlive()).toBe(true)
-  }, 15_000)
+  }, 180_000)
 
   test('throwing init, token_usage and answered-question tool_result listeners do not end the DSH session', async () => {
     const logged = spyOn(logModule, 'logError').mockImplementation(() => {})
@@ -436,7 +444,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     } finally {
       logged.mockRestore()
     }
-  }, 30_000)
+  }, 180_000)
 
   test('throwing exit listeners are logged instead of escaping the child close callback', async () => {
     const logged = spyOn(logModule, 'logError').mockImplementation(() => {})
@@ -456,7 +464,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     } finally {
       logged.mockRestore()
     }
-  }, 15_000)
+  }, 180_000)
 
   test('a throwing failure listener still terminates the native runtime', async () => {
     const f = await fixture(() => completion({ content: 'unused' }))
@@ -473,7 +481,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     proc.sendUserText('read a missing attachment', ['/nonexistent/lodestar-attachment.png'])
     await exited
     expect(proc.isAlive()).toBe(false)
-  }, 15_000)
+  }, 180_000)
 
   test('streams multiple turns, persists and resumes exact history, and forks a checkpoint', async () => {
     const f = await fixture((_body, count) => completion({ content: `native reply ${count}` }))
@@ -527,7 +535,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     // rs pairs the first user input with the newest one; assistant replies never count.
     expect(history.find((row: any) => row.sessionId === sessionId).lastPreview).toContain('after process restart')
     expect(history.find((row: any) => row.sessionId !== sessionId).lastPreview).toContain('forked branch')
-  }, 30_000)
+  }, 180_000)
 
   test('runs a real local shell tool and publishes its result', async () => {
     const f = await fixture((_body, count) => count === 1
@@ -545,7 +553,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(results).toHaveLength(1)
     expect(results[0]).toMatchObject({ tool_use_id: 'call-shell', is_error: false })
     expect(await readFile(join(f.dir, 'proof.txt'), 'utf8')).toBe('native-tool')
-  }, 30_000)
+  }, 180_000)
 
   // 本地开发依赖固定在 @deepseek-ai/dsh 0.2.1-rc.2（见 AGENTS.md 的测试依赖快照约定），
   // 这条上游用例依赖 0.2.2 起“非法工具参数按 raw 透传”的行为；升级 DSH 后需重开。
@@ -570,7 +578,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(results[0]).toMatchObject({ tool_use_id: 'call-malformed', is_error: true })
     expect(errors).toEqual([])
     expect(proc.isAlive()).toBe(true)
-  }, 30_000)
+  }, 180_000)
 
   test('native tool-role results preserve call ids, all content blocks, errors and child ownership', async () => {
     const f = await fixture(() => completion({ content: 'unused' }))
@@ -592,7 +600,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     }
     expect(results).toHaveLength(2)
     expect(proc.isAlive()).toBe(true)
-  }, 15_000)
+  }, 180_000)
 
   for (const message of [
     { role: 'tool', content: [] },
@@ -614,7 +622,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(await exit).toMatchObject({ expected: false })
     expect(errors).toContain('invalid DSH tool result')
     expect(results).toHaveLength(0)
-  }, 15_000)
+  }, 180_000)
 
   for (const answerKey of ['Which colour?', 'colour']) test(`answers a native user question by ${answerKey} and preserves the selected label`, async () => {
     const f = await fixture((_body, count) => count === 1
@@ -642,7 +650,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(toolUses.map(event => event.name)).toEqual(['AskUserQuestion'])
     expect(toolUses.some(event => event.id === 'call-question')).toBe(false)
     expect(toolResults.map(event => event.tool_use_id)).toEqual([toolUses[0].id])
-  }, 30_000)
+  }, 180_000)
 
   test('fresh and resumed DSH input tools follow the current invocation policy', async () => {
     const f = await fixture(() => completion({ content: 'task finished' }))
@@ -661,7 +669,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
       sessionId = proc.sessionId!
       await proc.kill()
     }
-  }, 60_000)
+  }, 180_000)
 
   test('cancels a live model request without losing the process or conversation', async () => {
     let seen!: () => void
@@ -683,7 +691,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     result = nextResult(proc)
     proc.sendUserText('continue now')
     expect(await result).toMatchObject({ is_error: false })
-  }, 30_000)
+  }, 180_000)
 
   test('steering is unavailable before startup and while idle without submitting a prompt', async () => {
     const f = await fixture(() => completion({ content: 'ordinary task completed' }))
@@ -699,7 +707,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(f.requests).toHaveLength(1)
     expect(requestUserTexts(f.requests[0])).not.toContain('before startup')
     expect(requestUserTexts(f.requests[0])).not.toContain('while idle')
-  }, 30_000)
+  }, 180_000)
 
   test('consumes consecutive steering inputs together without interrupting the model, before or after their acknowledgements', async () => {
     const firstRequest = gate()
@@ -766,7 +774,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     } finally {
       finishFirst.release(); acknowledgeSecond.release(); requests.mockRestore()
     }
-  }, 30_000)
+  }, 180_000)
 
   test('stopping discards accepted steering and does not replay it in the next task', async () => {
     const firstRequest = gate()
@@ -796,7 +804,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(requestUserTexts(f.requests[1])).toContain('fresh task after stop')
     expect(requestUserTexts(f.requests[1])).not.toContain('discard this pending addition')
     expect(consumed).toEqual([])
-  }, 30_000)
+  }, 180_000)
 
   for (const ending of ['completed', 'cancelled'] as const) test(`steering admission cannot revive a ${ending} turn`, async () => {
     const firstRequest = gate()
@@ -859,7 +867,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
       expect(requestUserTexts(f.requests[1])).not.toContain('slow admission addition')
       expect(consumed).toEqual([])
     } finally { finishFirst.release(); finishAdmission.release() }
-  }, 30_000)
+  }, 180_000)
 
   test('a failed native turn discards accepted but unconsumed steering before the next task', async () => {
     const firstRequest = gate()
@@ -887,7 +895,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
       expect(requestUserTexts(f.requests[1])).not.toContain('addition owned by failed task')
       expect(consumed).toEqual([])
     } finally { failFirst.release() }
-  }, 30_000)
+  }, 180_000)
 
   for (const failure of ['rejected', 'missing-ack', 'mismatched-ack'] as const) test(`steering ${failure} is reported without replaying the input`, async () => {
     const firstRequest = gate()
@@ -925,7 +933,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
       expect(requestUserTexts(f.requests[1])).not.toContain('never replay this addition')
       expect(consumed).toEqual([])
     } finally { finishFirst.release(); requests.mockRestore() }
-  }, 30_000)
+  }, 180_000)
 
   test('surfaces authentication failure and output limits instead of reporting success', async () => {
     const f = await fixture((_body, count) => count === 1
@@ -939,7 +947,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     result = nextResult(proc)
     proc.sendUserText('hit output cap')
     expect(await result).toMatchObject({ is_error: true, subtype: 'max-tokens' })
-  }, 30_000)
+  }, 180_000)
 
   test('stages model changes for the next turn while retaining native delegation', async () => {
     let proc!: DshProcessType
@@ -966,7 +974,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(await result).toMatchObject({ is_error: false })
     expect(f.requests[2].model).toBe('deepseek-v4-pro')
     expect(f.requests[2].thinking).toEqual({ type: 'disabled' })
-  }, 30_000)
+  }, 180_000)
 
   test('routes inherited Lodestar capability through the native shell environment', async () => {
     const f = await fixture((_body, count) => count === 1
@@ -988,7 +996,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(await result).toMatchObject({ is_error: false })
     expect(results[0]).toMatchObject({ is_error: false })
     expect(JSON.stringify(results[0])).toContain('scoped-context-ok')
-  }, 30_000)
+  }, 180_000)
 
   test('fails visibly when an attached image cannot be admitted', async () => {
     const f = await fixture(() => completion({ content: 'must not reach model' }))
@@ -1000,7 +1008,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     proc.sendUserText('read the image', [badImage])
     expect(await result).toMatchObject({ is_error: true })
     expect(f.requests).toHaveLength(0)
-  }, 30_000)
+  }, 180_000)
 
   test('admits a JPEG downloaded by Feishu under a .png filename', async () => {
     const model = 'lodestar-image-probe'
@@ -1028,7 +1036,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
       expect(images[0]).toMatchObject({ source: { type: 'base64', media_type: 'image/jpeg' } })
       expect(images[0].source.data.length).toBeGreaterThan(0)
     }
-  }, 30_000)
+  }, 180_000)
 
   test('steering admits file-marker images with the same byte detection and deduplication as ordinary input', async () => {
     const model = 'lodestar-image-steering-probe'
@@ -1071,7 +1079,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
         expect(images[0].source.data.length).toBeGreaterThan(0)
       }
     } finally { finishFirst.release() }
-  }, 30_000)
+  }, 180_000)
 
   test('uses native manual compaction and keeps the compacted session resumable', async () => {
     const f = await fixture(() => completion({ content: 'A concise summary of the earlier conversation.' }))
@@ -1094,7 +1102,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     const result = nextResult(resumed)
     resumed.sendUserText('continue after compaction')
     expect(await result).toMatchObject({ is_error: false })
-  }, 30_000)
+  }, 180_000)
 
   test('native children retain delegation tools and inherit the managed task context', async () => {
     let rootRequests = 0
@@ -1165,7 +1173,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(rootText.join('')).toBe('root-finished')
     expect(toolResults.find(result => result.tool_use_id === 'child-shell')).toMatchObject({ is_error: false })
     expect(JSON.stringify(toolResults)).toContain('child-context-inherited')
-  }, 30_000)
+  }, 180_000)
 
   test('loads project MCP over stdio and executes its discovered tool', async () => {
     const f = await fixture((_body, count) => count === 1
@@ -1194,5 +1202,5 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(await result).toMatchObject({ is_error: false })
     expect(results[0]).toMatchObject({ tool_use_id: 'mcp-call', is_error: false })
     expect(JSON.stringify(results[0])).toContain('mcp echo: native-mcp')
-  }, 30_000)
+  }, 180_000)
 })

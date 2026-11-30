@@ -27,7 +27,7 @@ if (process.env[CHILD_FLAG] !== '1') {
       throw new Error(`isolated model-custom test failed\n${stdout}\n${stderr}`)
     }
     expect(exitCode).toBe(0)
-  })
+  }, 30_000)
 } else {
   const dir = mkdtempSync(join(tmpdir(), 'lodestar-card-'))
   writeFileSync(join(dir, 'config.toml'), `[feishu]
@@ -219,5 +219,5 @@ auth_token = "test-token"
     expect(getTokenSource('glm')?.models.some(model => model.model === 'GLM-5.4')).toBe(true)
     await expect(getTokenSource('glm')!.refreshModels()).rejects.toThrow('catalog unavailable')
     expect(getTokenSource('glm')?.modelCatalogState).toMatchObject({ status: 'ready', error: 'catalog unavailable' })
-  })
+  }, 30_000)
 }

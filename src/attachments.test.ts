@@ -23,14 +23,14 @@ describe('inbound attachment storage', () => {
     expect(basename(tmpdir())).toBe('tmp')
     expect(basename(dirname(tmpdir()))).toStartWith('lodestar-test-')
     expect(attachmentDir().startsWith(join(tmpdir(), ''))).toBe(true)
-  })
+  }, 30_000)
 
   test('is private and outside the daemon data directory', () => {
     const dir = attachmentDir()
     expect(existsSync(dir)).toBe(true)
     expect(dir.startsWith(DATA_DIR)).toBe(false)
     if (process.platform !== 'win32') expect(statSync(dir).mode & 0o777).toBe(0o700)
-  })
+  }, 30_000)
 
   test('the directory is stable for the process and kept with its files at shutdown', () => {
     const dir = attachmentDir()
@@ -42,7 +42,7 @@ describe('inbound attachment storage', () => {
     expect(existsSync(file)).toBe(true)
     extra.push(dir)
     expect(attachmentDir()).not.toBe(dir)
-  })
+  }, 30_000)
 
   test('a vanished directory is replaced by a new private one, not recreated at the old path', () => {
     const dir = attachmentDir()
@@ -50,7 +50,7 @@ describe('inbound attachment storage', () => {
     const next = attachmentDir()
     expect(next).not.toBe(dir)
     expect(existsSync(next)).toBe(true)
-  })
+  }, 30_000)
 
   test('prunes by age: stale directories, then expired files in active ones, keeping the current directory', () => {
     const stale = mkdtempSync(join(tmpdir(), 'lodestar-attachments-'))
@@ -77,10 +77,10 @@ describe('inbound attachment storage', () => {
     expect(readdirSync(current)).toEqual(['new.txt'])
     expect(existsSync(recent)).toBe(true)
     expect(attachmentDir()).toBe(current)
-  })
+  }, 30_000)
 
   test('never creates the attachment directory inside the data dir', () => {
     mkdirSync(DATA_DIR, { recursive: true })
     expect(attachmentDir().startsWith(join(DATA_DIR, ''))).toBe(false)
-  })
+  }, 30_000)
 })

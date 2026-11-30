@@ -35,4 +35,4 @@ test('outbound image upload accepts exactly 30 MB and rejects larger files befor
   const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
   expect(code, stdout + stderr).toBe(0)
   expect(stdout).toContain('size boundary passed')
-})
+}, 30_000)

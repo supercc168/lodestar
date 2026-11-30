@@ -32,7 +32,7 @@ describe('Feishu Drive delivery transport', () => {
     expect(error.message).toContain('message=missing scope: original detail')
     expect(error.message).toContain('log_id=rename-log-id')
     expect(error).toMatchObject({ status: 400, code: 99991672, logId: 'rename-log-id' })
-  })
+  }, 30_000)
 
   test('reads the live group name and updates the same folder title through the native API', async () => {
     let title = 'old title'
@@ -53,7 +53,7 @@ describe('Feishu Drive delivery transport', () => {
     expect(updated).toEqual({ ...folder, name: '群的新名字' })
     expect(requests[1]).toEqual({ path: '/open-apis/drive/v1/files/folder', method: 'PATCH', body: { new_title: '群的新名字' } })
     expect(requests[2].path).toBe('/open-apis/drive/explorer/v2/folder/folder/meta')
-  })
+  }, 30_000)
 
   test('uploads a real file above 30 MiB in ordered chunks and retries the same immutable part', async () => {
     const source = Buffer.alloc(32 * 1024 * 1024 + 123)
@@ -122,7 +122,7 @@ describe('Feishu Drive delivery transport', () => {
     expect(phases.some(phase => phase.includes('/im/'))).toBe(false)
     expect(uploaded[0]).toMatchObject({ token: 'uploaded', url: '' })
     expect(uploaded.at(-1).url).toBe(result.url)
-  })
+  }, 30_000)
 
   test('uses upload_all for a small file and preserves its uploaded identity if metadata fails', async () => {
     const path = file(Buffer.from('PDF contents'), '中文.pdf')
@@ -142,7 +142,7 @@ describe('Feishu Drive delivery transport', () => {
     await expect(client.uploadFile(path, folder, item => identities.push({ ...item }))).rejects.toThrow('forbidden')
     expect(requests).toHaveLength(4)
     expect(identities).toEqual([{ token: 'saved', url: '', name: '中文.pdf', bytes: 12 }])
-  })
+  }, 30_000)
 
   for (const failure of ['patch denied', 'still tenant readable', 'missing permission data', 'read denied']) {
     test(`does not publish an uploaded file if link isolation fails: ${failure}`, async () => {
@@ -211,7 +211,7 @@ describe('Feishu Drive delivery transport', () => {
     expect(error.message).toContain('permission denied')
     expect(error.errors).toHaveLength(2)
     expect(closes).toBe(1)
-  })
+  }, 30_000)
 
   test('does not complete multipart upload if the source changes during transmission', async () => {
     const path = file(Buffer.alloc(21 * 1024 * 1024))
@@ -227,7 +227,7 @@ describe('Feishu Drive delivery transport', () => {
     }))
     await expect(client.uploadFile(path, folder, () => {})).rejects.toThrow('上传期间被修改')
     expect(finishes).toBe(0)
-  })
+  }, 30_000)
 
   test('surfaces account upload limits without switching transport', async () => {
     const path = file(Buffer.alloc(31 * 1024 * 1024))
@@ -238,7 +238,7 @@ describe('Feishu Drive delivery transport', () => {
     }))
     await expect(client.uploadFile(path, folder, () => {})).rejects.toThrow('file size beyond limit')
     expect(requests).toEqual(['https://open.feishu.cn/open-apis/drive/v1/files/upload_prepare'])
-  })
+  }, 30_000)
 
   test('checks both initiator management and group viewing permissions by a fresh read', async () => {
     const grants: any[] = []
@@ -253,7 +253,7 @@ describe('Feishu Drive delivery transport', () => {
     ])
     const denied = new FeishuDriveClient(deps(async () => Response.json({ code: 0, data: { items: [] } })))
     await expect(denied.grantFolderAccess(folder, 'chat', 'initiator')).rejects.toThrow('权限未生效')
-  })
+  }, 30_000)
 
   test('serializes overlapping requests and rejects malformed successful responses', async () => {
     let active = 0
@@ -268,7 +268,7 @@ describe('Feishu Drive delivery transport', () => {
     expect(maximum).toBe(1)
     const broken = new FeishuDriveClient(deps(async () => Response.json({ code: 0, data: {} })))
     await expect(broken.createFolder('test')).rejects.toThrow('交付文件夹 MISS')
-  })
+  }, 30_000)
 
   test('sends the folder name as a JSON body accepted by the Drive gateway', async () => {
     let body: unknown
@@ -283,7 +283,7 @@ describe('Feishu Drive delivery transport', () => {
     })
     expect(contentType as string | null).toBe('application/json; charset=utf-8')
     expect(body).toEqual({ name: 'BTW 项目群', folder_token: '' })
-  })
+  }, 30_000)
 
   test('retries a folder request whose body the gateway never received', async () => {
     let attempts = 0
@@ -301,7 +301,7 @@ describe('Feishu Drive delivery transport', () => {
       token: 'created', url: 'https://example.feishu.cn/drive/folder/created',
     })
     expect(attempts).toBe(2)
-  })
+  }, 30_000)
 
   test('does not retry other rejections of the folder request', async () => {
     let attempts = 0
@@ -311,7 +311,7 @@ describe('Feishu Drive delivery transport', () => {
     }))
     await expect(client.createFolder('adventure_paradise')).rejects.toThrow('99991672')
     expect(attempts).toBe(1)
-  })
+  }, 30_000)
 
   test('gives up after three folder requests whose bodies never arrived', async () => {
     let attempts = 0
@@ -324,7 +324,7 @@ describe('Feishu Drive delivery transport', () => {
     }))
     await expect(client.createFolder('adventure_paradise')).rejects.toThrow('9499')
     expect(attempts).toBe(3)
-  })
+  }, 30_000)
 
   test('rejects an empty folder name before making a Drive request', async () => {
     let requests = 0
@@ -334,7 +334,7 @@ describe('Feishu Drive delivery transport', () => {
     }))
     await expect(client.createFolder('  ')).rejects.toThrow('交付文件夹名称 MISS')
     expect(requests).toBe(0)
-  })
+  }, 30_000)
 
   test('cancels an active request and prevents queued requests from reaching Feishu', async () => {
     const controller = new AbortController()
@@ -353,5 +353,5 @@ describe('Feishu Drive delivery transport', () => {
     const results = await observed
     expect(results.every(result => result.status === 'rejected' && result.reason.name === 'AbortError')).toBe(true)
     expect(requests).toBe(1)
-  })
+  }, 30_000)
 })

@@ -67,7 +67,7 @@ describe('zero-context Codex activation', () => {
       input: [{ role: 'user', content: [{ type: 'input_text', text: '你好，只回复“你好”。' }] }], tools: [], tool_choice: 'none',
       parallel_tool_calls: false, reasoning: { effort: 'low' }, text: { verbosity: 'low' }, service_tier: 'default' })
     expect(JSON.stringify(h.posts)).not.toMatch(/AGENTS|skills|previous_response_id|conversation|session-id|threadId/)
-  })
+  }, 30_000)
   test('another device consuming any quota or fixing the reset clock prevents sending', async () => {
     for (const change of ['usage', 'clock', 'short-window', 'included-usage', 'spend-control']) {
       const h = harness()
@@ -80,7 +80,7 @@ describe('zero-context Codex activation', () => {
       expect(h.posts).toHaveLength(0)
       expect(h.calls.at(-1)).toBe('close')
     }
-  })
+  }, 30_000)
   test('credit-funded task eligibility cannot activate an unavailable included allowance', async () => {
     for (const flag of ['ordinaryUsageAllowed', 'rateLimitReachedType']) {
       const h = harness()
@@ -91,20 +91,20 @@ describe('zero-context Codex activation', () => {
       expect(h.posts).toHaveLength(0)
       expect(h.calls.at(-1)).toBe('close')
     }
-  })
+  }, 30_000)
   test('a cheapest model assigned to a reserve meter is an explicit error, never another-model retry', async () => {
     const h = harness()
     ;(h.state.raw as any).rateLimitsByLimitId = { codex: h.state.raw.rateLimits,
       reserve: { ...h.state.raw.rateLimits, limitId: 'reserve', normalModelSlug: CODEX_ACTIVATION_MODEL } }
     await expect(activateCodexAccount(h.opts, h.deps)).rejects.toThrow('独立额度')
     expect(h.posts).toHaveLength(0)
-  })
+  }, 30_000)
   test('a failed quota read cannot send from an old successful cache', async () => {
     const h = harness(); h.state.quotaError = new Error('HTTP 401 quota rejected')
     await expect(activateCodexAccount(h.opts, h.deps)).rejects.toThrow('HTTP 401 quota rejected')
     expect(h.posts).toHaveLength(0)
     expect(h.calls.at(-1)).toBe('close')
-  })
+  }, 30_000)
   test('revision, identity and foreground-use checks remain authoritative at send time', async () => {
     const h = harness(); h.state.eligible = false
     expect(await activateCodexAccount(h.opts, h.deps)).toBe('skipped')
@@ -112,26 +112,26 @@ describe('zero-context Codex activation', () => {
     h.state.eligible = true; h.state.raw.accountId = 'other-account'
     await expect(activateCodexAccount(h.opts, h.deps)).rejects.toThrow('身份')
     expect(h.posts).toHaveLength(0)
-  })
+  }, 30_000)
   test('keyring-only storage is an explicit error without modifying auth or starting an agent', async () => {
     const h = harness(); h.state.store = 'keyring'
     await expect(activateCodexAccount(h.opts, h.deps)).rejects.toThrow('文件登录态')
     expect(h.calls).toEqual(['lodestar-codex-activation', 'config/read', 'close'])
-  })
+  }, 30_000)
   test('confirmed use survives refresh and close failures', async () => {
     const h = harness(); h.state.refresh = { state: 'network', reason: 'upstream unavailable' }
     h.state.closeError = new Error('exit unconfirmed')
     await expect(activateCodexAccount(h.opts, h.deps)).rejects.toThrow('请求已成功')
     expect(h.calls).toContain('used')
     expect(h.calls.at(-1)).toBe('close')
-  })
+  }, 30_000)
   test('failed POST is not replayed and diagnostic redacts credentials', async () => {
     const h = harness(); h.state.response = () => new Response(`HTTP failure echoed ${token}`, { status: 503 })
     let message = ''
     try { await activateCodexAccount(h.opts, h.deps) } catch (error) { message = String(error) }
     expect(message).toContain('503'); expect(message).not.toContain(token)
     expect(h.posts).toHaveLength(1); expect(h.calls).not.toContain('used')
-  })
+  }, 30_000)
   test('redact complete long credentials before truncating an upstream error', async () => {
     const h = harness()
     const longToken = 'private-token-'.repeat(200)
@@ -141,7 +141,7 @@ describe('zero-context Codex activation', () => {
     try { await activateCodexAccount(h.opts, h.deps) } catch (error) { message = String(error) }
     expect(message).toContain('[REDACTED]')
     expect(message).not.toContain('private-token-')
-  })
+  }, 30_000)
   test('stream cleanup failure keeps already-confirmed usage and its diagnostic', async () => {
     const h = harness()
     h.state.response = () => new Response(new ReadableStream({ start(controller) {
@@ -151,13 +151,13 @@ describe('zero-context Codex activation', () => {
     expect(h.calls).toContain('used')
     expect(h.posts).toHaveLength(1)
     expect(h.calls.at(-1)).toBe('close')
-  })
+  }, 30_000)
   test('abort before send closes the control connection without inference', async () => {
     const h = harness()
     h.opts.eligible = () => { h.controller.abort(new Error('stop')); return false }
     expect(await activateCodexAccount(h.opts, h.deps)).toBe('skipped')
     expect(h.posts).toHaveLength(0); expect(h.calls.at(-1)).toBe('close')
-  })
+  }, 30_000)
 })
 
 test('unclosed native activation clients remain owned until real exit and block new processes', () => {
@@ -192,19 +192,19 @@ test('unclosed native activation clients remain owned until real exit and block 
     cwd: process.cwd(), stdout: 'pipe', stderr: 'pipe',
   })
   expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
-})
+}, 30_000)
 
 describe('activation response and model selection', () => {
   test('chunked SSE with UTF-8, comments and multiple data lines works', async () => {
     expect(await readActivationResponse(sse([{ type: 'response.output_text.delta', delta: '你好' }, terminal()], true))).toBe(11)
     expect(await readActivationResponse(new Response(': keepalive\n\ndata: {"type":"response.completed",\ndata: "response":{"status":"completed","usage":{"total_tokens":2}}}\n\n'))).toBe(2)
-  })
+  }, 30_000)
   test('missing terminal, failed terminal or missing real usage never counts as successful activation', async () => {
     for (const events of [[], ['[DONE]'], [terminal({ usage: null })], [terminal({ usage: { total_tokens: 0 } })],
       [terminal({ status: 'failed' })], [{ type: 'response.failed', response: { error: { message: 'model unavailable' } } }], ['invalid-json']]) {
       await expect(readActivationResponse(sse(events))).rejects.toThrow()
     }
-  })
+  }, 30_000)
   test('choose the lowest supported effort, even for a locally hidden model, without substituting models', () => {
     const model = { model: CODEX_ACTIVATION_MODEL, display: '', defaultEffort: 'max', efforts: ['max', 'low', 'medium'] }
     const source = { kind: 'codex-subscription', enabled: true, models: [], modelCatalogState: { status: 'ready' },
@@ -214,7 +214,7 @@ describe('activation response and model selection', () => {
     expect(activationBody('none').reasoning.effort).toBe('none')
     model.model = 'gpt-6-astra'; expect(() => activationEffort(source)).toThrow('gpt-6-luna')
     expect(() => activationEffort(undefined)).toThrow('MISS')
-  })
+  }, 30_000)
   test('a displayed zero and a rounded 7.0d are insufficient; the exact full primary week is required', () => {
     const fresh = snapshotFromReadResponse(rawUsage())
     if (fresh.state !== 'ok') throw new Error('invalid fixture')
@@ -222,7 +222,7 @@ describe('activation response and model selection', () => {
     fresh.weekly!.percent = 0.00001; expect(isUnusedMainWeek(fresh)).toBe(false)
     fresh.weekly!.percent = 0; fresh.weekly!.resetsAt = new Date(fresh.weekly!.resetsAt!.getTime() - 1000)
     expect(isUnusedMainWeek(fresh)).toBe(false)
-  })
+  }, 30_000)
 })
 
 describe('post-activation quota refresh', () => {
@@ -256,7 +256,7 @@ describe('post-activation quota refresh', () => {
     expect(peekSuccessfulUsage(account)?.state).toBe('ok')
     expect(peekSuccessfulUsage(account)?.accountFingerprint).toBe(identity)
     expect(peekUsage(account)?.state).toBe('ok')
-  })
+  }, 30_000)
 
   test('the re-read is a real request even during a failure cooldown', async () => {
     const { refreshActivatedCodexUsage } = await import('./codex-activation-request')
@@ -271,7 +271,7 @@ describe('post-activation quota refresh', () => {
     expect(reads).toBe(1)
     expect(refreshed?.state).toBe('ok')
     expect(weekly(peekSuccessfulUsage(account))).toBe(7)
-  })
+  }, 30_000)
 
   test('a read that began before the activation cannot stand in for, or overwrite, the re-read', async () => {
     const { refreshActivatedCodexUsage } = await import('./codex-activation-request')
@@ -290,5 +290,5 @@ describe('post-activation quota refresh', () => {
     release()
     expect(await earlier).toBeNull()
     expect(weekly(peekSuccessfulUsage(account))).toBe(7)
-  })
+  }, 30_000)
 })

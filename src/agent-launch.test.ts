@@ -1,4 +1,4 @@
-import { describe, expect, mock, spyOn, test } from 'bun:test'
+import { afterAll, describe, expect, mock, spyOn, test } from 'bun:test'
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -13,18 +13,23 @@ import './token-source-openrouter'
 // codex-process 在本文件被 mock.module 顶替(构造期替身,见下)。prototype 级单测
 // (threadParams 线格式)需要真实类,故在 mock 注册前捕获原始引用。
 const RealCodexProcess = codexProcess.CodexProcess
+// mock.module 是进程级作用域。本文件只应在自己的用例里接管 spawn；文件结束后把替身
+// 交给真实 child_process，否则后面文件的 agy / DSH / git 子进程都会拿到 pid=4242 的假进程。
+let fakeBackendSpawn = true
+const realChildProcess = require('node:child_process') as typeof import('node:child_process')
+afterAll(() => { fakeBackendSpawn = false })
+
 
 // ── 子进程替身 ─────────────────────────────────────────────────────────
 // 各后端都在构造期真实 spawn(app-server / dsh runtime / reclaude):用例只验
 // agent-launch 的接线面,故用替身顶掉进程创建。spread 保留其余真实实现。
 mock.module('node:child_process', () => {
-  const actual = require('node:child_process') as typeof import('node:child_process')
+  const actual = realChildProcess
   return {
     ...actual,
-    // 只顶替后端进程自身的 spawn:git 等外部命令交回真实实现,否则替身会随
-    // mock.module 的进程级作用域泄漏,毁掉其他文件的 git 用例(--randomize 顺序不定)。
+    // 只在本文件运行期间顶替后端进程自身的 spawn；文件结束后一律交回真实实现。
     spawn: (command: any, ...args: any[]) => {
-      if (String(command).includes('git')) return (actual.spawn as any)(command, ...args)
+      if (!fakeBackendSpawn || String(command).includes('git')) return (actual.spawn as any)(command, ...args)
       const child = new EventEmitter() as any
       child.stdout = new PassThrough()
       child.stderr = new PassThrough()

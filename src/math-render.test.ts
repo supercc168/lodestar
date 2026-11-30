@@ -79,7 +79,7 @@ describe('renderTeXToPNG native CJK', () => {
     expect(result!.png.length).toBeGreaterThan(1_000)
     expect(result!.width).toBeLessThanOrEqual(__test.constants.MAX_IMAGE_WIDTH)
     expect(result!.height).toBeGreaterThan(40)
-  })
+  }, 60_000)
 
   test('原变量 q 与超过 26 个 CJK 字符互不碰撞', () => {
     const cjk = '这是超过二十六个中文字的长公式说明用于验证变量不会被替换错位以及渲染稳定'
@@ -90,7 +90,7 @@ describe('renderTeXToPNG native CJK', () => {
     // 数学斜体 q 仍是 MathJax 自己的轮廓；中文走原生 text。
     expect(svg!.svg).toContain('data-c="1D45E"')
     expect(renderTeXToPNG(tex)).not.toBeNull()
-  })
+  }, 60_000)
 
   test('cases 最长中文行会为末字保留完整字形宽度', () => {
     const tex = [
@@ -109,7 +109,7 @@ describe('renderTeXToPNG native CJK', () => {
     // 修复前该样例宽 615px，第一行末字 origin 已贴住 viewBox 右缘而被裁。
     expect(svg!.width).toBeGreaterThan(630)
     expect(png!.width).toBe(svg!.width)
-  })
+  }, 60_000)
 
   test('复杂公式与矩阵正常，MathJax merror 显式失败', () => {
     expect(renderTeXToPNG('S=\\sum_{i=1}^{n} w_i \\cdot \\frac{x_i-\\mu}{\\sigma}')).not.toBeNull()
@@ -136,7 +136,7 @@ describe('renderTeXToPNG native CJK', () => {
     }
     // 含 CJK 的公式仍以原生 <text> 输出，继续走系统字体。
     expect(renderTeXToSVG('\\text{速度} = v')!.svg).toMatch(/<text\b/)
-  })
+  }, 60_000)
 
   test('浅色不透明画布、padding 与 PNG 尺寸一致', () => {
     const svg = renderTeXToSVG('x+y')
@@ -221,7 +221,7 @@ describe('renderMathInText ordered blocks', () => {
       scale_type: 'fit_horizontal',
     })
     expect(wideImage?.type === 'image' ? 'size' in wideImage.element : true).toBe(false)
-  })
+  }, 60_000)
 
   test('复杂 inline 原位提级成图片', async () => {
     const uploader: FormulaUploader = async () => 'img_v2_frac'

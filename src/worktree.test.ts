@@ -33,7 +33,7 @@ describe('worktree temp groups', () => {
     expect(tempChatNamesUnderWorktree(names, 'x[feature]')).toEqual(['x[feature]*0821-1337', 'x[feature]*修复登录'])
     expect(tempChatNamesUnderWorktree(names, 'x')).toEqual(['x*修复登录'])
     expect(tempChatNamesUnderWorktree([], 'x[feature]')).toEqual([])
-  })
+  }, 30_000)
 })
 
 describe('project worktrees', () => {
@@ -63,7 +63,7 @@ describe('project worktrees', () => {
     const [, removed] = await Promise.all([creating, removing])
     expect(removeEntered).toBe(true)
     expect(removed.removedWorktree).toBe(true)
-  })
+  }, 30_000)
 
   test('keeps different projects concurrent and releases the lock after errors (upstream ec149d7)', async () => {
     const first = initRepo().repo
@@ -86,7 +86,7 @@ describe('project worktrees', () => {
       throw new Error('expected lock probe')
     })).rejects.toThrow('expected lock probe')
     await expect(withProjectWorktreeLock(first, async () => 'recovered')).resolves.toBe('recovered')
-  })
+  }, 30_000)
 
   test('creates sibling worktree and lists it from work branches', () => {
     const { root, repo } = initRepo()
@@ -106,7 +106,7 @@ describe('project worktrees', () => {
       mounted: true,
       dirtyCount: 0,
     })
-  })
+  }, 30_000)
 
   test('refuses to remove a dirty worktree', () => {
     const { repo } = initRepo()
@@ -114,7 +114,7 @@ describe('project worktrees', () => {
     writeFileSync(join(result.worktreePath, 'scratch.txt'), 'dirty\n')
 
     expect(() => removeProjectWorktreeIfClean(repo, 'feishu', 'dirty-work')).toThrow(/uncommitted/)
-  })
+  }, 30_000)
 
   test('refuses to remove work branches mounted outside the managed sibling path', () => {
     const { root, repo } = initRepo()
@@ -124,7 +124,7 @@ describe('project worktrees', () => {
     expect(() => removeProjectWorktreeIfClean(repo, 'feishu', 'manual')).toThrow(/outside managed path/)
     expect(existsSync(outside)).toBe(true)
     expect(git(outside, ['branch', '--show-current']).trim()).toBe('work/manual')
-  })
+  }, 30_000)
 
   test('rejects an unrelated repository at the managed path before remote disband can start', () => {
     const { root, repo } = initRepo()
@@ -134,7 +134,7 @@ describe('project worktrees', () => {
 
     expect(() => removeProjectWorktreeIfClean(repo, 'feishu', 'unrelated')).toThrow(/not a registered worktree/)
     expect(existsSync(unrelated)).toBe(true)
-  })
+  }, 30_000)
 
   test.skipIf(process.platform === 'win32')('preserves quoted and newline-containing paths in the Git worktree registry', () => {
     const { root, repo } = initRepo()
@@ -163,7 +163,7 @@ describe('project worktrees', () => {
       .toBe('# shared instructions')
     rmSync(join(first.worktreePath, 'AGENTS.PROMPT.md'))
     expect(removeProjectWorktreeIfClean(aliasRepo, 'feishu', 'Prompt-work').removedWorktree).toBe(true)
-  })
+  }, 30_000)
 
   test('removes clean worktree directory but keeps branch discoverable', () => {
     const { repo } = initRepo()
@@ -179,7 +179,7 @@ describe('project worktrees', () => {
     expect(entries[0]?.mounted).toBe(false)
     expect(entries[0]?.worktreePath).toBeNull()
     expect(entries[0]?.expectedPath).toBe(result.worktreePath)
-  })
+  }, 30_000)
 
   test('rebases archived branches to latest project head when reactivated', () => {
     const { repo } = initRepo()
@@ -196,7 +196,7 @@ describe('project worktrees', () => {
     expect(reactivated.createdWorktree).toBe(true)
     expect(git(repo, ['rev-parse', 'work/archived-work']).trim()).toBe(latestProjectHead)
     expect(git(reactivated.worktreePath, ['rev-parse', 'HEAD']).trim()).toBe(latestProjectHead)
-  })
+  }, 30_000)
 
   test('marks merged and stale work branches', () => {
     const { repo } = initRepo()
@@ -218,7 +218,7 @@ describe('project worktrees', () => {
 
     const updated = listProjectWorktrees(repo, 'feishu')
     expect(updated.find(e => e.slug === 'stale-work')?.state).toBe('stale')
-  })
+  }, 30_000)
 
   test('ignores AI-prefixed work branches in managed wt lists', () => {
     const { repo } = initRepo()
@@ -229,7 +229,7 @@ describe('project worktrees', () => {
     const entries = listProjectWorktrees(repo, 'feishu')
 
     expect(entries.map(e => e.slug)).toEqual(['feature-worktree'])
-  })
+  }, 30_000)
 
   test('finds first-segment agents file for managed worktree branches', () => {
     const { repo } = initRepo()
@@ -239,7 +239,7 @@ describe('project worktrees', () => {
     expect(
       readWorktreeInstructionsForManagedBranch(result.worktreePath, repo, 'feishu')?.path,
     ).toBe(join(result.worktreePath, 'agents.avatar.md'))
-  })
+  }, 30_000)
 
   test('skips full dashed slug agents files for managed worktree branches', () => {
     const { repo } = initRepo()
@@ -247,7 +247,7 @@ describe('project worktrees', () => {
     writeFileSync(join(result.worktreePath, 'agents.avatar-art.md'), '# extra rules\n')
 
     expect(readWorktreeInstructionsForManagedBranch(result.worktreePath, repo, 'feishu')).toBeNull()
-  })
+  }, 30_000)
 
   test('reads slug-specific AGENTS content for managed worktree branches', () => {
     const { repo } = initRepo()
@@ -261,7 +261,7 @@ describe('project worktrees', () => {
       content: '# extra rules\n- be loud',
       slug: 'prompt-work',
     })
-  })
+  }, 30_000)
 
   test('skips mismatched slug-specific AGENTS files', () => {
     const { repo } = initRepo()
@@ -269,7 +269,7 @@ describe('project worktrees', () => {
     writeFileSync(join(result.worktreePath, 'agents.other.md'), '# extra rules\n')
 
     expect(readWorktreeInstructionsForManagedBranch(result.worktreePath, repo, 'feishu')).toBeNull()
-  })
+  }, 30_000)
 
   test('ordinary checkouts on user branches under work/ have no managed instructions', () => {
     const { repo } = initRepo()
@@ -279,14 +279,14 @@ describe('project worktrees', () => {
       git(repo, ['checkout', '-q', '-b', branch])
       expect(readWorktreeInstructionsForManagedBranch(repo, repo, 'feishu')).toBeNull()
     }
-  })
+  }, 30_000)
 
   test('skips slug-specific AGENTS files outside managed worktree branches', () => {
     const { repo } = initRepo()
     writeFileSync(join(repo, 'agents.main.md'), '# extra rules\n')
 
     expect(readWorktreeInstructionsForManagedBranch(repo, repo, 'feishu')).toBeNull()
-  })
+  }, 30_000)
 
   test('skips managed-branch AGENTS lookup in non-git project directories', () => {
     const root = mkdtempSync(join(tmpdir(), 'lodestar-wt-nongit-'))
@@ -296,7 +296,7 @@ describe('project worktrees', () => {
     writeFileSync(join(projectDir, 'agents.prompt.md'), '# extra rules\n')
 
     expect(readWorktreeInstructionsForManagedBranch(projectDir, projectDir, 'test1')).toBeNull()
-  })
+  }, 30_000)
 
   test('skips managed-branch AGENTS lookup in unborn git repositories', () => {
     const root = mkdtempSync(join(tmpdir(), 'lodestar-wt-unborn-'))
@@ -307,7 +307,7 @@ describe('project worktrees', () => {
     writeFileSync(join(projectDir, 'agents.prompt.md'), '# extra rules\n')
 
     expect(readWorktreeInstructionsForManagedBranch(projectDir, projectDir, 'test1')).toBeNull()
-  })
+  }, 30_000)
 })
 
 function initRepo(): { root: string; repo: string } {

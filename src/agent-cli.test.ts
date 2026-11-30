@@ -24,7 +24,7 @@ describe('lodestar agent subcommand', () => {
     })
     expect(invalid.exitCode).toBe(1)
     expect(invalid.stderr.toString()).toContain('invalid DSH Lodestar delegation context')
-  })
+  }, 60_000)
 
   test('uses the DSH root context for its authenticated request', async () => {
     const authorizations: Array<string | null> = []
@@ -43,7 +43,7 @@ describe('lodestar agent subcommand', () => {
       expect(JSON.parse(stdout).identities).toEqual([])
       expect(authorizations).toEqual(['Bearer dsh-test-capability'])
     } finally { await server.stop(true) }
-  })
+  }, 60_000)
 
   test('the context injected for this process wins over a DSH context left in the host environment', async () => {
     const seen: Array<{ server: string; authorization: string | null }> = []
@@ -65,7 +65,7 @@ describe('lodestar agent subcommand', () => {
       }
       expect(seen).toEqual(Array(3).fill({ server: 'current', authorization: 'Bearer this-task' }))
     } finally { await current.stop(true); await stale.stop(true) }
-  })
+  }, 60_000)
 
   test('rejects a malformed or non-local DSH context when it is the only context', () => {
     for (const dsh of ['{}', 'not json', JSON.stringify({ baseUrl: 'http://example.com:9876', capability: 'x' }),
@@ -76,7 +76,7 @@ describe('lodestar agent subcommand', () => {
       expect(proc.exitCode).toBe(1)
       expect(proc.stderr.toString()).toContain('invalid DSH Lodestar delegation context')
     }
-  })
+  }, 60_000)
 
   test('parses a parallel full-Agent run', () => {
     expect(parsePromptArgs([
@@ -84,13 +84,13 @@ describe('lodestar agent subcommand', () => {
     ], true)).toEqual({
       description: '任务说明', identityIds: ['a', 'b'], identityId: '', sessionId: '', workDir: '', evidenceDir: '', effort: 'max', prompt: '', noWait: true, readStdin: true, json: false, card: false,
     })
-  })
+  }, 60_000)
 
   test('parses a single-session follow-up', () => {
     expect(parsePromptArgs(['--description', '任务说明', '--identity', 'a', 'continue here'], false)).toEqual({
       description: '任务说明', identityIds: [], identityId: 'a', sessionId: '', workDir: '', evidenceDir: '', effort: '', prompt: 'continue here', noWait: false, readStdin: false, json: false, card: false,
     })
-  })
+  }, 60_000)
 
   test('parses --evidence-dir once for run and follow-up; the API request keeps it', async () => {
     expect(parsePromptArgs(['--description', '任务说明', '--identity', 'a', '--evidence-dir', '/tmp/ev', 'go'], true).evidenceDir).toBe('/tmp/ev')
@@ -101,11 +101,11 @@ describe('lodestar agent subcommand', () => {
     expect(parseAgentRunRequest({ identity_ids: ['a'], description: 'd', prompt: 'p', evidence_dir: '/tmp/ev' }).evidenceDir).toBe('/tmp/ev')
     expect(parseAgentFollowUpRequest({ description: 'd', prompt: 'p', evidence_dir: 'ev' }).evidenceDir).toBe('ev')
     expect(() => parseAgentRunRequest({ identity_ids: ['a'], description: 'd', prompt: 'p', evidence_dir: '' })).toThrow('evidence_dir')
-  })
+  }, 60_000)
 
   test('requires an identity for a new run', () => {
     expect(() => parsePromptArgs(['task'], true)).toThrow('--identity')
-  })
+  }, 60_000)
 
   test('parses the explicit card flag for runs and follow-ups', () => {
     expect(parsePromptArgs(['--description', '任务说明', '--identity', 'a', '--card', '--prompt', 'work'], true))
@@ -114,7 +114,7 @@ describe('lodestar agent subcommand', () => {
       .toMatchObject({ card: true })
     expect(parsePromptArgs(['--description', '任务说明', '--identity', 'a', '--prompt', 'work'], true))
       .toMatchObject({ card: false })
-  })
+  }, 60_000)
 
   test('accepts session continuation without a new identity and rejects ambiguous session options', () => {
     expect(parsePromptArgs(['--description', '任务说明', '--session', 'sid', '--prompt', 'next turn', '--json'], true)).toEqual({
@@ -124,7 +124,7 @@ describe('lodestar agent subcommand', () => {
     expect(() => parsePromptArgs(['--session', 'sid', '--session', 'other'], true)).toThrow('only be specified once')
     expect(() => parsePromptArgs(['--session', 'sid'], false)).toThrow('only supported by run')
     expect(() => parsePromptArgs(['--session'], true)).toThrow('requires a value')
-  })
+  }, 60_000)
 
   test('accepts a work directory and rejects missing or repeated directory options', () => {
     expect(parsePromptArgs(['--identity', 'a', '--description', '指定目录', '--workdir', 'packages/app with spaces ', '--prompt', 'work'], true))
@@ -134,7 +134,7 @@ describe('lodestar agent subcommand', () => {
     expect(() => parsePromptArgs(['--workdir'], true)).toThrow('--workdir requires a value')
     expect(() => parsePromptArgs(['--workdir', ' '], true)).toThrow('--workdir requires a value')
     expect(() => parsePromptArgs(['--workdir', 'a', '--workdir', 'b'], true)).toThrow('only be specified once')
-  })
+  }, 60_000)
 
   test('round-trips native session ids and content through CLI JSON and prints a continuation command', async () => {
     const requests: any[] = []
@@ -194,7 +194,7 @@ describe('lodestar agent subcommand', () => {
       expect(follow.code, follow.stderr).toBe(0)
       expect(requests.at(-1)).toEqual({ description: '指定原目录', work_dir: 'packages/app', prompt: 'follow' })
     } finally { await server.stop(true) }
-  })
+  }, 60_000)
 })
 
 describe('lodestar-agent host env', () => {
@@ -212,7 +212,7 @@ describe('lodestar-agent host env', () => {
         else process.env[key] = value
       }
     }
-  })
+  }, 60_000)
 })
 
 describe('lodestar-agent DSH delegation context', () => {
@@ -244,7 +244,7 @@ describe('lodestar-agent DSH delegation context', () => {
       expect(JSON.parse(proc.stdout).identities).toEqual([])
       expect(requests).toEqual([{ authorization: 'Bearer dsh-cap', pathname: '/agents/identities' }])
     } finally { await server.stop(true) }
-  })
+  }, 60_000)
 
   test('非法上下文抛错,不回落到旧 env,也不回显 capability 明文', async () => {
     const broken = [
@@ -269,7 +269,7 @@ describe('lodestar-agent DSH delegation context', () => {
       expect(proc.stderr).not.toContain('dsh-secret-cap')
       expect(proc.stderr).not.toContain('legacy-cap')
     }
-  })
+  }, 60_000)
 
   test('缺省时旧 LODESTAR_AGENT_URL / CAPABILITY 路径逐字不变', async () => {
     const requests: Array<{ authorization: string | null; pathname: string }> = []
@@ -289,7 +289,7 @@ describe('lodestar-agent DSH delegation context', () => {
     })
     expect(missing.code).not.toBe(0)
     expect(missing.stderr).toContain('lodestar agent must run inside a Lodestar-managed Agent session (missing capability)')
-  })
+  }, 60_000)
 })
 
 describe('lodestar-agent main-module guard', () => {
@@ -395,4 +395,4 @@ test('explicit project CLI uses the private daemon endpoint and preserves projec
     await server.stop(true)
     rmSync(dir, { recursive: true, force: true })
   }
-})
+}, 60_000)

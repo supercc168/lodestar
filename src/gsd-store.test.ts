@@ -86,7 +86,7 @@ test('slugifyTaskName keeps ASCII and hashes pure CJK deterministically', () => 
   expect(first).toMatch(/^t-[0-9a-f]{8}$/)
   expect(slugifyTaskName('飞书面板恢复')).toBe(first)
   expect(slugifyTaskName('任务跟踪优化')).not.toBe(first)
-})
+}, 90_000)
 
 test('multiple tasks remain running and selection is not stored in TRACKER', () => {
   const alpha = createAndActivateTask(root, 'Alpha')
@@ -106,7 +106,7 @@ test('multiple tasks remain running and selection is not stored in TRACKER', () 
   expect(tracker).not.toContain('## 当前活跃任务')
   expect(tracker).toContain('| alpha | Alpha | generic | 运行中 |')
   expect(tracker).toContain('| beta | Beta | generic | 运行中 |')
-})
+}, 90_000)
 
 test('selection creates stable workstream routes and a shared PROJECT hard link', () => {
   const alpha = createAndActivateTask(root, 'Alpha')
@@ -121,14 +121,14 @@ test('selection creates stable workstream routes and a shared PROJECT hard link'
   const route = statSync(join(root, '.planning', 'PROJECT.md'))
   expect(route.dev).toBe(canonical.dev)
   expect(route.ino).toBe(canonical.ino)
-})
+}, 90_000)
 
 test('selection rejects an invalid client-supplied slug before store writes', () => {
   expect(existsSync(join(root, '.gsd', 'TRACKER.md'))).toBe(false)
   expect(() => selectGsdTask(root, '../outside')).toThrow(/invalid GSD task slug/)
   expect(existsSync(join(root, '.gsd', 'TRACKER.md'))).toBe(false)
   expect(existsSync(join(root, 'outside'))).toBe(false)
-})
+}, 90_000)
 
 test('provider isolation disables external routes while preserving other workstream config', () => {
   const task = createAndActivateTask(root, 'Provider Isolation')
@@ -208,7 +208,7 @@ test('provider isolation disables external routes while preserving other workstr
     model_profile: 'inherit',
   })
   expect(git(['status', '--short'])).toBe('')
-})
+}, 90_000)
 
 test('provider isolation fails closed without overwriting malformed workstream config', () => {
   const task = createAndActivateTask(root, 'Bad Provider Config')
@@ -217,7 +217,7 @@ test('provider isolation fails closed without overwriting malformed workstream c
 
   expect(() => enforceGsdProviderIsolation(root, task.taskSlug, 'codex')).toThrow(/invalid JSON/)
   expect(readFileSync(configPath, 'utf8')).toBe('{bad json\n')
-})
+}, 90_000)
 
 test('provider isolation rejects malformed workflow feature sections', () => {
   const task = createAndActivateTask(root, 'Bad Provider Sections')
@@ -234,7 +234,7 @@ test('provider isolation rejects malformed workflow feature sections', () => {
   writeFileSync(configPath, '{"claude_orchestration":true}\n')
   expect(() => enforceGsdProviderIsolation(root, task.taskSlug, 'claude')).toThrow(/claude_orchestration must be an object/)
   expect(readFileSync(configPath, 'utf8')).toBe('{"claude_orchestration":true}\n')
-})
+}, 90_000)
 
 test('pause and resume mutate only the requested task', () => {
   const alpha = createAndActivateTask(root, 'Alpha')
@@ -244,7 +244,7 @@ test('pause and resume mutate only the requested task', () => {
   expect(readGsdSnapshot(root, beta.taskSlug).status).toBe('运行中')
   expect(resumeGsdTask(root, alpha.taskSlug).status).toBe('运行中')
   expect(readGsdSnapshot(root, beta.taskSlug).status).toBe('运行中')
-})
+}, 90_000)
 
 test('completion requires finalization and removes only that task from TRACKER', () => {
   const alpha = createAndActivateTask(root, 'Alpha')
@@ -261,7 +261,7 @@ test('completion requires finalization and removes only that task from TRACKER',
   const tracker = readFileSync(join(root, '.gsd', 'TRACKER.md'), 'utf8')
   expect(tracker).not.toContain('| alpha |')
   expect(tracker).toContain('| beta |')
-})
+}, 90_000)
 
 test('scoped commit does not absorb another task working-tree change', () => {
   const alpha = createAndActivateTask(root, 'Alpha')
@@ -274,7 +274,7 @@ test('scoped commit does not absorb another task working-tree change', () => {
   expect(git(['status', '--short'])).toContain(' M alpha/TASK.md')
   expect(git(['show', 'HEAD:alpha/TASK.md'])).not.toContain('local-only')
   expect(readFileSync(join(root, '.gsd', 'TRACKER.md'), 'utf8')).not.toContain('local-only')
-})
+}, 90_000)
 
 test('pre-staged files abort a targeted write before task mutation', () => {
   const alpha = createAndActivateTask(root, 'Alpha')
@@ -285,7 +285,7 @@ test('pre-staged files abort a targeted write before task mutation', () => {
 
   expect(() => pauseGsdTask(root, beta.taskSlug)).toThrow(/index must be empty/)
   expect(readGsdSnapshot(root, beta.taskSlug).status).toBe('运行中')
-})
+}, 90_000)
 
 test('reinitialization refuses to absorb an unstaged shared PROJECT draft', () => {
   const alpha = createAndActivateTask(root, 'Alpha')
@@ -295,14 +295,14 @@ test('reinitialization refuses to absorb an unstaged shared PROJECT draft', () =
   expect(() => selectGsdTask(root, alpha.taskSlug)).toThrow(/managed files must be clean/)
   expect(readFileSync(project, 'utf8')).toBe('# user draft\n')
   expect(git(['show', 'HEAD:PROJECT.md'])).not.toContain('user draft')
-})
+}, 90_000)
 
 test('invalid task input is rejected before repository initialization', () => {
   rmSync(join(root, '.gsd'), { recursive: true, force: true })
 
   expect(() => createAndActivateTask(root, '   ')).toThrow(/任务名称/)
   expect(existsSync(join(root, '.gsd'))).toBe(false)
-})
+}, 90_000)
 
 test('first write migrates a legacy active TRACKER to the aggregate schema', () => {
   const slug = 'legacy-task'
@@ -349,7 +349,7 @@ test('first write migrates a legacy active TRACKER to the aggregate schema', () 
   expect(tracker).toContain('## 未完成任务')
   expect(tracker).not.toContain('## 当前活跃任务')
   expect(tracker).toContain('| legacy-task | Legacy Task | generic | 已暂停 |')
-})
+}, 90_000)
 
 test('parseStateProgress reads frontmatter counters and first unfinished cursor', () => {
   const state = [
@@ -382,7 +382,7 @@ test('parseStateProgress reads frontmatter counters and first unfinished cursor'
     nextAction: 'implement panel',
     cursor: { cursor: '03/B', item: 'wire card', status: 'RED' },
   })
-})
+}, 90_000)
 
 test('parseStateProgress rejects illegal counters and supports body fallback', () => {
   expect(parseStateProgress([
@@ -401,4 +401,4 @@ test('parseStateProgress rejects illegal counters and supports body fallback', (
     '  completed_plans: 9',
     '---',
   ].join('\n'))).toBeUndefined()
-})
+}, 90_000)

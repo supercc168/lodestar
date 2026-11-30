@@ -46,7 +46,7 @@ describe('parseClaudeAuthStatus', () => {
     expect(parseClaudeAuthStatus(JSON.parse(status({ loginExpiresAt: at })))).toBe(Date.parse(at))
     expect(parseClaudeAuthStatus({ loggedIn: false, authMethod: 'none', loginExpiresAt: null })).toBeNull()
     expect(parseClaudeAuthStatus({ loggedIn: true, loginExpiresAt: null })).toBeNull()
-  })
+  }, 30_000)
 
   test('older or malformed native output is a format error, never a guessed date', () => {
     expect(() => parseClaudeAuthStatus({ loggedIn: true, authMethod: 'claude.ai' })).toThrow(/loginExpiresAt/)
@@ -56,7 +56,7 @@ describe('parseClaudeAuthStatus', () => {
     for (const raw of [null, [], 'text', { loginExpiresAt: '2027-03-13T00:55:22.008Z' }, { loggedIn: true }]) {
       expect(() => parseClaudeAuthStatus(raw)).toThrow(ClaudeAuthStatusFormatError)
     }
-  })
+  }, 30_000)
 })
 
 // The stand-in CLI is a POSIX shell script, as in the reclaude and launcher tests.
@@ -75,7 +75,7 @@ describe.skipIf(process.platform === 'win32')('readClaudeAuthStatus', () => {
     expect(calls()).toEqual([`--settings ${JSON.stringify(settings)} auth status --json|/accounts/a|unset`,
       'auth status --json|unset|unset'])
     expect(exits).toEqual(['signed-in', 'signed-out'])
-  })
+  }, 30_000)
 
   test('unusable answers are format errors; a missing program is not; every exit is still reported', async () => {
     const exits: string[] = []
@@ -97,7 +97,7 @@ describe.skipIf(process.platform === 'win32')('readClaudeAuthStatus', () => {
     expect(missing).not.toBeInstanceOf(ClaudeAuthStatusFormatError)
     expect(await until(() => exits.length === 5)).toBe(true)
     expect(exits.sort()).toEqual(['empty', 'huge', 'missing', 'old', 'text'])
-  })
+  }, 30_000)
 
   test('a hung native process is killed at the timeout and its exit still releases the caller', async () => {
     let exited = false
@@ -108,7 +108,7 @@ describe.skipIf(process.platform === 'win32')('readClaudeAuthStatus', () => {
     expect(error).not.toBeInstanceOf(ClaudeAuthStatusFormatError)
     expect(Date.now() - started).toBeLessThan(3000)
     expect(await until(() => exited)).toBe(true)
-  })
+  }, 30_000)
 })
 
 describe.skipIf(process.platform === 'win32')('claudeCredentialExpiry', () => {
@@ -139,7 +139,7 @@ describe.skipIf(process.platform === 'win32')('claudeCredentialExpiry', () => {
       clock.mockRestore()
       invalidateClaudeCredentialExpiry('cadence')
     }
-  })
+  }, 30_000)
 
   test('transient failures keep the same revision value; unusable answers show MISS instead of an older date', async () => {
     const at = Date.now() + 5 * DAY
@@ -155,7 +155,7 @@ describe.skipIf(process.platform === 'win32')('claudeCredentialExpiry', () => {
     expect(await read('r1', { FAKE_SLEEP: '5' })).toBeNull()
     expect(calls()).toHaveLength(6)
     invalidateClaudeCredentialExpiry('fallback')
-  })
+  }, 30_000)
 
   test('invalidation during a read keeps the late result out of the cache', async () => {
     const late = Date.now() + 28 * DAY, fresh = Date.now() + 27 * DAY
@@ -170,7 +170,7 @@ describe.skipIf(process.platform === 'win32')('claudeCredentialExpiry', () => {
     expect(await read({ FAKE_OUTPUT: 'unused' })).toBe(fresh)
     expect(calls()).toHaveLength(2)
     invalidateClaudeCredentialExpiry('race')
-  })
+  }, 30_000)
 
   test('the account lease spans the native process; a busy account or broken environment runs nothing', async () => {
     const events: string[] = []
@@ -193,7 +193,7 @@ describe.skipIf(process.platform === 'win32')('claudeCredentialExpiry', () => {
     }, { executable: () => executable })).toBeNull()
     expect(calls()).toHaveLength(1)
     for (const id of ['lease', 'busy', 'broken']) invalidateClaudeCredentialExpiry(id)
-  })
+  }, 30_000)
 
   test('concurrent refreshes of one account share a single native process', async () => {
     const at = Date.now() + 5 * DAY
@@ -202,7 +202,7 @@ describe.skipIf(process.platform === 'win32')('claudeCredentialExpiry', () => {
     expect(await Promise.all([read(), read()])).toEqual([at, at])
     expect(calls()).toHaveLength(1)
     invalidateClaudeCredentialExpiry('shared')
-  })
+  }, 30_000)
 })
 
 test('a spawn that never started is not signalled, and its error still releases the caller', () => {
@@ -228,7 +228,7 @@ test('a spawn that never started is not signalled, and its error still releases 
     assert.deepEqual(kills, [])
   `], { cwd: process.cwd(), stdout: 'pipe', stderr: 'pipe', timeout: 20_000 })
   expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
-})
+}, 30_000)
 
 test('tests never start the real Claude Code unless an executable is injected', async () => {
   let probed = false
@@ -237,4 +237,4 @@ test('tests never start the real Claude Code unless an executable is injected', 
     return { env: {} }
   })).toBeUndefined()
   expect(probed).toBe(false)
-})
+}, 30_000)

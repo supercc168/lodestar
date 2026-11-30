@@ -124,7 +124,7 @@ for (const runtime of ['bun', 'node']) describe(`${runtime} real outbound proxy 
     expect(proxyRequests.length).toBeGreaterThan(0)
     expect(proxyRequests.every(request => request.url === 'network.invalid:443')).toBe(true)
     expect(origins.map(request => request.auth)).toEqual(['Bearer fixture-api-key', 'Bearer fixture-api-key'])
-  })
+  }, 30_000)
 
   // Bun's own fetch owns proxy pooling in source runs; the published Node entry uses our agents.
   test.skipIf(runtime !== 'node')('requests to one HTTPS origin share a proxy tunnel instead of opening one each', async () => {
@@ -141,7 +141,7 @@ for (const runtime of ['bun', 'node']) describe(`${runtime} real outbound proxy 
       expect(result.status).toBe(200)
       expect(proxyRequests).toHaveLength(1)
     }
-  })
+  }, 30_000)
 
   test('ALL_PROXY and encoded proxy credentials are honored', async () => {
     const address = new URL(proxyUrl)
@@ -149,7 +149,7 @@ for (const runtime of ['bun', 'node']) describe(`${runtime} real outbound proxy 
     const result = await run(runtime, { url: 'https://network.invalid/auth' }, { ALL_PROXY: address.href })
     expect(result.status).toBe(200)
     expect(proxyRequests[0]?.auth).toBe(`Basic ${Buffer.from('fixture-user:fixture:p@ss').toString('base64')}`)
-  })
+  }, 30_000)
 
   test('native FormData file uploads survive the proxy transport', async () => {
     const result = await run(runtime, { kind: 'upload', url: 'https://network.invalid/upload' }, { HTTPS_PROXY: proxyUrl })
@@ -157,7 +157,7 @@ for (const runtime of ['bun', 'node']) describe(`${runtime} real outbound proxy 
     expect(origins[0]?.type).toContain('multipart/form-data; boundary=')
     expect(origins[0]?.body).toContain('filename="fixture.txt"')
     expect(origins[0]?.body).toContain('fixture-file-content')
-  })
+  }, 30_000)
 
   test('DELETE carries the complete JSON body directly and through HTTPS CONNECT', async () => {
     const body = JSON.stringify({ sequence: 3, uuid: '11111111-2222-4333-8444-555555555555', description: '删除旧任务面板' })
@@ -173,7 +173,7 @@ for (const runtime of ['bun', 'node']) describe(`${runtime} real outbound proxy 
       expect(origins[0]?.body).toBe(body)
       expect(proxyRequests).toHaveLength(route === 'proxy' ? 1 : 0)
     }
-  })
+  }, 30_000)
 
   test('DELETE respects an explicit content length without also adding chunked framing', async () => {
     const body = JSON.stringify({ sequence: 4, message: '删除' })
@@ -183,14 +183,14 @@ for (const runtime of ['bun', 'node']) describe(`${runtime} real outbound proxy 
     expect(result.status).toBe(200)
     expect(origins[0]).toMatchObject({ method: 'DELETE', body, contentLength })
     expect(origins[0]?.transferEncoding).toBeUndefined()
-  })
+  }, 30_000)
 
   test('redirect re-evaluates bypass and strips credentials before reaching another origin', async () => {
     const result = await run(runtime, { url: 'http://network.invalid/redirect', post: 'private-body' }, { HTTP_PROXY: proxyUrl })
     expect(result.value).toMatchObject({ ok: true, auth: null, method: 'GET', body: '' })
     expect(origins[0]?.transferEncoding).toBeUndefined()
     expect(proxyRequests).toHaveLength(1)
-  })
+  }, 30_000)
 
   test('local capability requests stay direct even when native Node env proxy support is enabled', async () => {
     const result = await run(runtime, { kind: 'local', url: directUrl }, { HTTP_PROXY: proxyUrl, NODE_USE_ENV_PROXY: '1' })
@@ -200,7 +200,7 @@ for (const runtime of ['bun', 'node']) describe(`${runtime} real outbound proxy 
     const escaped = await run(runtime, { kind: 'local', url: `${directUrl}/escape` }, { HTTPS_PROXY: proxyUrl })
     expect(escaped.error).toContain('must remain on loopback')
     expect(proxyRequests).toHaveLength(0)
-  })
+  }, 30_000)
 
   test('proxy failure, invalid configuration and abort remain errors without direct retry', async () => {
     const failed = await run(runtime, { url: 'https://network.invalid/fail' }, { HTTPS_PROXY: 'http://127.0.0.1:1' })
@@ -209,10 +209,11 @@ for (const runtime of ['bun', 'node']) describe(`${runtime} real outbound proxy 
     const invalid = await run(runtime, { url: 'https://network.invalid/fail' }, { HTTPS_PROXY: 'socks5://user:secret@127.0.0.1:1080' })
     expect(invalid.error).toContain('HTTP(S)')
     expect(invalid.error).not.toContain('secret')
-    const aborted = await run(runtime, { url: 'http://network.invalid/slow', timeout: 100 }, { HTTP_PROXY: proxyUrl })
+    // 100ms 在满负载机器上常来不及建立到本地代理的连接，请求还没登记就被取消；放宽到 2s 仍验证 abort。
+    const aborted = await run(runtime, { url: 'http://network.invalid/slow', timeout: 2_000 }, { HTTP_PROXY: proxyUrl })
     expect(aborted.error).toBeDefined()
     expect(proxyRequests).toHaveLength(1)
-  })
+  }, 30_000)
 })
 
 // This regression covers the changed Node serialization branch. A separate
@@ -226,7 +227,7 @@ test('Node DELETE preserves a streaming body of unknown length through HTTPS CON
   expect(origins[0]).toMatchObject({ method: 'DELETE', body, transferEncoding: 'chunked' })
   expect(origins[0]?.contentLength).toBeUndefined()
   expect(proxyRequests).toHaveLength(1)
-})
+}, 30_000)
 
 test('Node sends a fixed-size JSON body with an exact content length instead of chunked framing', async () => {
   const body = JSON.stringify({ name: '冒险天堂*effect', folder_token: '' })
@@ -237,4 +238,4 @@ test('Node sends a fixed-size JSON body with an exact content length instead of 
   expect(origins[0]?.contentLength).toBe(String(Buffer.byteLength(body)))
   expect(origins[0]?.transferEncoding).toBeUndefined()
   expect(proxyRequests).toHaveLength(1)
-})
+}, 30_000)

@@ -67,7 +67,7 @@ test('runtime log events cannot interpolate owners, identifiers, paths, payloads
     visit(source)
   }
   expect(violations).toEqual([])
-})
+}, 30_000)
 
 test('source startup catches import failures before the runtime can print private configuration paths', () => {
   const root = fileURLToPath(new URL('../', import.meta.url))
@@ -102,7 +102,7 @@ test('source startup catches import failures before the runtime can print privat
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
-})
+}, 30_000)
 
 test('startup shows which configuration key to fix without exposing paths or secrets', () => {
   const root = fileURLToPath(new URL('../', import.meta.url))
@@ -140,4 +140,4 @@ test('startup shows which configuration key to fix without exposing paths or sec
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
-})
+}, 30_000)

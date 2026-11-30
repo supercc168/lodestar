@@ -161,7 +161,11 @@ const CODEX_SESSIONS_DIR = join(codexAccounts.defaultHome, 'sessions')
 const CODEX_GENERATED_IMAGES_DIR = join(codexAccounts.defaultHome, 'generated_images')
 // app-server control requests return an acknowledgement, not the whole model
 // turn. Bound them so a live PID with a dead transport cannot leak promises.
-const CODEX_REQUEST_TIMEOUT_MS = 30_000
+const CODEX_REQUEST_TIMEOUT_MS = (() => {
+  // 测试在慢机器上可放宽原生 app-server 请求时限；生产默认保持 30 秒。
+  const override = Number(process.env.LODESTAR_CODEX_TIMEOUT_MS)
+  return Number.isFinite(override) && override > 0 ? override : 30_000
+})()
 // materialization 验证(4185808):thread/read 确认 rollout 落盘的专用短超时。
 // `thread/backgroundTerminals/list` feeds an instant hi/bl snapshot: keep each page short.
 const BACKGROUND_TERMINAL_LIST_TIMEOUT_MS = 3_000

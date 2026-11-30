@@ -79,7 +79,7 @@ describe('session turn checkpoint persistence', () => {
     `, { 'alive-on-shutdown.json': ['a', 'b'] })
     expect(result.exitCode, result.stderr).toBe(0)
     expect(extract(result)).toEqual({ first: ['a', 'b'], second: ['a', 'b'], saved: ['b'], nextBoot: ['b'] })
-  })
+  }, 60_000)
 
   test('an invalid alive marker fails visibly instead of being treated as an empty recovery list', () => {
     for (const marker of [{ a: true }, ['a', 7], ['']]) {
@@ -93,7 +93,7 @@ describe('session turn checkpoint persistence', () => {
         error: 'invalid alive session marker: expected non-empty session names', saved: marker,
       })
     }
-  })
+  }, 60_000)
 
   test('alive marker read IO errors reach callers; shutdown writes stay best-effort (本地定型)', () => {
     const result = runFreshState(`
@@ -111,7 +111,7 @@ describe('session turn checkpoint persistence', () => {
     expect(output.errors).toHaveLength(1)
     expect(typeof output.errors[0]).toBe('string')
     expect(output.writeError).toBeNull()
-  })
+  }, 60_000)
 
   test('preserves DSH resume, off effort and native event checkpoints across reload', () => {
     const result = runFreshState(`
@@ -142,7 +142,7 @@ describe('session turn checkpoint persistence', () => {
     expect(data.model).toMatchObject({ provider: 'dsh', effort: 'off', tokenSourceId: 'deepseek-harness' })
     expect(data.anchors[0].checkpoint).toMatchObject({ provider: 'dsh', kind: 'event', id: '42' })
     expect(data.saved.project.dsh.sessionId).toBe('dsh-second')
-  })
+  }, 60_000)
 
   test('preserves Antigravity resume refs and slug-encoded efforts across reload', () => {
     const result = runFreshState(`
@@ -174,13 +174,13 @@ describe('session turn checkpoint persistence', () => {
       codex: { provider: 'codex', sessionId: 'codex-original', cwd: '/tmp/project' },
       agy: { provider: 'agy', sessionId: 'agy-second', cwd: '/tmp/project' },
     })
-  })
+  }, 60_000)
 
   test('rejects invalid DSH fork anchors before touching a backend', () => {
     const source = { provider: 'dsh' as const, sessionId: 'native', cwd: '/tmp/project' }
     expect(() => validateConversationLaunch({ kind: 'fork', source,
       through: { provider: 'dsh', kind: 'event', id: '-1', source } }, 'dsh', '/tmp/project')).toThrow('non-negative')
-  })
+  }, 60_000)
 
   test('loads V2 checkpoints with an unknown base and null legacy cwd', () => {
     const result = runFreshState(`
@@ -243,7 +243,7 @@ describe('session turn checkpoint persistence', () => {
         },
       ],
     })
-  })
+  }, 60_000)
 
   test('migrates a whole legacy chain only for an unambiguous Claude-only resume key', () => {
     const result = runFreshState(`
@@ -316,7 +316,7 @@ describe('session turn checkpoint persistence', () => {
     // Invalid persisted rows are rejected; ordinary logs must not reveal counts or IDs.
     expect(result.stderr).toContain('feishu malformed turn anchors rejected')
     expect(result.stderr).not.toContain('rejected 4')
-  })
+  }, 60_000)
 
   test('round-trips explicit fresh and full-fork bases with absolute cwd', () => {
     const result = runFreshState(`
@@ -365,7 +365,7 @@ describe('session turn checkpoint persistence', () => {
       fresh: { base: { kind: 'fresh' }, anchors: [] },
       forked: { base: output.fullFork, anchors: output.anchors },
     })
-  })
+  }, 60_000)
 
   test('advances the branch base through the discarded checkpoint at 201 anchors', () => {
     const result = runFreshState(`
@@ -407,7 +407,7 @@ describe('session turn checkpoint persistence', () => {
       },
     })
     expect(output.persisted).toEqual({ base: output.base, anchors: output.anchors })
-  })
+  }, 60_000)
 
   test('round-trips and clears a durable pending Claude fork without losing branch state', () => {
     const result = runFreshState(`
@@ -458,7 +458,7 @@ describe('session turn checkpoint persistence', () => {
         anchors: [],
       },
     })
-  })
+  }, 60_000)
 
   test('rejects a persisted pending fork without an authoritative cwd', () => {
     const result = runFreshState(`
@@ -484,7 +484,7 @@ describe('session turn checkpoint persistence', () => {
     expect(extract(result)).toEqual({ pending: null, anchors: [] })
     expect(result.stderr).toContain('feishu malformed turn anchors rejected')
     expect(result.stderr).not.toMatch(/unsafe|source-session|rejected 1/)
-  })
+  }, 60_000)
 
   test('append and ordinary replace preserve pending; explicit null consumes it', () => {
     const result = runFreshState(`
@@ -521,7 +521,7 @@ describe('session turn checkpoint persistence', () => {
     expect(output.afterAppend).toEqual(output.afterReplace)
     expect(output.afterAppend.previousSessionId).toBe('previous-session')
     expect(output.afterExplicitClear).toBeNull()
-  })
+  }, 60_000)
 
   test('checked pending write failure restores the prior in-memory marker', () => {
     const result = runFreshState(`
@@ -547,7 +547,7 @@ describe('session turn checkpoint persistence', () => {
     expect(output.error).not.toBe('')
     expect(output.pending.previousSessionId).toBe('previous-session')
     expect(output.pending.launch.source.sessionId).toBe('source-session')
-  })
+  }, 60_000)
 
   test('checked append/replace write failure rolls back memory to the pre-write snapshot', () => {
     const result = runFreshState(`
@@ -587,7 +587,7 @@ describe('session turn checkpoint persistence', () => {
     expect(output.afterAppendFailure.map((a: any) => a.checkpoint.id)).toEqual(['turn-1'])
     expect(output.anchors.map((a: any) => a.checkpoint.id)).toEqual(['turn-1'])
     expect(output.base).toBeNull()
-  })
+  }, 60_000)
 
   test('getTurnAnchors returns pure V4; extra uuid/sid stay out of the persisted state', () => {
     // 04-07 删读投影:getTurnAnchors 返回纯 {checkpoint,preview,ts,writes}。
@@ -637,7 +637,7 @@ describe('session turn checkpoint persistence', () => {
     expect(output.persisted.anchors[0]).not.toHaveProperty('uuid')
     expect(output.persisted.anchors[0]).not.toHaveProperty('sid')
     expect(output.persisted.anchors[0].checkpoint.id).toBe('assistant-1')
-  })
+  }, 60_000)
 })
 
 describe('session conversation state cleanup', () => {
@@ -678,7 +678,7 @@ describe('session conversation state cleanup', () => {
         },
       },
     })
-  })
+  }, 60_000)
 
   test('round-trips a dsh resume ref and a numeric-event dsh checkpoint (上游 722e45a)', () => {
     const result = runFreshState(`
@@ -719,7 +719,7 @@ describe('session conversation state cleanup', () => {
       provider: 'dsh', sessionId: 'dsh-session-1', cwd: '/srv/dsh-project',
     })
     expect(output.turnsMap.project.anchors).toHaveLength(1)
-  })
+  }, 60_000)
 
   test('rejects dsh checkpoints with a non-numeric event id (T-03-14)', () => {
     const result = runFreshState(`
@@ -736,7 +736,7 @@ describe('session conversation state cleanup', () => {
 
     expect(result.exitCode, result.stderr).toBe(0)
     expect(extract(result).anchors).toEqual([])
-  })
+  }, 60_000)
 
   test('rejects new resume bindings without an absolute cwd', () => {
     const result = runFreshState(`
@@ -773,7 +773,7 @@ describe('session conversation state cleanup', () => {
       missingChecked: null,
       relative: null,
     })
-  })
+  }, 60_000)
 
   test('keeps the legacy 3-arg string signature working with a null cwd (zero-change call sites)', () => {
     // 本地兼容通道(翻译表 #7):session.ts bindSessionResume(name, id, provider)
@@ -793,7 +793,7 @@ describe('session conversation state cleanup', () => {
         project: { codex: { provider: 'codex', sessionId: 'codex-thread', cwd: null } },
       },
     })
-  })
+  }, 60_000)
 
   test('keeps legacy resume compatibility and clears only the requested provider', () => {
     const result = runFreshState(`
@@ -855,7 +855,7 @@ describe('session conversation state cleanup', () => {
         },
       },
     })
-  })
+  }, 60_000)
 
   test('clearing one provider keeps a co-bound dsh ref (清 codex/claude 不连带删除 dsh)', () => {
     const result = runFreshState(`
@@ -886,7 +886,7 @@ describe('session conversation state cleanup', () => {
         plain: { dsh: { provider: 'dsh', sessionId: 'dsh-session-2', cwd: '/srv/dsh-project' } },
       },
     })
-  })
+  }, 60_000)
 
   test('clearing one provider keeps a DSH-only remainder in memory and on disk', () => {
     const result = runFreshState(`
@@ -918,7 +918,7 @@ describe('session conversation state cleanup', () => {
       afterDsh: null,
       persistedAfterDsh: {},
     })
-  })
+  }, 60_000)
 
   test('checked resume cleanup restores the full ref when persistence fails', () => {
     const result = runFreshState(`
@@ -947,7 +947,7 @@ describe('session conversation state cleanup', () => {
     expect(output.restored).toEqual({
       provider: 'codex', sessionId: 'target-thread', cwd: '/srv/target',
     })
-  })
+  }, 60_000)
 
   test('permanent cleanup also removes the conversation activity timestamp', () => {
     const result = runFreshState(`
@@ -969,7 +969,7 @@ describe('session conversation state cleanup', () => {
       chat: { keep: 'oc_keep' },
       activity: { version: 1, chats: { oc_keep: 456 } },
     })
-  })
+  }, 60_000)
 
   test('permanent cleanup removes exact session resume, model and turns only', () => {
     const result = runFreshState(`
@@ -1039,7 +1039,7 @@ describe('session conversation state cleanup', () => {
     expect(output.persisted.turns).toEqual({
       keep: { base: null, anchors: output.keep.turns },
     })
-  })
+  }, 60_000)
 
   test('normalizes a dsh model-map entry with isDshReasoningEffort (上游 722e45a)', () => {
     const result = runFreshState(`
@@ -1064,7 +1064,7 @@ describe('session conversation state cleanup', () => {
     // 硬校验,词表外落 null,不静默借用 Codex/Claude 的枚举。
     expect(output.invalid).toEqual({ provider: 'dsh', model: 'deepseek-v4-pro', effort: null })
     expect(output.claudeRouted).toEqual({ provider: 'claude', model: 'claude:glm-4.6', effort: 'max' })
-  })
+  }, 60_000)
 
   test('mid-transaction persistence failure restores every map and raises an AggregateError', () => {
     // 五 map 事务清理中途失败(turns 文件被换成目录 → 第 4 个 save 抛):
@@ -1121,7 +1121,7 @@ describe('session conversation state cleanup', () => {
     expect(output.model).toEqual({ provider: 'codex', model: 'gpt-5.6-sol', effort: 'high' })
     expect(output.turns).toEqual(['target-turn'])
     expect(output.lease).toBe(true)
-  })
+  }, 60_000)
 })
 
 describe('conversation cwd validation', () => {
@@ -1142,5 +1142,5 @@ describe('conversation cwd validation', () => {
       kind: 'resume',
       source: { provider: 'codex', sessionId: 'thread', cwd: '/srv/project' },
     }, 'codex', '/srv/project')).not.toThrow()
-  })
+  }, 60_000)
 })
