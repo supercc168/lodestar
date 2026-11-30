@@ -1,31 +1,14 @@
-<!-- Generated: 2026-05-15 | Updated: 2026-07-23 -->
 # Lodestar 项目指引
 
-Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个群对应一个 `Session`，通过 Codex app-server、Claude Agent SDK 或 DeepSeek Harness 执行任务，以 Feishu Card Kit schema 2.0 展示结果。
+Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个群对应一个 `Session`，通过 Codex app-server、Claude Agent SDK、DeepSeek Harness 或 Antigravity CLI 执行任务，以 Feishu Card Kit schema 2.0 展示结果。
 
-维护说明以 `AGENTS.md` 为入口。Codex、Claude Code 订阅、reclaude、GLM、DeepSeek、OpenRouter、通用中转站（relay）和 DeepSeek Harness 都是受支持能力；文档清理、缺少本机凭据或维护工具选择不构成删除后端的理由。
-
-> 🧭 **接手开发/维护本项目先读**:[`docs/开发与调试指南.md`](docs/开发与调试指南.md) —— 面向 AI 的心智模型、代码地图、开发红线、调试(含免飞书 debug 注入)与发布流程。本文件(`AGENTS.md`)是权威规则源,那份是上手导航。
-
-## Purpose
-本仓库实现一个 Bun daemon，把飞书群消息桥接到无头 agent 后端进程——按 session 选择 `codex app-server`（GPT）或 `@anthropic-ai/claude-agent-sdk` 的 `query()` streaming-input 长驻进程（Claude/GLM，默认 provider）。运行时关系是一个飞书群对应一个 Lodestar session、一个选定 provider 的 agent 进程（Codex thread 或 Claude session），以及每轮对话中的一张流式 Feishu Card Kit 卡片；项目主群还可用 `model` 管理模型/effort，用 `wt` 自动创建/加入同级 Git worktree 群，用 `agents`/`agent` 查看本地固定档位身份目录、由主 Agent 经 `lodestar-agent` 委派完整任务，用 `agy <prompt>` 启动一次性外部 agy 任务（与委派正交、不得改成委派别名）；用户还可用 `>>>`/`<<<` 把一条长消息拆多条合并发送，用 `fk`/`bk`/`btw`/`bye` 做临时会话分叉、回退、开群与解散。
-
-## Key Files
-| File | Description |
-|------|-------------|
-| `daemon.ts` | daemon 主入口；负责 PID guard、Lark `WSClient`、事件分发、裸词控制命令和 debug socket。 |
-| `cli.ts` | npm 分发入口；在缺少 `config.toml` 时触发安装向导，否则延迟导入 `daemon.ts`。 |
-| `package.json` | Bun/Node 打包脚本、发布元数据、二进制入口和依赖声明。 |
-| `README.md` | 用户安装、首次配置、群控裸词、`model` 选择、`wt` worktree 群、`agents`/`lodestar-agent` 委派和 HTTP 通知端点说明。 |
-| `bun.lock` | Bun 依赖锁文件；更新依赖后同步提交。 |
-| `LICENSE` | MIT 许可证。 |
-| `promo.jpg` | README 顶部展示图。 |
+维护说明以 `AGENTS.md` 为入口。Codex、Claude Code 订阅、reclaude、GLM、DeepSeek、OpenRouter、通用中转站（relay）、DeepSeek Harness 和 Antigravity CLI（`agy`）都是受支持能力；文档清理、缺少本机凭据或维护工具选择不构成删除后端的理由。
 
 ## 目录
 
 | 路径 | 职责 | 修改前阅读 |
 | --- | --- | --- |
-| `cli.ts`、`daemon.ts` | 首次配置、PID guard；WS、Session registry、Card action、本机通知 | 本文件 |
+| `cli.ts`、`daemon.ts` | 统一入口（分发在 `src/cli-main.ts`，首次配置与 PID guard 在 `src/daemon-entry.ts`）；WS、Session registry、Card action、本机通知 | 本文件 |
 | `src/` | 会话、后端进程、账号、飞书 API、持久化、worktree | `src/AGENTS.md` |
 | `src/cards/` | 卡片模板与展示文本 | `src/AGENTS.md`、`src/cards/AGENTS.md` |
 | `scripts/` | 安装脚本、真实飞书探针和人工 smoke | `scripts/AGENTS.md` |
@@ -33,58 +16,32 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
 
 ## 开发规则
 
-### Working In This Directory
-- Runtime 是 **Bun**；源码开发通常用 `bun daemon.ts` 或 `bun run start`，发布包通过 `bun build --target=node` 生成 Node.js 22.19+（22.x）或 24+ 的发布入口；发布包由 Node 运行，Bun 自动加载的 `.env` 行为不适用于 npm 入口（上游 v0.21.26）。
-- daemon 通过统一 `AgentProcess` 接口（`src/agent-process.ts`）驱动两类后端：Codex 走 `codex app-server --listen stdio://` JSON-RPC，Claude 走 `@anthropic-ai/claude-agent-sdk` 的 `query()` streaming-input 长驻进程；session 默认 provider 是 Claude/GLM，可用 `model` 切到 Codex。不要恢复 tmux、JSONL 队列或 1.x 传输机制。
-- 运行状态全部在 XDG 目录外置：配置默认在 `~/.config/lodestar/config.toml`，日志和 runtime map 默认在 `~/.local/share/lodestar/`。凭据只应存在于 `config.toml`，不要写入仓库；新增持久状态通过 `src/paths.ts` 定义，遵循 XDG 和 Windows 路径约定。
-- Assistant 正文和 footer 状态不使用 Card Kit `/content` 打字流；正文按完整段 `addElement` 插入，footer 状态用 `replaceElement` 直接替换。
-- API 失败要记录并向用户暴露；不要静默切换传输、卡片或消息通道作为“兜底”。缺失数据用 `MISS`，不能伪造成功或偷偷更换来源；仅允许对已知瞬态错误有限重试。Codex 自动选号成功时，其他账号的缓存过期、模型不支持、查询或认证失败等诊断仅保留在日志和主动查询面板，不单独推送警告；无法启动或继续任务的失败仍须明确提示。
-- Claude/Codex 共享连续失败工具熔断：同一工具+规范化 input+错误指纹连续命中时，Claude 第 2 次经 `PostToolUseFailure` 注入纠错上下文，第 3 次由 Session 软中断并终结卡片；不自动重放原任务，真人排队消息保留。该机制独立于 Codex-only 的 turn watchdog，禁止用 `maxTurns` 或修改 Grok effort 代替。
-- 不要主动重启正在运行的 daemon，除非用户在**当前用户消息**里明确要求 `restart` / `重启` / reload。代码变更后只报告需要重启。
-- 执行已授权的重启时**先确认托管方式**（`launchctl list | grep lodestar` / `systemctl --user list-units`），用托管器自己的重启命令一条完成（macOS launchd：`launchctl kickstart -k gui/$(id -u)/com.supercc168.lodestar`）。**严禁**用 `launchctl submit` 跑一次性重启脚本——submit 的 job 默认 keepalive，脚本退出后每 ~10s 被重新 spawn，变成无限 kill+kickstart 循环（2026-07-20 实测事故）；也不要在托管环境手动起第二个 daemon 实例（脱管野进程与托管实例互杀）。发现 daemon PID 每 ~10s 规律滚动，先查多余 launchd job 并 `launchctl bootout`。
-- 停止、重启、替换、shadow、切换或并行接管正在运行的 daemon / user service 的授权**只在当前 assistant 回合内一次性有效**，不得跨用户消息、跨中断恢复、跨上下文压缩或跨任务范围沿用；一旦用户发来新的消息，即使上一条消息要求过“重启”，后续也必须重新明确授权后才能再次操作 live service。
-- **禁止**为了“测试”“预览”“发一张看看”“先验证一下”这类目的而停止、重启、替换、shadow、切换或并行接管正在运行的 daemon / user service。只有用户在当前用户消息中**明确点名**要执行对应操作（例如 `systemctl --user restart feishu-daemon.service`、停止当前 daemon、切换到某个 worktree daemon）时才可动手；任何泛化的“测一下”“发测试卡”都**不构成授权**。
-- 群内裸词控制是 `hi`、`stop`/`st`、`kill`/`kl`、`restart`/`rs`、`clear`/`cl`、`compact`/`cm`、`model`/`md`、`agents`/`agent`(只读身份目录，身份=本地固定档位)、`wt`/`worktree`、`wt <name>`/`worktree <name>`、`btw [备注]`(开临时群启动干净会话;同名备注复用同一个群)、`bl`/`btwlist`(列本机临时会话)、`bye`(临时群里按人退出,最后一人退出才停会话并解散)、`fk`/`fork`(从 turn 锚点分叉到临时群)、`bk`/`back`(列 turn 锚点,点选并通过校验后才终止当前并切到新分支)；`agy <prompt>` 启动外部一次性 agy 任务（与 `lodestar-agent` 委派正交）。`rs` 是 `restart` 别名:进程存活 = 打断 + 弃后台 + 恢复当前会话;空闲/进程已停 = 列同一 cwd 的历史会话,选一个在本群创建独立分支(源会话不动)。这些词在 `Session.runCommand` 中作为保留字处理。
-- `model` 是固定选项：Codex 内建（`gpt-5.6-sol`/`max`）、Claude 第一方（Fable 5 / Opus 5，均 `max`）、GLM 第三方路由（glm 主力 / glm-flash 快速档，effort 随 config，当前 `max`）、Claude Grok（无痕固定官方最高 `xhigh`；CatCodex 固定网关兼容 `xhigh`），外加非 Grok 的 `[codex.models.<slug>]` API 档位；effort 锁死、选了即生效，不再动态拉取模型列表；选择按 session+provider 持久化到 XDG data，跨 provider 切换只在空闲或下次启动边界生效，turn 进行中或排队时直接拒绝。
-- Grok coding 档位必须走 `[claude.models.grok]` / `[claude.models.grokcc]` 的 Claude Agent SDK 后端，禁止从 `[codex.models.*]` 暴露或启动；旧 `codex:grok*` 持久选择恢复时迁到 Claude，任何真实 model id 为 `grok-*` 的 Codex profile 都会被过滤并在 spawn 边界拒绝。Grok 4.6 官方 effort 为 `low`/`medium`/`high`(默认)/`xhigh`(`xhigh` 为 4.6 新增官方最高档；4.5 只有 low/medium/high)；无痕路由按官方最高 `xhigh` 启动，CatCodex 因其 Anthropic 网关只在 `xhigh` 下稳定兑现工具调用同样使用 `xhigh`。两路都固定 `thinking: disabled`，只关闭 Claude 专属 adaptive 控制，不关闭 Grok 自身 reasoning。API 失败仍需记录并暴露，不能静默换模型或 provider。
-- Agent spawn 凭据/model 注入走 `src/token-source.ts`：统一 `resolveTokenSource` / `resolveClaudeSpawnEnv` / `resolveCodexSpawnOverrides` / `resolveUsageSource`，底层真相源仍是 `claude-models` / `codex-models` 与 config 的 `[claude.models.*]`/`[codex.models.*]`。v0.22.1 起随上游接入 registry/factory：`claude-sub`、`reclaude` 等来源可用 `[token_source.*]` 配置，其余第三方包装器仍可用 `[claude] bin`，API 档经 `isApiRoute()` 绕开包装器。委派 worker 与主 Session 同样只经 `resolveTokenSource*`。
-- `agents`/`agent` 打开只读身份目录卡（`listTokenSources()` 一档一位）；主 Agent 经 `lodestar-agent` CLI / `/agents/*` 委派完整任务。`AgentService` 管理一 run 多 identity fan-out、独立 run 卡、递归取消；不要恢复 `reviewers` / `lodestar-consult` / 只读 reviewer。`agy <prompt>` 仍是独立外部任务，不得改成委派别名。
-- **TokenSource 形态**（2026-07-23 锁定 slim 适配层，2026-11-14 随 v0.22.1 全量合并放开）：已接受上游 registry / factory 与 `[token_source.*]` 来源（claude-sub、reclaude 等），但配置真相源仍以 `[claude.models.*]`/`[codex.models.*]` 为主；上游再进化时优先整包合并，再按本地语义裁决冲突。概念对照（文档用，runtime id 不改）：`claude:glm` ≈ glm-coding-plan，`gpt-5.6-sol` ≈ codex-subscription，login 档 ≈ subscription/login，api 档 ≈ 第三方路由。新代码禁止旁路直接拼 ANTHROPIC_*/codex provider env，须经 `resolveTokenSource*`。
-- `rs` 空闲：双后端都列同一 cwd 的历史会话并做 history fork 独立分支（Claude 读 transcript，Codex 调 `thread/list(cwd=...)`），不再把 Codex 空闲直接重启当前 thread，也不再是 Claude-only 列表。
-- `wt <name>` 约定创建同级目录 `<project>[<name>]` 和本地分支 `work/<name>`，并自动创建/加入同名飞书群；解散按钮会先拒绝仍在运行的对应 session，只在 worktree 干净时删除目录和解散群，保留分支；重新激活已合并归档分支时会更新到主线。
-- `agy <prompt>` 在当前 session 工作目录内独占运行 `agy --print`，用独立 Card Kit 卡片展示 prompt、状态、输出、仓库变更和“转 Codex”按钮；不要把它混入普通 Codex turn 卡片。
-- 本地脚本可通过 `POST http://127.0.0.1:9876/notify` 发送 `{project, text, level}` 到绑定群。
-- 源码运行使用 `bun daemon.ts` 或 `bun run start`；`bun run build` 生成 Node.js 22.19+（22.x）或 24+ 的发布入口，最后由 `scripts/obfuscate-dist.mjs` 对这些打包产物做轻度混淆（同版本结果可复现）。
-- `config.ts` 在 import 时同步读取配置，缺失时报错。首次安装的延迟导入只放在 `cli.ts`。
-- 配置默认位于 `~/.config/lodestar/config.toml`，状态位于 `~/.local/share/lodestar/`。新增持久状态通过 `src/paths.ts` 定义，遵循 XDG 和 Windows 路径约定。
-
-- `config.ts` 校验失败抛 `ConfigError`（`src/config-error.ts`），消息只含配置键和非敏感取值，不含路径与凭据；启动入口把该消息原样写到 stderr，其余启动失败仍只输出安全摘要。`[notify].bind` 只能是回环地址（`127.0.0.1`、`::1`、`localhost`），不支持远程访问。
-- 数据目录与 PID 目录创建时使用 0700（只作用于新建目录，不改已有目录权限）；状态文件经 `state-store.ts` 原子写入（0600），`debug-context.json` 同样如此。
+- 源码运行使用 `bun daemon.ts` 或 `bun run start`；`bun run build` 生成 Node.js 22.19+（22.x）或 24+ 的发布入口，最后由 `scripts/obfuscate-dist.mjs` 对这些打包产物做轻度混淆（同版本结果可复现）；发布包由 Node 运行，Bun 自动加载的 `.env` 行为不适用于 npm 入口。
+- `config.ts` 在 import 时同步读取配置，缺失时报错。首次安装的延迟导入只放在 `src/daemon-entry.ts`（先判断配置再导入 daemon）与 `src/cli-main.ts`（各子命令按需导入），`cli.ts` 只调用分发器；`--help`/`--version` 不读写配置与数据目录（`src/log.ts` 首次真正写日志时才建数据目录、迁移旧日志）。配置项校验失败抛 `ConfigError`（`src/config-error.ts`），其消息只含配置键和非敏感取值，不含路径与凭据；启动入口把该消息原样写到 stderr，其余启动失败仍只输出安全摘要。`[notify].bind` 只能是回环地址（`127.0.0.1`、`::1`、`localhost`），不支持远程访问。
+- 配置默认位于 `~/.config/lodestar/config.toml`，状态位于 `~/.local/share/lodestar/`。新增持久状态通过 `src/paths.ts` 定义，遵循 XDG 和 Windows 路径约定。数据目录与 PID 目录创建时使用 0700（只作用于新建目录，不改已有目录权限）；状态文件经 `state-store.ts` 原子写入（0600），`debug-context.json` 同样如此。
 - 凭据、本机配置、聊天成员、debug context 和 `~/.codex`、`~/.claude` 内容不得写入跟踪文件。
 - 运行日志只保留关键状态和故障摘要，禁止正常协议 payload、命令输出、代码 diff、请求/响应正文及逐步调试流水。日志不能包含用户、群、项目名称、账号备注、路径、可关联的聊天/消息/会话/任务 ID、人数或群数；不使用哈希或匿名编号替代身份。事件说明使用固定字面量，错误通过 `logError` 提取安全类别、错误码及 HTTP 状态，重复诊断通过 `logDiagnostic` 合并且不输出次数；不得直接记录上游 message/stack/stderr。用户侧错误反馈和恢复所需持久状态保留原始信息，不属于普通日志。
-- 后端 Agent 边界：三后端 spawn 前必须经 `src/agent-env.ts` 清洗环境，删除 `LODESTAR_CONFIG*`、`LODESTAR_DATA_DIR`、`LODESTAR_RESTART_CONTINUE_CHAT_ID`、`FEISHU_*` 等宿主变量，只保留 `LODESTAR_AGENT_*`、`LODESTAR_DSH_*`、`LODESTAR_RELAY_*`；不得注入 `LODESTAR_AGENT_SESSION`（受管上下文由 `LODESTAR_AGENT_ROLE/URL/CAPABILITY` 判定），清洗器对该键显式丢弃。收件附件落 `src/attachments.ts` 的临时私有目录，不得写入或指向状态目录。本机调试注入只在 `LODESTAR_DEBUG_SOCKET=1` 且 Bun 下启用，`debug-context.json` 不随普通运行写盘并在停机删除。
-- 本机通知响应与回调不回传 `chat_id`/操作者 `open_id`（只保留 `notify_id`、`message_id`、`project` 与按钮/回复），`feishu-notify` Skill 不写数据目录路径或状态文件名；Agent 侧错误回显先经 `redactMemberIds` 脱敏,`formatFeishuError` 只输出 code/message/log_id 等诊断字段。
-- Agent 可见的 `/agents` 诊断只保留脱敏文本（邮箱、IM ID、绝对路径替换为占位符）；`serializeRun` 不返回会话名。
-- Codex 项目信任通过启动参数 `-c projects.<path>.trust_level="trusted"` 逐次下发，不得写入共享 `~/.codex/config.toml`；启动时只清理当前会话绑定对应的直接子目录 trust 项（`src/codex-config.ts`），保留用户自建的其他信任。永久删除群后清理会话映射/租约/活跃时间；`agent-runs` 正文保留 30 天（启动与每日清理），已清理 run 记入 `pruned-artifacts.json` 并显示「已清理」，快照保留。`lodestar version` 默认不输出运行目录，`--verbose` 才输出。
+- 后端 Agent 边界：各后端（含 Antigravity CLI）spawn 前必须经 `src/agent-env.ts` 清洗环境，删除 `LODESTAR_CONFIG*`、`LODESTAR_DATA_DIR`、`LODESTAR_RESTART_CONTINUE_CHAT_ID`、`FEISHU_*` 等宿主专有变量；`LODESTAR_` 前缀的变量只放行 `LODESTAR_AGENT_*`、`LODESTAR_DSH_*`、`LODESTAR_RELAY_*` 三类，`PATH`、`HOME` 等其他环境变量照常传给 Agent（Windows 环境变量名不区分大小写，规则按不区分大小写匹配，`feishu_app_secret` 同样删除；其他平台精确匹配）；不得注入 `LODESTAR_AGENT_SESSION`（受管上下文由 `LODESTAR_AGENT_ROLE/URL/CAPABILITY` 判定），清洗器对该键显式丢弃；宿主环境遗留的 `DSH_LODESTAR_AGENT_CONTEXT`（例如 daemon 从受管 DSH shell 启动）属于先前的任务，同样丢弃，DSH 的委派上下文只由 `dsh-runtime.ts` 按本次启动的 `LODESTAR_AGENT_URL/CAPABILITY` 注入。收件附件落 `src/attachments.ts` 的临时私有目录（0700），不得写入或指向状态目录；停机不删除（重启续接后会话历史仍引用这些路径），按年龄保留 7 天：启动时与每日清理，超期未变动的旧目录整体删除，本进程正在用的目录只删过期文件。已知限制：Agent 进程环境仍含指向数据目录的 `DSH_HOME`（`DATA_DIR/dsh`，`dsh-runtime.ts`）与备注 Codex 账号的 `CODEX_HOME`（`DATA_DIR/codex-accounts/<id>`，`codex-accounts.ts`），搬迁会破坏已有 DSH 会话与 Codex 登录，所以不搬；同 UID 的进程本就能读取数据目录与配置，环境清洗只避免主动泄露，不构成文件系统隔离。本机调试注入只在 `LODESTAR_DEBUG_SOCKET=1` 且 Bun 下启用，`debug-context.json` 不随普通运行写盘并在停机删除。
+- 本机通知响应与回调不回传 `chat_id`/操作者 `open_id`（只保留 `notify_id`、`message_id`、`project` 与按钮/回复），`feishu-notify` Skill 不写数据目录路径或状态文件名；Agent 侧错误回显（`/notify` 的 502/500 响应、结果查询里的 `reply.error`/`unknown_reason`）先经 `redactMemberIds`，再按 `/agents` 诊断同一口径（`src/agent-visible-text.ts`）脱敏，卡片上给点击人看的原文不变；`formatFeishuError` 只输出 code/message/log_id 等诊断字段。
+- Agent 可见的 `/agents` 诊断只保留脱敏文本（邮箱、IM ID、绝对路径替换为占位符；绝对路径按通用形式识别——POSIX、盘符 `C:\`/`C:/`、UNC、`file://`、`~/`——不误伤 `https://` 等 URL；一般的 `/` 紧跟在任何文字（含中文）的字母或数字后不算路径起点（`作者/模型`），常见根目录（`/Users/`、`/home/`、`/tmp/`、`/var/`、`/data/` 等）与 `~/` 只排除前面紧贴的 ASCII 字母数字、点与斜杠，紧贴中文的 `无法读取/Users/…` 仍脱敏；路径可含空格、括号与冒号，占位一直吞到换行或引号路径的右引号，遇到右括号（左括号不在路径里时）、ASCII `(`/`[` 或“冒号+空白”时，只有后面不再出现 `/`、`\` 才截止，宁可多删也不留路径片段；接口路径片段如 `（/v1/models …）` 同样按路径处理；飞书诊断在 ` log_id=` 处切开，log_id 保留）；`serializeRun` 不返回会话名。
+- Codex 项目信任通过启动参数 `-c projects={ "<path>" = { trust_level = "trusted" } }` 逐次下发（`codexProjectTrustArgs`：Codex 按 `.` 切分 `-c` 键且不识别引号，路径只能作为内联表的 TOML 基本字符串键，正确转义反斜杠、引号与控制字符；Codex 把 `-c` 与 `config.toml` 深合并，用户自建的其他 projects 项照常生效），不得写入共享 `~/.codex/config.toml`；启动时只清理当前会话绑定对应的直接子目录 trust 项（`src/codex-config.ts`），保留用户自建的其他信任。永久删除群后清理会话映射/租约/活跃时间；`agent-runs` 正文保留 30 天（启动与每日清理），已清理 run 先记入 `pruned-artifacts.json` 再删正文并显示「已清理」，快照保留；清理失败只记日志、下一轮重试，不阻断启动。启动加载时过期 run 的正文缺失按已清理显示，其他正文读不出来的 run 照常登记、`status` 再报读取错误；快照文件本身损坏或格式不符仍报错。`lodestar version` 默认不输出运行目录，`--verbose` 才输出；出错信息同样如此（路径替换为 `<运行目录>`）。
 - API、模型目录、额度、上传和进程启动失败必须记录并向调用方显示；缺失数据用 `MISS`，不能伪造成功或偷偷更换来源。仅允许对已知瞬态错误有限重试。Codex 自动选号成功时，其他账号的缓存过期、模型不支持、查询或认证失败等诊断仅保留在日志和主动查询面板，不单独推送警告；无法启动或继续任务的失败仍须明确提示。
 - 保留已有改动。依赖变化用 Bun 同步 `bun.lock`，不手改锁文件。
-- 凭据、本机配置、聊天成员、debug context 和 `~/.codex`、`~/.claude` 内容不得写入跟踪文件。
-- `config.ts` 在 import 时同步读取配置，缺失时报错。首次安装的延迟导入只放在 `cli.ts`。
-- 禁止在 daemon 启动时检查、安装或更新 Agent，自动更新默认关闭。手动或显式开启的定期更新选择上游 `latest`，不等待 Lodestar 发版，不设置兼容版本白名单或旧版本上限。用户接受新版可能不兼容；发生不兼容时明确报错，由后续 Lodestar 更新适配，不能为规避适配而锁旧、降级、回退或恢复“先兼容验收才更新”的门槛。开发锁文件只记录测试依赖快照，不限制生产 Agent 更新。
+- 禁止在 daemon 启动时检查、安装或更新 Agent，自动更新默认关闭。Antigravity CLI 由用户自行安装，agy 自己管理更新，Lodestar 不安装、不更新它。手动或显式开启的定期更新选择上游 `latest`，不等待 Lodestar 发版，不设置兼容版本白名单或旧版本上限。用户接受新版可能不兼容；发生不兼容时明确报错，由后续 Lodestar 更新适配，不能为规避适配而锁旧、降级、回退或恢复“先兼容验收才更新”的门槛。开发锁文件只记录测试依赖快照，不限制生产 Agent 更新。
 - 工具卡片中的 shell 命令首行写 `# desc: <中文摘要>`，供 `src/cards/shell-command.ts` 提取标题。
 - Card action `kind`、共享 `element_id`、群命令、持久化格式和 Token Source id 是协议。改名时同步分发、迁移与测试。
 
 ## 模块边界
 
-- 一个群只有一个 Session 和一个当前主进程。Codex 使用 app-server JSON-RPC，Claude Code 及其第三方来源使用 Agent SDK streaming input，DSH 使用独立 Node 子进程和 Cordis stdio 桥接；不引入 tmux、JSONL 队列或旁路进程控制。
-- 单聊（p2p）不对应项目：不建 Session、不写状态、不启动任何东西，任何消息只回只读面板（`p2p-panel.ts`），没有按钮，操作都留在群里。全局总览（全部活跃项目、全部账号额度、主机）只在单聊面板，群里的 `hi` 只显示本项目的状态、模型、实际账号及其额度。细节见 `src/AGENTS.md`。
-- 启动、重启与恢复类状态卡/通知（`🚀 启动`、`🔁 重启`、`🔁 恢复上一会话`、`✅ 已就绪 / 已恢复` 等）在模型行后标注本次账号分配结果：`· 账号 Claude·默认`、`· 账号 Codex·备注`、`· 账号 GLM`、`· 账号 <中转站名>`；订阅池尚未选出时写 `账号 Claude·选号中` / `账号 Codex·选号中`，显式 `hi 备注` 在启动前就写该账号。冷启动第 1 个 turn 从 `Waiting... (<30s)` 起同样标注，且「📥 收到 (N) 🚀」标题在 🚀 后写同一个账号（开卡时写计划中的分配，进程就绪后用实际分配的账号原地重绘该面板）；开始回答后及后续 turn 的 footer 仍固定为 `agent · 模型名/effort`。
+- 一个群只有一个 Session 和一个当前主进程。Codex 使用 app-server JSON-RPC，Claude Code 及其第三方来源使用 Agent SDK streaming input，DSH 使用独立 Node 子进程和 Cordis stdio 桥接，Antigravity CLI 使用本机 `agy acp` 子进程（官方 ACP 服务，stdin/stdout 换行分隔的 JSON-RPC 2.0，一次输入一个 `session/prompt`）；不引入 tmux、JSONL 队列或旁路进程控制。
+- 单聊（p2p）不对应项目：不建 Session、不写状态、不启动任何东西，任何消息只回只读面板（`p2p-panel.ts`），操作都留在群里；面板唯一的按钮是结尾的「刷新」，只按点击人重读这张面板：原卡能更新就原地更新，不能（消息太旧、已撤回等）就立即发一张新的；面板生成失败或整张超时时原卡不动、另发文字说明（个别额度或主机读不到照常更新，该项为 MISS）。跨项目总览（读者看得到的全部活跃项目、全部账号额度、主机）只在单聊面板，群里的 `hi` 只显示本项目的状态、模型、实际账号及其额度。细节见 `src/AGENTS.md`。
+- 启动、重启与恢复类状态卡/通知（`🚀 启动`、`🔁 重启`、`🔁 恢复上一会话`、`✅ 已就绪 / 已恢复` 等）在模型行后标注本次账号分配结果：`· 账号 Claude·默认`、`· 账号 Codex·备注`、`· 账号 GLM`、`· 账号 <中转站名>`；订阅池尚未选出时写 `账号 Claude·选号中` / `账号 Codex·选号中`，显式 `hi 备注` 在启动前就写该账号。冷启动第 1 个 turn 从 `Waiting...(0s)` 起同样标注，且「📥 收到 (N) 🚀」标题在 🚀 后写同一个账号（开卡时写计划中的分配，进程就绪后用实际分配的账号原地重绘该面板）；开始回答后及后续 turn 的 footer 仍固定为 `agent · 模型名/effort`。
 - DSH 的 `deepseek-harness` 与 Claude 兼容的 `deepseek` 共用 DeepSeek 凭据和平台地址；`dsh-glm` 与 `glm` 共用 GLM Coding Plan 账号，前者通过原生 pi-ai 适配器接入。共享凭据只存一份，模型、effort 和可见性按 Agent 保留；旧配置冲突必须明确报错，任一 setup 入口均更新共享账号。运行时经更新器选择 latest，子进程需要 Node 22.19+（22.x）或 24+；`src/dsh-bridge.ts` 仅在该子进程加载。启动补丁按实际安装的 profile 判断是否已自带 ask-user 工具，避免重复注册；模型接入链需要的 credentials 服务保持启用，凭据仍只由环境变量注入。
 - Agent 运行时更新（`agent-updates.ts`）：
   - 按 `[runtime.agent_auto_update]` 的 `codex`、`claude`、`dsh` 三个独立开关每 6 小时更新对应 Agent，首次检查也在 6 小时后；三项默认关闭，各自防止重叠执行，失败互不阻塞。旧布尔总开关按原值兼容转换并提示迁移，不与新表混用。
-  - `lodestar update --agents-only` 在当前进程立即安装/更新。不带参数的 `lodestar update`（`update-run.ts`）先安装新版 Lodestar 包，再以子进程运行新装入口的 `--agents-only`，让新版自带的安装逻辑执行本次 Agent 更新。
+  - `lodestar update --agents-only` 在当前进程立即安装/更新。不带参数的 `lodestar update`（`update-run.ts`）先安装新版 Lodestar 包，再以子进程运行新装入口的 `--agents-only`，让新版自带的安装逻辑执行本次 Agent 更新。顶层 `lodestar --agents-only`（`src/cli-main.ts` 分发到 update）是跨版本协议：已发布的旧版 update 会这样调用新装入口，不能删除或改名；0.24 及更早的旧版调用的是自己已移除的入口，必然失败，靠 postinstall 与 `docs/configuration.md` 的迁移提示让用户再运行一次 `lodestar update --agents-only`。
   - 实际程序和 SDK 从独立版本目录加载；安装成功直接启用，新进程使用新版，已有进程保留其运行目录。更新成功后只保留当前与最近两个版本目录，并清理中断或取消安装遗留的 `.install-*` 临时目录与过期锁目录；仍被运行中进程使用的目录不删除，无法核对进程的平台跳过清理，清理问题不使更新失败。遗留临时目录须同时满足没有进程引用、安装时记录的安装器 PID 已确认退出才删除，没有 PID 记录的满 24 小时才删除。
-  - 缺 PID 文件的锁目录超过 30 秒即回收，过期锁先改名再核对，避免两个等待者误删对方刚取得的锁。
+  - 锁目录以 `holder-<PID>-<令牌>` 文件标明持有者，连同持有者自己的进程启动标识在私有目录写好后一次改名发布，不会出现没有持有者的新锁；持有者已退出，或有正面证据表明其 PID 已被复用（该 PID 当前的启动标识与记录不同，标识与墙钟无关）才失效，证据不足或查询失败一律继续等待并退避重查；回收只把该持有者文件原子改名为自己的，同一把失效锁只有一个等待者成功，不挪走、不改回别人的锁；释放时先改名移出锁路径再删除；旧版留下的无持有者锁目录超过 30 秒才回收，且只删空目录。`.stale-lock-*` 不经进程核对直接清扫。
   - Windows 不覆盖或删除使用中的 EXE/DLL；安装取消按精确 PID 终止安装器进程树，未确认退出不得清理其临时目录。文件占用有限重试，最终错误必须显示。
   - 安装或查询失败只记录更新日志并向手动更新调用方返回失败，不修改当前安装记录，不影响已有安装的启动和 `lodestar version`；已开启自动更新的 Agent 在下一个 6 小时周期再试。旧状态中的更新错误不参与启动判断或版本展示。首次未安装、安装损坏或旧版已清掉选择记录时按实际安装状态报错，不扫描目录猜测版本。
   - 自动更新 Agent 不重启 daemon；daemon 停机在 15 秒期限内等待进行中的更新结算。
@@ -92,9 +49,10 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
 - Token Source 统一管理账号、凭据、模型目录、启动环境和额度。内置来源通过 factory 注册（`token-source-builtins.ts`）；模型与 Agent 身份动态读取来源目录，沿用目录声明的 effort；来源禁用或刷新失败显示 `MISS`。
   - Claude Code 订阅（`claude-sub`）独立复用本机原生登录态，可与第三方来源共存。
   - reclaude（来源 id 与类型均为 `reclaude`，Agent 为 Claude Code）是第三方 Claude Code 启动器：登录态、组织绑定和网络路由归 reclaude 管理，Lodestar 只经它启动 Claude Code，不读取、不保存其凭据。PATH 或 `~/.local/bin` 中找到 `reclaude` 命令（或 `[token_source.reclaude].bin` 指定）即自动启用，`enabled = false` 关闭；`org` 固定组织，省略时跟随 `reclaude org use` 的当前组织。进程以 `reclaude --org <组织 ID> cli <Claude Code 参数>` 启动。reclaude 的会话记录保存在各组织自己的绑定目录，与其他 Claude 来源共用的原生目录相互独立：`rs` 只列当前来源的目录，跨目录续接明确报错，不交给原生报找不到会话。细节见 `src/AGENTS.md`。
+  - Antigravity CLI（来源 id、类型与 Agent 均为 `agy`）：Lodestar 只调用本机安装的 agy，登录（OAuth）或 API Key 由用户在 agy 里自行配置，Lodestar 不读取、不写入、不注入其凭据或设置。`[token_source.agy].bin` 指定、PATH 或官方默认安装目录（`~/.local/bin/agy`，Windows `%LOCALAPPDATA%\agy\bin\agy.exe`）找到命令即自动启用，`enabled = false` 关闭；模型目录来自 `agy models`；额度来自只读的 `agy -p /usage --output-format json`（按模型组给出 5h 与周窗口，不启动回合、不耗额度）与 `agy -p /credits`（G1 积分，免费账号没有、不显示）。细节见 `src/AGENTS.md`。
   - 通用中转站按 `[relay.<site_id>]` 配置，由 `token-source-relay.ts` 生成来源（id `relay:<site_id>:<agent>`）：`anthropic` 类型只提供 Claude Code，`openai` 类型同时生成 Codex 与 DeepSeek Harness 两个来源。站点只保存 API Key、地址、协议类型和可选余额脚本，不绑定具体厂商。旧 `packy`、`packy-secondary`、`packy-codex` 来源与其配置已移除，残留在配置里的这些节不再读取，也不阻断启动。
 - MD 首页与模型目录：
-  - 首页按 Claude Code、Codex、DeepSeek Harness 分组，底层 Agent id 仍为 `claude`、`codex`、`dsh`；reclaude 列在 Claude Code 组；各组的中转站站点收在一行「中转站」下，点开后再选站点。两个 DeepSeek 来源都显示为 DeepSeek。
+  - 首页按 Claude Code、Codex、DeepSeek Harness、Antigravity CLI 分组，底层 Agent id 仍为 `claude`、`codex`、`dsh`、`agy`；reclaude 列在 Claude Code 组；各组的中转站站点收在一行「中转站」下，点开后再选站点。两个 DeepSeek 来源都显示为 DeepSeek。
   - 模型行右侧窄按钮用单字（选、显、隐、删），补录模型、显示模型、返回和翻页等宽按钮保留完整文案；模型行之间加分隔线，文字和按钮垂直居中。只有一个 effort 档位（含原生 default）时直接应用，多个档位才进入选择。
   - OpenRouter 默认从账号目录按腾讯 Hy、Gemini Flash、Meta Muse Spark、MiMo Pro、字节 Seed Turbo、美团 LongCat 六个家族筛选最新数字版本；Hy 沿用 preview 候选，同版本优先正式版；其他家族不自动纳入 preview，均排除 free、thinking、Flash Lite、ultraspeed 等变体。不猜测目录外 ID；默认精选随每 5 分钟目录刷新，显隐增量保存为 `shown_models` 与 `hidden_models`，自动精选项隐藏同时记录 `family:` 家族键与当前 ID，显式旧版仍按 ID 管理；已有 `models` 固定列表（含空串）、`model` 和 `custom_models` 保持显式配置，不自动切换运行模型。
   - 中转站模型目录读取站点 `/v1/models`，并追加配置中 `models`、`custom_models` 列出的 ID；不做厂商精选，MD 不提供显隐与补录。其他来源默认展示接口列表。
@@ -103,37 +61,37 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
 - 缓存与刷新节奏：
   - footer 固定为 `agent · 模型名/effort`。`md` 首页、额度与身份面板等普通交互只读缓存；用户手动点开账号模型列表可立即按需刷新，翻页与显隐重绘复用快照。
   - Codex 订阅模型目录和额度的主动轮询均为每 2 小时，主动失败重试不早于该间隔。同账号存在运行中的原生 Codex 进程时，额度优先复用其连接，每分钟兜底并在额度通知及回合结束时及时回读；同账号并发合并，原生通知仅作刷新信号，不直接写额度；运行连接失败不隐式退回冷启动。手动目录查询和常驻 Codex 自身刷新属于允许额外消耗的被动刷新，不受主动周期限制。
-  - 其他来源按模型目录每 5 分钟、额度每 60 秒刷新，启动首次预热可等待。reclaude 例外：额度随每次目录刷新（每 5 分钟及手动刷新模型列表）与目录一并读取，不按 60 秒单独查询。
+  - 其他来源按模型目录每 5 分钟、额度每 60 秒刷新，启动首次预热可等待。reclaude 例外：额度随每次目录刷新（每 5 分钟及手动刷新模型列表）与目录一并读取，不按 60 秒单独查询。Antigravity CLI 例外：每次读额度都要起一个 agy 进程（实测约 7 秒、200 MB），后台每 5 分钟读一次（失败重试同样不早于 5 分钟），另在 agy 回复 footer 生成时补读一次（60 秒内至多一次，不等结果，footer 只读缓存）。
   - 用户任务首次启动或真实耗尽换号在没有可选缓存时允许一次按需额度回读，已观测的真实重置时间到达时可按账号和时间去重确认一次；每分钟等待只读缓存，不能以兜底唤醒时间触发冷查询。额度按账号和平台共享缓存及并发请求。
   - Codex 额度查询的瞬态连接错误先在同一共享请求内最多尝试 3 次（间隔 1s、4s），真实限频与认证失败不立即重试；主动查询最终失败后不早于对应正常间隔重试；运行连接的被动额度刷新沿用共享失败冷却，两者均遵守上游更长 Retry-After。
   - 回复 footer 最终刷新失败可按原格式直接展示同账号成功缓存，不加缓存或刷新失败标注，无缓存或认证失败仍 MISS；主动额度面板同样只读缓存，诊断保留在后台日志和账号状态。
 - 额度展示与 Codex 选号：
-  - 窗口额度保留原紧凑倒计时格式 `4.1h·7%·[6.9d·17%]`，reclaude 与 Claude 订阅窗口格式相同；Codex 有消费积分时追加 `积分 62.5k`，积分未知显示 MISS、确认没有则省略；订阅窗口耗尽且没有积分才判定额度用光。余额显示 `余额 $…` / `余额 ¥…`。
+  - 窗口额度保留原紧凑倒计时格式 `4.1h·7%·[6.9d·17%]`，reclaude 与 Claude 订阅窗口格式相同；Antigravity 同组模型共用额度，footer 只取当前模型所在模型组的 5h 与周窗口（认不出所在组为 MISS，不拿别组充数），有 G1 积分时追加 `积分 N`；Codex 有消费积分时追加 `积分 62.5k`，积分未知显示 MISS、确认没有则省略；订阅窗口耗尽且没有积分才判定额度用光。余额显示 `余额 $…` / `余额 ¥…`。
   - Codex 只展示接口实际返回的窗口，成功响应未返回短窗时不补造 5h、满额或重置时间；查询失败和已返回窗口缺值仍保留错误或 MISS。
   - 仅剩积分的账号排在有订阅余量的账号后，按积分余额降序。Plus 未返回短窗时按实际周额度评分，可参与 Ultra 自动选择，无需消费积分；返回短窗的 Plus 仍需本计量桶可用积分才能参与 Ultra，无积分排除、积分未知显示 MISS。有积分的 Pro 不受 Ultra 的 0.5 份周余量门槛限制。
   - 不据积分绕过模型权限或强制计费来源；`ordinaryUsageAllowed=false` 与 `rate_limit_reached` 仅表示套餐内额度不可用，有本计量桶积分时仍可选；工作区积分/用量限制、消费限制和真实请求耗尽仍有效。
   - OpenRouter 用 `/credits` 查账户余额，以实际响应判断权限。中转站余额只来自可选 `balance_script`，同一站点的各 Agent 视图合并为一个余额账号（单聊面板只列一次）；未配置脚本时不适用，脚本失败显示 MISS。
 - Lodestar Agent 不支持调用 Claude 订阅，遵守 Claude 用户协议；中转站等第三方来源的 Claude 模型仍可调用。reclaude 运行在订阅登录上，与 Claude 订阅一样排除。身份目录与新建/续跑入口仅按来源 ID 与类型排除 Claude 订阅与 reclaude，不按模型名称或显示名限制。此限制只作用于 Lodestar Agent，不影响主会话的 Claude 订阅/reclaude 能力或原生委派工具。
 - `AgentService` 的委派进程与主会话共用启动入口。主 Agent、委派 Agent 和原生子 Agent 均可继续派工，不设置 Lodestar 委派层数上限，保留原生委派工具；独立服务/软件的项目调用不提供提问或回答接口，新建和续跑均须自主执行、验证直至完整完成目标，不能以索取输入、计划或部分工作结束；真实阻断和故障须如实报告；后续委派继承项目、对话 ID（`chat_id`）和交互约定，并纳入父任务的取消树。会话委派与 `--project` 项目调用都只返回结果和本地文件路径，由调用方处理交付；不注入主会话交付提示词，不执行结果中的交付标记，新建与续跑一致。具体生命周期约束见 `src/AGENTS.md`。
-- Agent 执行任务中的调用必须绑定会话，不得通过 `--project`、清除环境或借用项目凭据脱离会话；独立服务/软件调用必须显式 `--project`。项目调用默认不建卡（结果只回调用方），需要群内可见时由调用方显式请求：CLI `--card`、HTTP `display: "card"`；会话委派始终使用自己的卡片，`display: "silent"` 对会话调用报错。对话 ID（`chat_id`）标识调用绑定对象；原生 `session_id` 是后端会话唯一 ID，与对话 ID 不同，`run_id` 仅标识一次调用。恢复限同一项目、同一对话 ID，允许会话/项目两种绑定之间续跑；未知归属、跨项目和跨对话 ID 均报错。会话委派与项目调用不设任务数量上限，但接单时有撞车锁：work_dir、所在 Unity 工程根或 `--evidence-dir` 与其他调用树的活跃 run 重叠时排队（`queued` + `queued_reason`），锁空出后按先后自动开跑；Claude 订阅 run 另有全局 / 每号并发上限（默认 4 / 2，`[agent]` 配置或环境变量覆盖，满额报 `CLAUDE_SUB_FULL`，见 `src/agent-admission.ts`）。上游限制与启动失败按实际错误报告。
-- `managed-skills.ts` 同源生成 Codex/Claude standalone Skill 和 Claude 本地插件。GLM/DeepSeek 通过插件加载 Skill，不为此重新引入 user settings 和凭据。
-- 同 provider/source 调用 `setModelSettings`；Claude 后续 turn 生效，Codex 持久设置在重启后生效。跨 provider/source 只在空闲时换进程，resume id 按 provider 隔离。
-- 保留 Claude 的原生 resume/fork、提问、project profile、MCP/Skill、主动压缩和 SDK 后台任务；保留 Codex 的权限、提问、plan/goal、compaction、usage 和 collab 事件。共享接口须表达后端差异。
+- Agent 执行任务中的调用必须绑定会话，不得通过 `--project`、清除环境或借用项目凭据脱离会话；独立服务/软件调用必须显式 `--project`。项目调用默认不建卡（结果只回调用方），需要群内可见时由调用方显式请求：CLI `--card`、HTTP `display: "card"`；会话委派始终使用自己的卡片，`display: "silent"` 对会话调用报错。对话 ID（`chat_id`）标识调用绑定对象；原生 `session_id` 是后端会话唯一 ID，与对话 ID 不同，`run_id` 仅标识一次调用。恢复限同一项目、同一对话 ID，允许会话/项目两种绑定之间续跑；未知归属、跨项目和跨对话 ID 均报错。会话委派与项目调用均不设置本地并发或任务数量上限，上游限制与启动失败按实际错误报告。
+- `managed-skills.ts` 同源生成 Codex/Claude standalone Skill 和 Claude 本地插件。GLM/DeepSeek 通过插件加载 Skill，不为此重新引入 user settings 和凭据。Antigravity CLI 读取 `~/.gemini/config/skills/<name>/SKILL.md`（实测不读 `~/.claude/skills`），只在 agy 已建立 `~/.gemini/config` 时同步，不为没装 agy 的用户建目录；不写跨工具共用的 `~/.agents/skills`（Codex 等会读到重复的 Skill）。
+- 同 provider/source 调用 `setModelSettings`；Claude 后续 turn 生效，Codex 持久设置在重启后生效，Antigravity 经 ACP `session/set_model` 生效（空闲时立即下发，执行中则在下一轮之前下发，不换进程）。跨 provider/source 只在空闲时换进程，resume id 按 provider 隔离。
+- 保留 Claude 的原生 resume/fork、提问、project profile、MCP/Skill、主动压缩和 SDK 后台任务；保留 Codex 的权限、提问、plan/goal、compaction、usage 和 collab 事件。Antigravity CLI 经 ACP 支持回合中追加（再发一个 `session/prompt` 即 steer）、交互提问（`elicitation/create` 转为 AskUserQuestion 卡）、图片输入、上下文占用（`usage_update`）、`session/cancel` 打断与项目 `.mcp.json`；步骤清单（`update_steps`）转成与 Codex 计划相同的实时计划面板（另有跳过、失败两种状态）；转入后台的命令作为任务卡的后台进程（⏳）跟踪并计入 `hi`/`bl`，定时任务（`schedule`）登记后收尾，子 Agent 显示为 🤖；常驻命令结束或常驻 cron 触发后 agy 自行唤醒的输出另开唤醒卡承载（没有原生结束信号，按静默期结束）；agy 自有工具（定时、后台任务、子 Agent 管理、发消息、工作流、产物等）按中文展示；它本身没有分叉/回退（无头模式拒绝 `/fork`、`/rewind`，ACP 没有 fork 能力）：`fk`/`bk` 说明这一原因后不执行；`rs` 经 `agy acp` 列出同目录会话后在本群就地续接，拒绝别的群正在使用的会话；`cm` 在同一 ACP 会话里发送 `/compact`。共享接口须表达后端差异。
 - Claude 原生安全分类器拦截（SDK `model_refusal_fallback` / `model_refusal_no_fallback`）必须在群里另发独立提醒卡，写明原模型、降级模型与类别，不能当未知事件丢弃；会话级降级后 footer 显示实际在答的模型，`md` 重选原模型必须真正切回。实现约束见 `src/AGENTS.md`。
 - `cardkit.ts` 独占生产卡的队列、sequence、TTL 重开、元素计数和写入失败状态。正文按完整 block 插入静态元素，footer 用 replace；模板和 Session 不直调 Card Kit HTTP。
-- 飞书群解散事件 `im.chat.disbanded_v1` 必须注册：收到后停止 Session（`announce: false`）、`dispose`、从 registry 删除、`clearSessionConversationState(sessionName, chatId)` 并刷新 alive marker；项目目录和云空间文件不删除。应用需在开放平台订阅该事件。
+- 飞书群解散事件 `im.chat.disbanded_v1` 必须注册（处理在 `chat-disband.ts`，daemon 只接线）：收到后停止该群的 Session（`announce: false`）、`dispose`、从 registry 删除并刷新 alive marker；群名绑定确实指向该群时才 `clearSessionConversationState(sessionName, chatId)`（它按群名无条件清理，所以 stop 结束后才挑名字、每个名字清理前再核对一次，stop 期间同名群改走的绑定不清），否则只清该群自己的活跃时间、租约和群名缓存（`forgetChatState`），同名的另一个群不受影响；项目目录和云空间文件不删除。应用需在开放平台订阅该事件。
 - `workspace.ts` 统一按实际工作目录（含软链接归一化）解析目录配置；BTW/FK 与来源共享目录，WT 是独立目录。项目工具/MCP 配置按目录共享。模型/账号仅创建临时会话时继承快照，后续各会话独立。配置别名冲突必须报错。
 - `worktree.ts` 管理 `work/*` 分支和同级 `<project>[name]` 工作区。
 - 文件交付（`[[send: /abs/path]]`）：
   - 按每个文件的实际大小自动选择交付方式：不超过 30 MB（30 × 1024 × 1024 字节）走聊天附件，超过则上传云空间，同轮可混合。没有 `files` 命令或工作目录开关。不按轮次或进程固定交付模式，不追加提示词或重启进程。
-  - 主 Agent 使用统一的飞书通道插件提示词，仅保留附件读取、文件交付标记、shell 摘要和无需额外处理飞书事务四项约定；三后端及两种交付方式共用同一份中文原文。大小分流由交付层执行，不注入提示词；文件交付不提供独立 Skill。
+  - 主 Agent 使用统一的飞书通道插件提示词，仅保留附件读取、文件交付标记、shell 摘要和无需额外处理飞书事务四项约定；各后端及两种交付方式共用同一份中文原文（Antigravity CLI 经 ACP 的 `_meta.antigravity.systemPrompt.append` 追加到系统提示，新建与续接会话都带上）。大小分流由交付层执行，不注入提示词；文件交付不提供独立 Skill。
   - `group-file-delivery.ts` 按项目主群 chat_id 持久绑定唯一云空间目录，首次交付大文件时创建，目录名与主群实时群名一致，跨轮次和重启复用；WT 群与 BTW/FK 临时群一律进主群目录，临时群自己不建目录，解析不到主群时明确报错。不同主群之间不能混用目录，失效绑定不得自动重建空目录。忽略旧 v1/v2 的群和工作目录开关，保留已有文件夹绑定、管理者及远端文件。
   - 云空间卡只列本轮云空间文件，管理按钮打开本群全部历史云空间交付文件的原生飞书目录；交付发起人获 full_access、群获 view，不转移所有权或开放公网分享。超过 20 MB 分片上传，限额由上游判断，失败不自动切换通道。
   - 原附件/图片通道保留，旧聊天附件不删除、不自动迁移。记录由 `paths.ts` 定义，远端文件不自动清理，模板不读取文件。
 - Codex 生图超过 30 MB 时自动转云空间交付；其余图片与提示词默认放在同一个折叠面板，提示词包含完成事件补回的内容，不在折叠标题中展开。图片成功嵌入后不再单发；无法嵌入时按用户要求单独发图。关闭或换卡前等待所属图片上传和写入完成。
-- 单聊面板的账号额度展示全部已配置账号，一账号一块（首行账号名，每个窗口一行，如 `5h　▰▰▱▱▱▱ 34%　4.1h`）；DeepSeek、GLM 不按 Agent 重复展示。群里 `hi` 只显示本项目进程实际使用的那一个账号的额度。Codex 只显示主额度，不显示 Spark/gpt-reserve；Codex 账号可用的重置卡次数来自 `account/rateLimits/read` 的 `rateLimitResetCredits.availableCount`，写作 `重置卡 N`，这不是飞书换卡计数，也不加入回复 footer。GLM 月工具只显示百分比，无底部说明。
+- 单聊面板的账号额度展示全部已配置账号，一账号一块（首行账号名，每个窗口一行，如 `5h　▰▰▱▱▱▱ 34%　4.1h`；总周额度 `周` 固定排在最后，模型专属周额度只写模型名 `Fable`、`Opus`，不再重复「周」字）；DeepSeek、GLM 不按 Agent 重复展示；Antigravity 每个模型组的每个窗口各占一行（`Gemini 周`、`Claude/GPT 5h`、`Claude/GPT 周`，组按接口顺序、组内 5h 在前；已用百分比取 100 减 agy 自己显示的剩余百分比，两边相加恰为 100%；还没开始计时的窗口（agy 报告满额且重置时间为 1970-01-01）显示「未开始」，不估算重置时间——实测窗口在首次使用时才开始计时，重置为首次使用加 5 小时/7 天）。群里 `hi` 只显示本项目进程实际使用的那一个账号的额度。Codex 只显示主额度，不显示 Spark/gpt-reserve；Codex 账号可用的重置卡次数来自 `account/rateLimits/read` 的 `rateLimitResetCredits.availableCount`，写作 `重置卡 N`，这不是飞书换卡计数，也不加入回复 footer。GLM 月工具只显示百分比，无底部说明。
 - Claude 订阅账号的额度明细显示到登录最早可能结束的剩余时间（`凭据剩余 23.2d`；单聊面板跟在账号名后，群里 `hi` 为额度面板首行），只来自原生 `claude auth status --json` 的 `loginExpiresAt`，不读取钥匙串、凭据文件或令牌，也不改用其他来源；按原生口径取最晚到期前 3 天为最早结束，倒计时格式同距重置，显示不超过 7.0d 橙色，显示为小时或分钟（`凭据剩余 21.6h`）或已过最早结束（`凭据可能已到期`）红色；缺失或原生输出无法识别为 `凭据 MISS`，额度查询失败时不显示，不加入回复 footer。实现约束见 `src/AGENTS.md`。
-- 群里 `hi` 的状态行与 `bl` 在会话状态后追加仍在运行的子 Agent 与后台进程数，单聊面板的活跃项目把它写在项目名下面的单独一行并接着写运行时长，写法同运行任务卡预览：子 Agent 用 🤖、后台进程用 ⏳，紧接数量（`🤖2·⏳1`，0 省略），使主线程空闲但后台仍在工作的会话不再只显示「空闲」；后台进程优先取后端实时集合（Claude SDK 电平、Codex 后台终端），读取失败显示 `⏳MISS`，不当作 0。实现约束见 `src/AGENTS.md`。
+- 群里 `hi` 的状态行与 `bl` 在会话状态后追加仍在运行的子 Agent 与后台进程数，单聊面板的活跃项目把它写在项目名下面的单独一行并接着写运行时长，实际账号与当前模型写在同一行，主机区另有工作目录所在磁盘的 `占用 80% · 剩余 15G`，写法同运行任务卡预览：子 Agent 用 🤖、后台进程用 ⏳，紧接数量（`🤖2·⏳1`，0 省略），使主线程空闲但后台仍在工作的会话不再只显示「空闲」；后台进程优先取后端实时集合（Claude SDK 电平、Codex 后台终端），读取失败显示 `⏳MISS`，不当作 0。实现约束见 `src/AGENTS.md`。
 - `codex-reset [备注]` 显式使用一次账号重置卡；省略备注只取当前运行账号，账号未知时要求指定。调用原生 `account/rateLimitResetCredit/consume`，同一消息及其网络重试复用幂等标识；按四种原生 outcome 展示结果，之后重新读额度，不能推算卡数或掩盖已扣卡后的刷新/关闭失败。
 
 ## 运行中的 daemon
@@ -155,9 +113,10 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
 - 共享 Session、Card Kit、飞书协议和持久状态变更最终跑全量测试。双后端接口变更覆盖 Codex、Claude、provider/source 切换和共享卡片。
 - CI 的 Windows 任务（`.github/workflows/ci.yml` 中列出的测试文件）里，不要用 `expect(promise).rejects` / `.resolves` 去等一个已经挂在定时器上的 promise：Windows 上 Bun 会在其中满 CPU 空转、定时器不再触发，测试进程卡到任务超时，也不会报单个用例超时。先 `await promise.then(() => undefined, error => error)` 取结果再断言。
 - 真实飞书、Agent 登录、Card action、建群/解散和 worktree smoke 需要明确目标群、账号及副作用；涉及 live daemon 仍按上节授权。
-- 发布前通过 `bun test` 与 `bun run build`。未指定 minor/major 时只升 patch。**本 fork（`supercc168`）不发布 npm / GitHub Packages**：`@supercc168/lodestar` 不在 npm 上，仓库也没有发布 token，`发布版本` 工作流已禁用（其包名校验仍是上游 `@leviyuan/lodestar`）；`main` 与 `vX.Y.Z` 标签只作版本标记。部署 = 本机仓库 `bun run build` 后 `launchctl kickstart -k gui/$(id -u)/com.supercc168.lodestar` 重启，详见 `docs/release.md`。
+- 发布前通过 `bun test` 与 `bun run build`。未指定 minor/major 时只升 patch；同一版本发布 npm 和 GitHub Packages，推送 `main` 和 tag，创建 GitHub Release。发布只经 GitHub Actions 的 `发布版本` 工作流（本机无仓库令牌，不要本地 `npm publish`），完整步骤与常见坑见 `docs/release.md`。
 - `mathjax-full` 随包附带修复后的传递依赖。发布前实际安装 tarball 并运行 `npm audit --omit=dev`，不能只检查源码目录的 overrides 和 Bun 锁文件。Agent 运行目录审计只允许经用户同意、带到期日、上游确无修复版本的单条临时豁免（`scripts/agent-audit.ts`，规则见 `docs/release.md`），不得放宽为整类或整个 Agent 跳过审计。
 - Agent 包仅为开发和类型测试依赖，发布运行时由自动更新器安装。DSH 根据每次获取的 latest 递归解析同版本包族，安装快照中的精确版本用于避免包族混装，不构成兼容限制。普通安全依赖用 `bun scripts/sync-security-deps.ts` 同步，Agent 运行目录也应用这些安全修复。tarball 验收实际安装 Agent 并查询原生目录，不断言其版本等于 Lodestar 构建时版本。
+- 没有 `gh` 时使用 GitHub REST，临时认证文件用后删除。Release 标题、功能说明和验证结果使用中文，模型名与代码标识符可保留原文；发布前检查没有整段英文说明。
 
 <!-- MANUAL: Add manually maintained notes below this line. -->
 

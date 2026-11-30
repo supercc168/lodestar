@@ -153,6 +153,15 @@ export function setExactDisbandResult(result: { chatId: string | null; disbanded
 export function setExactDisbandError(error: Error | null): void { exactDisbandError = error }
 let resumeWriteError: Error | null = null
 export function setResumeWriteError(error: Error | null): void { resumeWriteError = error }
+/** `lastUserMessageSender` 替身：默认未知（没有可加急的人），测试按需给一个 open_id。 */
+let lastUserMessageSenderValue: string | null = null
+let lastUserMessageSenderError: Error | null = null
+export const lastUserMessageSenderCalls: string[] = []
+export function setLastUserMessageSender(openId: string | null): void {
+  lastUserMessageSenderValue = openId
+  lastUserMessageSenderError = null
+}
+export function setLastUserMessageSenderError(error: Error | null): void { lastUserMessageSenderError = error }
 let turnAnchorWriteError: Error | null = null
 export function setTurnAnchorWriteError(error: Error | null): void { turnAnchorWriteError = error }
 let updateCardHandler: ((messageId: string, card: object) => Promise<void>) | null = null
@@ -174,7 +183,7 @@ export const projectProfiles = new Map<string, ProjectProfile>()
 /** 持久化 model selection 替身(4185808 constructor 恢复区用例:构造期 provider
  *  由此决定;既有用例不 set → null,行为零变化)。 */
 export const modelSelections = new Map<string, {
-  provider: 'codex' | 'claude' | 'dsh'
+  provider: 'codex' | 'claude' | 'dsh' | 'agy'
   model: string | null
   effort: string | null
   tokenSourceId?: string | null
@@ -255,6 +264,9 @@ export function resetFeishuMock(): void {
   tempChatError = null
   exactDisbandResult = null
   exactDisbandError = null
+  lastUserMessageSenderValue = null
+  lastUserMessageSenderError = null
+  lastUserMessageSenderCalls.length = 0
 }
 
 /** bindSessionResume(Checked) 双形态入参归一(与真实 sessionResumeRefFromArgs 同语义:
@@ -296,6 +308,11 @@ mock.module('./feishu', () => ({
   preferredChatForSession,
   chatNameCache: new Map(),
   getChatTailMessageId: async (chatId: string) => chatTailMessages.get(chatId) ?? null,
+  lastUserMessageSender: async (chatId: string) => {
+    lastUserMessageSenderCalls.push(chatId)
+    if (lastUserMessageSenderError) throw lastUserMessageSenderError
+    return lastUserMessageSenderValue
+  },
   sendCard: async (chatId: string, card: object, onFailure?: (error: unknown) => void, uuid?: string) => {
     sentCards.push(card)
     sentCardUuids.push(uuid)
@@ -319,8 +336,14 @@ mock.module('./feishu', () => ({
     if (feishuMockState.updateCard) await feishuMockState.updateCard(messageId, card)
     if (updateCardHandler) await updateCardHandler(messageId, card)
   },
-  addReaction: async (messageId: string, reactionType: string) => {
-    addedReactions.push([messageId, reactionType])
+  // 单聊面板刷新用的快速失败版本，与 updateCard 共用记录和失败注入。
+  updateCardFailFast: async (messageId: string, card: object) => {
+    updatedCards.push([messageId, card])
+    if (updateCardHandler) await updateCardHandler(messageId, card)
+  },
+  addReaction: async (messageId: string, emojiType: string) => {
+    addedReactions.push([messageId, emojiType])
+    // 本地定型 mock:以消息 ID 生成稳定 reaction id(本地用例按该格式断言)。
     return `reaction-${messageId}`
   },
   deleteReaction: async (messageId: string, reactionId: string) => {
@@ -364,6 +387,9 @@ mock.module('./feishu', () => ({
     if (provider) resumeRefs.delete(`${sessionName}:${provider}`)
     else for (const p of ['codex', 'claude', 'dsh']) resumeRefs.delete(`${sessionName}:${p}`)
   },
+  sessionNamesBoundToConversation: (provider: string, sessionId: string) => [...resumeRefs]
+    .filter(([key, ref]) => key.endsWith(`:${provider}`) && ref.provider === provider && ref.sessionId === sessionId)
+    .map(([key]) => key.slice(0, key.length - provider.length - 1)),
   bindSessionModel: () => {},
   bindSessionModelChecked: () => {},
   provisionProject: () => {},
@@ -548,8 +574,10 @@ mock.module('./feishu', () => ({
   listNormalChatIdsByName: async () => new Map([...chatIdsByName].map(([name, ids]) => [name, ids.slice()])),
   disbandChatForSession: async (sessionName: string) => {
     const chatId = chatIdsByName.get(sessionName)?.[0] ?? null
+    // 找不到群时与 feishu.ts 一致：不算解散（唯一调用方 wt 删除据此报 group missing）。
+    if (!chatId) return { chatId: null, disbanded: false }
     // 外部群：机器人只能退群，与 feishu.ts 一致。
-    if (chatId && externalChatIds.has(chatId)) {
+    if (externalChatIds.has(chatId)) {
       botLeftChats.push(chatId)
       return { chatId, disbanded: false, left: true }
     }

@@ -33,9 +33,10 @@ describe('lodestar agent subcommand', () => {
       return Response.json({ identities: [], sourceFailures: [] })
     } })
     try {
+      // Inside a DSH shell the launch removed LODESTAR_AGENT_*; a lone capability is not a context.
       const proc = Bun.spawn([process.execPath, CLI, 'agent', 'identities', '--json'], {
         env: { ...process.env, DSH_LODESTAR_AGENT_CONTEXT: JSON.stringify({ baseUrl: `http://127.0.0.1:${server.port}`, capability: 'dsh-test-capability' }),
-          LODESTAR_AGENT_CAPABILITY: 'must-not-use-legacy' }, stdout: 'pipe', stderr: 'pipe',
+          LODESTAR_AGENT_CAPABILITY: 'incomplete-without-url' }, stdout: 'pipe', stderr: 'pipe',
       })
       const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()])
       expect(code, stderr).toBe(0)
@@ -44,12 +45,37 @@ describe('lodestar agent subcommand', () => {
     } finally { await server.stop(true) }
   })
 
-  test('rejects malformed DSH context without using legacy credentials', () => {
-    const proc = Bun.spawnSync([process.execPath, CLI, 'agent', 'identities'], {
-      env: { ...process.env, DSH_LODESTAR_AGENT_CONTEXT: '{}', LODESTAR_AGENT_URL: 'http://127.0.0.1:1', LODESTAR_AGENT_CAPABILITY: 'legacy' },
-    })
-    expect(proc.exitCode).not.toBe(0)
-    expect(proc.stderr.toString()).toContain('invalid DSH Lodestar delegation context')
+  test('the context injected for this process wins over a DSH context left in the host environment', async () => {
+    const seen: Array<{ server: string; authorization: string | null }> = []
+    const serve = (name: string) => Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+      seen.push({ server: name, authorization: request.headers.get('authorization') })
+      return Response.json({ identities: [], sourceFailures: [] })
+    } })
+    const current = serve('current')
+    const stale = serve('stale')
+    try {
+      // e.g. a daemon started from a managed DSH shell still carries the earlier task's context.
+      for (const dsh of [JSON.stringify({ baseUrl: `http://127.0.0.1:${stale.port}`, capability: 'earlier-task' }), '{}', 'not json']) {
+        const proc = Bun.spawn([process.execPath, CLI, 'agent', 'identities', '--json'], {
+          env: { ...process.env, DSH_LODESTAR_AGENT_CONTEXT: dsh,
+            LODESTAR_AGENT_URL: `http://127.0.0.1:${current.port}/`, LODESTAR_AGENT_CAPABILITY: 'this-task' }, stdout: 'pipe', stderr: 'pipe',
+        })
+        const [code, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()])
+        expect(code, stderr).toBe(0)
+      }
+      expect(seen).toEqual(Array(3).fill({ server: 'current', authorization: 'Bearer this-task' }))
+    } finally { await current.stop(true); await stale.stop(true) }
+  })
+
+  test('rejects a malformed or non-local DSH context when it is the only context', () => {
+    for (const dsh of ['{}', 'not json', JSON.stringify({ baseUrl: 'http://example.com:9876', capability: 'x' }),
+      JSON.stringify({ baseUrl: 'file:///tmp/x', capability: 'x' }), JSON.stringify({ baseUrl: 'http://127.0.0.1:1', capability: '' })]) {
+      const proc = Bun.spawnSync([process.execPath, CLI, 'agent', 'identities'], {
+        env: { ...process.env, DSH_LODESTAR_AGENT_CONTEXT: dsh },
+      })
+      expect(proc.exitCode).toBe(1)
+      expect(proc.stderr.toString()).toContain('invalid DSH Lodestar delegation context')
+    }
   })
 
   test('parses a parallel full-Agent run', () => {
@@ -202,7 +228,7 @@ describe('lodestar-agent DSH delegation context', () => {
     return { code, stdout, stderr }
   }
 
-  test('合法上下文优先于旧 env,baseUrl 去掉尾部斜杠', async () => {
+  test('只有 DSH 上下文时照常可用,baseUrl 去掉尾部斜杠', async () => {
     const requests: Array<{ authorization: string | null; pathname: string }> = []
     const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
       requests.push({ authorization: request.headers.get('authorization'), pathname: new URL(request.url).pathname })
@@ -211,8 +237,8 @@ describe('lodestar-agent DSH delegation context', () => {
     try {
       const proc = await runCli(['identities', '--json'], {
         [DSH_CONTEXT]: JSON.stringify({ baseUrl: `http://127.0.0.1:${server.port}//`, capability: 'dsh-cap' }),
-        [LEGACY_URL]: 'http://127.0.0.1:1',
-        [LEGACY_CAPABILITY]: 'legacy-cap',
+        [LEGACY_URL]: undefined,
+        [LEGACY_CAPABILITY]: undefined,
       })
       expect(proc.code, proc.stderr).toBe(0)
       expect(JSON.parse(proc.stdout).identities).toEqual([])
@@ -231,10 +257,12 @@ describe('lodestar-agent DSH delegation context', () => {
       JSON.stringify({ baseUrl: 42, capability: 'dsh-secret-cap' }),
     ]
     for (const value of broken) {
+      // 同时出现 LODESTAR_AGENT_* 时按上游优先级以宿主上下文为准，DSH 上下文不再参与；
+      // 这里只验证它单独出现时非法即抛错、不回显 capability。
       const proc = await runCli(['identities'], {
         [DSH_CONTEXT]: value,
-        [LEGACY_URL]: 'http://127.0.0.1:1',
-        [LEGACY_CAPABILITY]: 'legacy-cap',
+        [LEGACY_URL]: undefined,
+        [LEGACY_CAPABILITY]: undefined,
       })
       expect(proc.code).not.toBe(0)
       expect(proc.stderr).toContain('invalid DSH Lodestar delegation context')
@@ -283,7 +311,7 @@ describe('lodestar-agent main-module guard', () => {
     const viaBundle = spawnSync('node', [bundle, '--help'], { encoding: 'utf8' })
     expect(viaBundle.status).toBe(0)
     expect(viaBundle.stdout).toContain('用法:')
-  })
+  }, 30_000)
 })
 
 test('explicit project CLI uses the private daemon endpoint and preserves project scope in continuation commands', async () => {

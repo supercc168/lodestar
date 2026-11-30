@@ -30,6 +30,12 @@ export interface ConsolePeer {
   /** Actual live Codex process account, independent of the next-start selection. */
   codexAccountName?: string
   claudeAccountName?: string
+  /** 非订阅来源活进程的实际账号，与启动卡、群里 hi 同口径写来源名（`GLM`、中转站名）；
+   * 订阅账号仍由上面两个字段给出。有它时优先于上面两个字段。 */
+  accountLabel?: string
+  /** 当前实际在用的模型与 effort（与 footer 同口径），和账号写在同一行。 */
+  model?: string
+  effort?: string
   /** Background processes and subagents still running beside the main turn. */
   workload?: SessionWorkload
 }
@@ -414,9 +420,24 @@ export function errorDetailsElement(title: string, lines: string[]): object {
   }
 }
 
-/** 主机区要折叠的错误：服务列表整体读不到时把原因收起来。 */
+/** 主机区要折叠的错误：服务列表整体读不到、服务运行时长读不到时把原因（转义后）收起来；
+ * 一次 ps 失败会落在每个运行中的服务上，同一原因只写一次。 */
 function hostErrorDetails(sysinfo?: SysInfo): string[] {
-  return sysinfo?.servicesError ? [`服务列表：${escapeInlineMarkdown(sysinfo.servicesError)}`] : []
+  if (!sysinfo) return []
+  const uptimeErrors = [...new Set(sysinfo.services.flatMap(service => service.error ? [service.error] : []))]
+  return [
+    ...(sysinfo.servicesError ? [`服务列表：${escapeInlineMarkdown(sysinfo.servicesError)}`] : []),
+    ...uptimeErrors.map(reason => `运行时长：${escapeInlineMarkdown(reason)}`),
+  ]
+}
+
+/** 工作目录所在磁盘的占用与剩余：`占用 80% · 剩余 15G`。 */
+function diskLine(disks: SysInfo['disks']): string {
+  const disk = disks[0]
+  if (!disk || !Number.isFinite(disk.percent) || !Number.isFinite(disk.availBytes) || disk.availBytes < 0) {
+    return '**硬盘**　MISS'
+  }
+  return `**硬盘**　占用 ${Math.round(disk.percent)}% · 剩余 ${fmtBytes(disk.availBytes)}`
 }
 
 export function consoleHostContent(sysinfo?: SysInfo): string {
@@ -424,6 +445,7 @@ export function consoleHostContent(sysinfo?: SysInfo): string {
     return [
       '**负载**　MISS',
       '**内存**　MISS',
+      '**硬盘**　MISS',
       `**服务** ${SERVICE_LABEL}　MISS`,
     ].join('\n')
   }
@@ -435,6 +457,7 @@ export function consoleHostContent(sysinfo?: SysInfo): string {
   } else {
     lines.push('**内存**　MISS')
   }
+  lines.push(diskLine(sysinfo.disks))
 
   if (sysinfo.servicesError) {
     // 完整原因进默认折叠的错误详情，行内只留 MISS。
@@ -467,12 +490,13 @@ export function consoleHostContent(sysinfo?: SysInfo): string {
         parts.push(s.active)
         if (stateAge != null) parts.push(`已 ${fmtUptime(stateAge * 1000)}`)
       }
-      // 只有什么都不写时才退回英文状态；有报错时报错本身就是内容。
+      // 只有什么都不写时才退回英文状态；运行时长读不到时写明 MISS。
       if (!parts.length && !s.error) parts.push(s.active)
       if (s.active !== 'active' && s.lastExitStatus !== undefined) {
         parts.push(s.lastExitStatus < 0 ? `终止信号 ${-s.lastExitStatus}` : `退出码 ${s.lastExitStatus}`)
       }
-      if (s.error) parts.push(s.error)
+      // 行内只留 MISS：原因可能多行、含尖括号，转义后收进默认折叠的「主机读取失败」。
+      if (s.error) parts.push('运行时长 MISS')
       lines.push(`　· ${dot} \`${s.name}\` · ${parts.join(' · ')}`)
     }
   }
@@ -513,7 +537,7 @@ export function consoleProjectElement(
   }
 }
 
-/** 单聊面板的主机区：默认展开，标题只写「主机」，负载、内存和服务数都在正文里。 */
+/** 单聊面板的主机区：默认展开，标题只写「主机」，负载、内存、硬盘和服务数都在正文里。 */
 export function consoleHostElement(sysinfo?: SysInfo, elementId = ELEMENTS.consoleHost): object {
   return {
     tag: 'collapsible_panel',
@@ -526,10 +550,11 @@ export function consoleHostElement(sysinfo?: SysInfo, elementId = ELEMENTS.conso
       background_color: 'grey-50',
     },
     border: { color: 'grey-100', corner_radius: '8px' },
-    padding: '8px',
+    padding: '6px',
+    vertical_spacing: '4px',
     expanded: true,
     elements: [
-      { tag: 'markdown', content: consoleHostContent(sysinfo) },
+      { tag: 'markdown', text_size: 'notation', content: consoleHostContent(sysinfo) },
       ...(hostErrorDetails(sysinfo).length ? [errorDetailsElement('主机读取失败', hostErrorDetails(sysinfo))] : []),
     ],
   }
@@ -660,6 +685,11 @@ interface ProviderSelectionCardOpts {
   title?: string
 }
 
+/** md 首页与模型列表的 Agent 分组标题；底层 Agent id 不变。 */
+const AGENT_GROUP_TITLES: Record<AgentProvider, string> = {
+  claude: 'Claude Code', codex: 'Codex', dsh: 'DeepSeek Harness', agy: 'Antigravity CLI',
+}
+
 /** 第1级 model 面板:选账号(codex订阅/glm)。点 enabled 账号 → 第2级(该账号模型)。 */
 export function providerSelectionCard(opts: ProviderSelectionCardOpts): object {
   return modelCard(opts.sessionName, {
@@ -672,14 +702,14 @@ export function providerSelectionCard(opts: ProviderSelectionCardOpts): object {
         tag: 'markdown',
         content: `当前: ${inlineCode(opts.currentDisplay ?? '未选择')}\n选账号进入模型选择。`,
       },
-      ...(['claude', 'codex', 'dsh'] as const).flatMap(agent => {
+      ...(['claude', 'codex', 'dsh', 'agy'] as const).flatMap(agent => {
         const providers = opts.providers.filter(p => (p.provider ?? 'codex') === agent)
         return providers.length ? [{
           tag: 'collapsible_panel',
           element_id: ELEMENTS.modelAgentGroup(agent),
           expanded: true,
           header: {
-            title: { tag: 'markdown', content: `**Agent · ${{ claude: 'Claude Code', codex: 'Codex', dsh: 'DeepSeek Harness' }[agent]}**` },
+            title: { tag: 'markdown', content: `**Agent · ${AGENT_GROUP_TITLES[agent]}**` },
             background_color: 'blue-50',
           },
           border: { color: 'blue-100', corner_radius: '8px' },
@@ -1036,6 +1066,7 @@ function modelChoiceElements(models: ModelChoice[], panelId: string, mode?: 'sel
     { title: 'Codex', models: models.filter(m => (m.provider ?? 'codex') === 'codex') },
     { title: 'Claude Code 后端', models: models.filter(m => m.provider === 'claude') },
     { title: 'DeepSeek Harness', models: models.filter(m => m.provider === 'dsh') },
+    { title: AGENT_GROUP_TITLES.agy, models: models.filter(m => m.provider === 'agy') },
   ].filter(group => group.models.length > 0)
   const flat = (ms: ModelChoice[]) => ms.flatMap((model, index) => [
     ...(index ? [{ tag: 'hr' }] : []),

@@ -23,9 +23,9 @@ import type {
 // type-only:conversation.ts 亦仅类型引用本模块,无运行时环。
 import type { ConversationCheckpoint } from './conversation'
 
-/** 后端协议联合(上游 722e45a):codex / claude / dsh 三元。联合由本数组派生,
+/** 后端协议联合(上游 722e45a):codex / claude / dsh / agy。联合由本数组派生,
  *  新后端只在数组上加一项;`isAgentProvider` 是会话/面板判定 provider 的唯一守卫。 */
-export const AGENT_PROVIDERS = ['codex', 'claude', 'dsh'] as const
+export const AGENT_PROVIDERS = ['codex', 'claude', 'dsh', 'agy'] as const
 export type AgentProvider = typeof AGENT_PROVIDERS[number]
 export function isAgentProvider(value: unknown): value is AgentProvider {
   return typeof value === 'string' && (AGENT_PROVIDERS as readonly string[]).includes(value)
@@ -43,7 +43,14 @@ export function isDshReasoningEffort(value: unknown): value is DshReasoningEffor
 export const DSH_BOOTSTRAP_EFFORT: DshReasoningEffort = 'high'
 /** default 表示模型没有 effort 选择器，SDK 不发送 effort 参数。 */
 export type ClaudeReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'default'
-export type AgentReasoningEffort = CodexReasoningEffort | ClaudeReasoningEffort | DshReasoningEffort
+/** Antigravity CLI 把档位编进模型 slug（`gemini-4-neon-xhigh`）；default 表示 slug 没有档位后缀。 */
+export type AgyReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'default'
+/** 原生档位从低到高；目录按这个顺序列出。 */
+export const AGY_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+export function isAgyReasoningEffort(value: unknown): value is AgyReasoningEffort {
+  return value === 'default' || typeof value === 'string' && (AGY_REASONING_EFFORTS as readonly string[]).includes(value)
+}
+export type AgentReasoningEffort = CodexReasoningEffort | ClaudeReasoningEffort | DshReasoningEffort | AgyReasoningEffort
 
 /** 控制台额度数据源。
  * - codex: ChatGPT 登录窗口或 Codex 第三方 /v1/usage
@@ -60,7 +67,7 @@ export type CodexUserTextSettlement =
 
 export type UserTextDispatch =
   // dsh 与 claude 同形:fire-and-forget 投递,无 settlement 同步点。
-  | { kind: 'queued'; provider: 'claude' | 'dsh' }
+  | { kind: 'queued'; provider: 'claude' | 'dsh' | 'agy' }
   | { kind: 'rejected'; provider: AgentProvider; error: Error }
   | {
       // threadId 为 null 表示 pre-init 投递:线程尚未创建,init 成功后
@@ -152,7 +159,7 @@ export function usageSourceForAgent(
 }
 
 export function agentProviderLabel(provider: AgentProvider): string {
-  return { claude: 'Claude', codex: 'Codex', dsh: 'DeepSeek Harness' }[provider]
+  return { claude: 'Claude', codex: 'Codex', dsh: 'DeepSeek Harness', agy: 'Antigravity' }[provider]
 }
 
 /** 主动 compact 时上下文不足、后端未触发压缩。这不是错误 —— 是"无需压缩"的正常
@@ -279,8 +286,9 @@ export type AgentProcessEventMap = {
   }
   turn_started: { turn_id?: string | null; thread_id?: string | null; retry?: boolean }
   turn_retry: AgentTurnRetry
-  /** Native input consumption, continuation, or cancellation failed. */
-  turn_input_error: { error: string }
+  /** Native input consumption, continuation, or cancellation failed. `inputId` names the steering input the
+   * backend explicitly rejected (Antigravity CLI): it was not delivered and must not wait for consumption. */
+  turn_input_error: { error: string; inputId?: string }
   /** Native execution reached this submitted input. Emitted in output order;
    * the transport acknowledgement alone is not a consumption boundary. */
   user_input_consumed: { inputId: string }
@@ -301,9 +309,10 @@ export type AgentProcessEventMap = {
   rate_limits_updated: any
   thread_goal_updated: ThreadGoal
   thread_goal_cleared: any
-  /** A backend dequeued autonomous work (Claude Cron or a DSH continuation). Unlike a daemon user
-   * write, this has no pending input claim, so Session must open its own card. */
-  scheduled_turn_input: { text: string; promptId: string | null }
+  /** A backend dequeued autonomous work (Claude Cron, a DSH continuation, or Antigravity CLI waking up on its own
+   * after a daemon task ended or a cron fired). Unlike a daemon user write, this has no pending input claim, so
+   * Session must open its own card. `trigger` picks the card banner (default: a scheduled wake-up). */
+  scheduled_turn_input: { text: string; promptId: string | null; trigger?: 'scheduled_wakeup' | 'bg_task_resume' }
   /** parentToolUseId 非空 = 子 agent 的正文块。它必须与子 agent 工具事件
    *  一样保留归属，Session 不得把它追加到主 Agent 对话卡。 */
   assistant_text: { uuid?: string; text: string; parentToolUseId: string | null }
@@ -330,6 +339,7 @@ export type AgentProcessEventMap = {
   /** 子 agent 过程步骤(codex: 子线程 item 按 thread_id 归属;claude 走
    *  tool_use/tool_result 的 parentToolUseId 路径,不发此事件)。 */
   subagent_step: { thread_id: string; item_id: string; tool: string; phase: 'started' | 'completed'; brief: string }
-  result: AgentResultEvent
-  exit: { code: number | null; signal: string | null; expected: boolean }
+  result: any
+  /** `reason` 是给用户看的退出原因（如 Antigravity CLI 的 stderr 摘要与登录提示），只用于展示，不写日志。 */
+  exit: { code: number | null; signal: string | null; expected: boolean; reason?: string }
 }

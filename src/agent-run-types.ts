@@ -1,3 +1,5 @@
+import type { AgentProvider } from './agent-process'
+
 export const MAX_AGENT_DESCRIPTION_CHARS = 60
 export const PROJECT_AGENT_INPUT_ERROR = 'project Agent calls are non-interactive and have no question or answer interface; complete the supplied goal autonomously'
 
@@ -83,7 +85,7 @@ export interface AgentWorkerResult {
   identityId: string
   identityName: string
   tokenSourceId: string
-  provider: 'codex' | 'claude' | 'dsh'
+  provider: AgentProvider
   codexAccountId?: string
   /** Claude subscription account picked at worker startup by quota headroom. */
   claudeAccountId?: string

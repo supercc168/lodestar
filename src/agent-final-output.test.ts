@@ -150,7 +150,14 @@ describe('durable Agent final output', () => {
     writeFileSync(paths[1]!, snapshot.prompt)
     writeFileSync(paths[2]!, worker.output)
     try {
-      expect(() => new AgentService()).toThrow(/final output.+is unreadable/)
+      // 合并后语义（上游 v0.25.11）：启动加载时正文读不出来的 run 照常登记（它是归属与续接索引），
+      // 记入 artifactsUnloaded，等按需读取该 run 的状态时再报错。
+      const service = new AgentService()
+      const session = {
+        sessionName: snapshot.sessionName, chatId: snapshot.chatId, workDir: snapshot.workDir,
+        codexAccountId: () => 'default',
+      } as any
+      expect(() => service.getRun(service.rootPrincipal(session), snapshot.runId)).toThrow(/final output.+is unreadable/)
     } finally {
       for (const path of paths) rmSync(path, { force: true })
     }

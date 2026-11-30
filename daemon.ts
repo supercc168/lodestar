@@ -104,8 +104,9 @@ import {
   type CreateTempSessionResult,
   type DisbandTempSessionResult,
 } from './src/temp-session-runtime'
+import { chatWasDissolved, createChatDisbandRuntime, setGoneChatHandler } from './src/chat-disband'
 import { cardActionRequesterTenant, messageRequesterTenant, shouldSeedDebugContext } from './src/requester-tenant'
-import { isP2pMessage, p2pViewerRestricted, replyP2pPanel, type P2pPanelDeps } from './src/p2p-panel'
+import { isP2pMessage, refreshP2pPanel, replyP2pPanel, type P2pPanelDeps } from './src/p2p-panel'
 import { readAllAccountUsage } from './src/account-usage'
 import { readSysInfo } from './src/sysinfo'
 
@@ -116,7 +117,7 @@ import { readSysInfo } from './src/sysinfo'
 {
   const guard = checkPidGuard(PID_FILE)
   if (guard.state === 'exit') {
-    console.error('lodestar: 已经有一个 daemon 在运行（用 lodestar stop 停止）')
+    console.error('lodestar: 已经有一个 daemon 在运行（终端前台启动的用 lodestar stop 停止；交给 systemd / launchd / 任务计划托管的由服务管理器重启或停止）')
     process.exit(1)
   }
   if (existsSync(PID_FILE)) { try { unlinkSync(PID_FILE) } catch {} }
@@ -482,16 +483,19 @@ const notifyReplies = createNotifyReplyRuntime({
   onWaitingChanged: chatId => sessions.get(chatId)?.refreshPendingAsks(),
   logError,
 })
-// 单聊只读面板的依赖：只读运行中的会话、群主、已保存的群名绑定与成员关系、额度与主机信息，再发消息。
+// 单聊只读面板的依赖：只读运行中的会话、群主、已保存的群名绑定与成员关系、额度与主机信息，再发消息或更新面板。
 const p2pPanelDeps: P2pPanelDeps = {
   runningSessions: () => [...Session.all].filter(session => session.isRunning()),
   listChatOwners: feishu.listChatOwners,
   isChatMember: feishu.isChatMember,
   boundChatIdForSession: feishu.boundChatIdForSession,
   readAllAccountUsage,
-  readSysInfo,
+  // 主机区的硬盘按项目工作目录所在的磁盘显示（[runtime].projects_root），不是固定的 / 或 $HOME。
+  readSysInfo: () => readSysInfo(config.runtime.projects_root),
   sendCard: feishu.sendCard,
   sendTextRaw: feishu.sendTextRaw,
+  // 刷新按钮原地更新面板：飞书明确拒绝时立即失败，马上改发新面板，不等一分钟的输出宽限期。
+  updateCard: feishu.updateCardFailFast,
 }
 
 async function handleMessage(data: any, receivedAt = Date.now()): Promise<void> {
@@ -534,8 +538,8 @@ async function handleMessage(data: any, receivedAt = Date.now()): Promise<void> 
 
   // 单聊不对应项目：任何消息都只回只读面板。不建 Session、不绑定群、不写调试上下文或活跃时间，也不启动任何东西。
   if (isP2pMessage(message)) {
-    // 租户字段缺失时单聊面板按外部联系人显示（与群命令的 requester 不同）。
-    await replyP2pPanel(chatId, userOpenId, p2pViewerRestricted(data), p2pPanelDeps)
+    // 单聊面板不区分读者：外部联系人与本企业成员看到同样的项目、账号、模型、主机和额度。
+    await replyP2pPanel(chatId, userOpenId, p2pPanelDeps)
     return
   }
 
@@ -718,6 +722,7 @@ function cardActionLabel(kind: string): string {
     agent_identity_page: 'Agent 身份翻页',
     agent_run_cancel: '取消 Agent 委派',
     agent_project_cancel: '停止项目任务',
+    p2p_panel_refresh: '刷新面板',
     notify_callback: '通知反馈', notify_reply: '通知回复', notify_reply_cancel: '取消通知回复',
   }
   return labels[kind] ?? kind
@@ -931,6 +936,17 @@ async function handleCardAction(data: any): Promise<any> {
       String(value.run_id ?? ''), chatId, String(data?.context?.open_message_id ?? ''), userId,
     )
     return withBusinessOutcome({ toast: { type: 'success', content: cancelled ? '项目任务已停止' : '项目任务已结束' } }, true)
+  }
+
+  // 单聊面板结尾的刷新：单聊没有 Session，按点击人重读面板，原卡能更新就原地更新，不能就发新的；
+  // 结果由面板模块自己呈现（更新、新卡或文字说明），不再发通用回执。只读：不建会话、不写状态。
+  if (value.kind === 'p2p_panel_refresh') {
+    // 面板只发在单聊里；出现在群里的（例如转发后仍可点）不在群里重读谁的面板。
+    if (sessions.has(chatId) || feishu.chatNameCache.has(chatId)) {
+      return withBusinessOutcome({ toast: { type: 'error', content: '单聊面板只能在单聊里刷新' } }, false)
+    }
+    const outcome = await refreshP2pPanel(chatId, String(data?.context?.open_message_id ?? ''), userId, p2pPanelDeps)
+    return withBusinessOutcome({ __cardActionPresented: true }, outcome !== 'failed')
   }
 
   // Interactive /notify cards must route even when no Session exists for
@@ -1413,74 +1429,29 @@ async function pushNotifyCallbackPhase2(
 }
 
 // ── Group lifecycle events ──────────────────────────────────────────────
-/** Forget one dissolved chat: stop without announcing, drop the in-memory
- * Session, clear conversation-scoped state and refresh the alive marker.
- * Project directory and cloud folder/files are intentionally left
- * in place. Callers serialize through chatActor when they can. */
-async function forgetChatBinding(chatId: string, sessionName: string, reason: string): Promise<void> {
-  const session = sessions.get(chatId)
-  if (session) {
-    try { await session.stop(reason, { announce: false }) }
-    catch (e) { logError('daemon.chat.disbanded_stop_failed', e) }
-    sessions.delete(chatId)
-    session.dispose()
-  }
-  try { feishu.clearSessionConversationState(sessionName, chatId) }
-  catch (e) { logError('daemon.chat.disbanded_cleanup_failed', e) }
-  try { sessionRecovery.persist() }
-  catch (e) { logError('daemon.chat.disbanded_marker_failed', e) }
-  log('daemon.chat.disbanded')
-}
-
-/** Feishu `im.chat.disbanded_v1` entry; the event payload is flattened by the
- * SDK in current versions, with an `event` fallback for older shapes. */
-function handleChatDisbanded(data: any): void {
-  const chatId = String(data?.chat_id ?? data?.event?.chat_id ?? '').trim()
-  const session = chatId ? sessions.get(chatId) : undefined
-  const sessionName = session?.sessionName
-    ?? (chatId ? [...feishu.preferredChatForSession].find(([, id]) => id === chatId)?.[0] : undefined)
-  if (!chatId || !sessionName) {
-    log('daemon.chat.disbanded_ignored')
-    return
-  }
-  void chatActor.enqueue(chatId, () => forgetChatBinding(chatId, sessionName, '群已解散'))
-    .catch(e => logError('daemon.chat.disbanded_failed', e))
-}
+// 群解散事件、启动核对与 wt 删除 WT 群后的本地清理（src/chat-disband.ts）：停止且不播报、释放该群的
+// Session、清掉按 chat 的状态；群名绑定确实指向该群时才清群名级状态，同名的另一个群不受影响。
+// 项目目录与云空间文件保留。
+const chatDisband = createChatDisbandRuntime<Session>({
+  registry: sessions,
+  bindings: feishu.preferredChatForSession,
+  clearSessionConversationState: feishu.clearSessionConversationState,
+  forgetChatState: feishu.forgetChatState,
+  persistRecovery: () => sessionRecovery.persist(),
+  runExclusive: (chatId, task) => chatActor.enqueue(chatId, task),
+  log,
+  logError,
+})
+setGoneChatHandler(chatDisband.forgetGoneChat)
 
 /** Event subscription is best-effort on the Feishu side; reconcile bindings
  * after startup so a missed disband event does not leave a dead conversation
  * bound forever. Runs in the background and never blocks readiness. */
-function chatWasDissolved(chatId: string): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  return Promise.race([
-    feishu.client.im.chat.get({ path: { chat_id: chatId } }),
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('chat.get timeout')), 8_000)
-    }),
-  ]).then(res => {
-    const response = res as any
-    const code = response?.code ?? response?.data?.code ?? 0
-    return code === 0 && response?.data?.chat_status === 'dissolved'
-  }, (error) => {
-    const code = feishuErrorDetails(error).code
-    return code === 232009 || code === 232006
-  }).finally(() => { if (timer) clearTimeout(timer) })
-}
-
-async function reconcileDissolvedChats(): Promise<void> {
-  const entries = [...feishu.preferredChatForSession]
-  let next = 0
-  const worker = async () => {
-    for (;;) {
-      const index = next++
-      if (index >= entries.length) return
-      const [sessionName, chatId] = entries[index]
-      if (!await chatWasDissolved(chatId)) continue
-      await chatActor.enqueue(chatId, () => forgetChatBinding(chatId, sessionName, '群已解散（启动核对）'))
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(4, entries.length) }, () => worker()))
-  log('daemon.chat.reconciled')
+function reconcileDissolvedChats(): Promise<void> {
+  return chatDisband.reconcileDissolvedChats(chatId => chatWasDissolved(chatId, {
+    getChat: id => feishu.client.im.chat.get({ path: { chat_id: id } }),
+    errorCode: error => feishuErrorDetails(error).code,
+  }))
 }
 
 // ── WebSocket boot ─────────────────────────────────────────────────────
@@ -1792,7 +1763,7 @@ async function boot(): Promise<void> {
   dispatcher.register({
     // A manual Feishu dissolution never reaches the message path, so cleanup
     // must be driven by this event. The handler acks immediately.
-    'im.chat.disbanded_v1': (d: any) => { handleChatDisbanded(d) },
+    'im.chat.disbanded_v1': (d: any) => { void chatDisband.handleDisbandedEvent(d) },
   })
 
   // Lifecycle callbacks only drive the current client. One fired by a replaced

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 import {
   chatMemberChecks, preferredChatForSession, resetFeishuMock, sentCards, sentRawTexts,
-  setChatMemberCheckError, setChatMembers, setChatOwners, setChatOwnersError,
+  setChatMemberCheckError, setChatMembers, setChatOwners, setChatOwnersError, setUpdateCardHandler, updatedCards,
 } from './feishu-test-mock'
 import type { AccountUsage } from './account-usage'
 import type { ChatOwner } from './feishu'
@@ -15,15 +15,12 @@ import type { SysInfo } from './sysinfo'
 
 const feishu = await import('./feishu')
 const {
-  P2P_LOOKUP_FAILED_NOTE, P2P_MEMBERSHIP_CONCURRENCY,
-  anchoredOwnedGroups, buildP2pPanelCard, isDerivedSessionName, isP2pMessage, p2pSessionVisible, p2pViewerRestricted, replyP2pPanel,
+  P2P_LOOKUP_FAILED_NOTE, P2P_MEMBERSHIP_CONCURRENCY, P2P_REFRESH_TIMEOUT_TEXT,
+  anchoredOwnedGroups, buildP2pPanelCard, isDerivedSessionName, isP2pMessage, p2pSessionVisible, refreshP2pPanel, replyP2pPanel,
 } = await import('./p2p-panel')
 type P2pPanelDeps = import('./p2p-panel').P2pPanelDeps
 type P2pPanelSession = import('./p2p-panel').P2pPanelSession
 
-/** The `restricted` argument: an internal member, or an external / unknown-tenant viewer. */
-const INTERNAL = false
-const RESTRICTED = true
 // Real open_id shape: ou_ + 32 lowercase hex characters.
 const REQUESTER = `ou_${'1a2b3c4d'.repeat(4)}`
 const SOMEONE_ELSE = `ou_${'9f8e7d6c'.repeat(4)}`
@@ -63,6 +60,8 @@ interface Harness {
   calls: string[]
   memberChecks: Array<[string, string]>
   cards: any[]
+  /** Cards written over an existing message by a refresh: [message_id, card]. */
+  updates: Array<[string, any]>
 }
 
 function harness(opts: {
@@ -73,6 +72,8 @@ function harness(opts: {
   members?: Record<string, string[]>
   memberErrors?: Record<string, unknown>
   sendCard?: P2pPanelDeps['sendCard']
+  /** Thrown by `updateCard` after the attempt is recorded (the clicked card cannot be updated). */
+  updateError?: unknown
   deadlineMs?: number
   /** A lookup is recorded when it is issued, then waits here before answering (a stalled request). */
   ownersGate?: Promise<unknown>
@@ -81,6 +82,7 @@ function harness(opts: {
   const calls: string[] = []
   const memberChecks: Array<[string, string]> = []
   const cards: any[] = []
+  const updates: Array<[string, any]> = []
   const deps: P2pPanelDeps = {
     runningSessions: () => { calls.push('runningSessions'); return opts.sessions },
     listChatOwners: async () => {
@@ -102,9 +104,14 @@ function harness(opts: {
     readSysInfo: async () => { calls.push('readSysInfo'); return sysinfo },
     sendCard: opts.sendCard ?? (async (_chatId, card) => { calls.push('sendCard'); cards.push(card); return 'om_card' }),
     sendTextRaw: async (_chatId, text) => { calls.push(`sendTextRaw:${text}`); return 'om_text' },
+    updateCard: async (messageId, card) => {
+      calls.push('updateCard')
+      updates.push([messageId, card])
+      if (opts.updateError !== undefined) throw opts.updateError
+    },
     ...(opts.deadlineMs === undefined ? {} : { deadlineMs: opts.deadlineMs }),
   }
-  return { deps, calls, memberChecks, cards }
+  return { deps, calls, memberChecks, cards, updates }
 }
 
 const EMPTY_PROJECTS = "<font color='grey'>暂无运行中的项目</font>"
@@ -208,20 +215,10 @@ describe('1:1 visibility rule', () => {
     expect(isP2pMessage(undefined)).toBe(false)
   })
 
-  test('the 1:1 panel shows internal details only to a confirmed same-tenant sender', () => {
-    expect(p2pViewerRestricted({ sender: { tenant_key: 't1' }, tenant_key: 't1' })).toBe(false)
-    expect(p2pViewerRestricted({ event: { sender: { tenant_key: 't1' } }, header: { tenant_key: 't1' } })).toBe(false)
-    expect(p2pViewerRestricted({ sender: { tenant_key: 't2' }, tenant_key: 't1' })).toBe(true)
-    // Unknown on either side fails closed.
-    expect(p2pViewerRestricted({ sender: {}, tenant_key: 't1' })).toBe(true)
-    expect(p2pViewerRestricted({ sender: { tenant_key: 't1' } })).toBe(true)
-    expect(p2pViewerRestricted({ sender: { tenant_key: ' ' }, tenant_key: ' ' })).toBe(true)
-    expect(p2pViewerRestricted(undefined)).toBe(true)
-  })
 })
 
 describe('1:1 panel builder', () => {
-  test('an internal owner sees the anchored project and its associated groups, with accounts, host and quota', async () => {
+  test('an owner sees the anchored project and its associated groups, with accounts, models, host and quota', async () => {
     const sessions = [
       fakeSession('foo', 'oc_foo', '工作订阅'),
       fakeSession('foo*x', 'oc_foo_x'),
@@ -243,7 +240,7 @@ describe('1:1 panel builder', () => {
       bindings: { foo: 'oc_foo', my_proj: 'oc_my_proj', 'foo-bar': 'oc_foo_bar' },
       members: { oc_member_only: [REQUESTER] },
     })
-    const card = await buildP2pPanelCard(REQUESTER, INTERNAL, h.deps) as any
+    const card = await buildP2pPanelCard(REQUESTER, h.deps) as any
 
     expect(names(card)).toEqual(byName(['foo', 'foo*x', 'foo[b]', 'foo[b]*x', 'my_proj', 'member-only']))
     // The project and its temp and wt groups stay together.
@@ -258,6 +255,17 @@ describe('1:1 panel builder', () => {
     expect(elementIds(card)).toEqual(['console_projects', 'console_usage', 'console_host', undefined])
     expect(JSON.stringify(card)).toContain('GLM Coding Plan')
     expect(JSON.stringify(card)).not.toContain(P2P_LOOKUP_FAILED_NOTE)
+  })
+
+  test('the live model rides on the same row as the account', async () => {
+    const session = fakeSession('foo', 'oc_foo', '工作订阅')
+    ;(session as any).peerSnapshot = () => ({
+      name: 'foo', status: 'idle' as const, uptimeMs: 120_000,
+      codexAccountName: '工作订阅', model: 'gpt-5.2-codex', effort: 'high',
+    })
+    const h = harness({ sessions: [session], members: { oc_foo: [REQUESTER] } })
+    const card = await buildP2pPanelCard(REQUESTER, h.deps) as any
+    expect(rows(card)).toEqual([row('foo', '已运行 2m', 'Codex·工作订阅 · gpt-5.2-codex/high')])
   })
 
   test('owning a same-named or colliding group reveals nothing (name-spoof regression)', async () => {
@@ -278,13 +286,11 @@ describe('1:1 panel builder', () => {
     // The projects stay bound to their real groups; with no binding at all nothing anchors either.
     const bindingSets: Array<Record<string, string>> = [{ foo: 'oc_real_foo', foo_bar: 'oc_real_foo_dot_bar', ___: 'oc_real_kana' }, {}]
     for (const bindings of bindingSets) {
-      for (const restricted of [INTERNAL, RESTRICTED]) {
-        const h = harness({ sessions: running, owners, bindings })
-        const card = await buildP2pPanelCard(REQUESTER, restricted, h.deps) as any
-        expect(rows(card)).toEqual([])
-        expect(JSON.stringify(card)).not.toContain(P2P_LOOKUP_FAILED_NOTE)
-        expect(h.memberChecks.map(([chatId]) => chatId)).toEqual(running.map(session => session.chatId))
-      }
+      const h = harness({ sessions: running, owners, bindings })
+      const card = await buildP2pPanelCard(REQUESTER, h.deps) as any
+      expect(rows(card)).toEqual([])
+      expect(JSON.stringify(card)).not.toContain(P2P_LOOKUP_FAILED_NOTE)
+      expect(h.memberChecks.map(([chatId]) => chatId)).toEqual(running.map(session => session.chatId))
     }
   })
 
@@ -294,28 +300,9 @@ describe('1:1 panel builder', () => {
       owners: [{ chatId: 'oc_foo', name: 'foo', ownerOpenId: REQUESTER }],
       bindings: { foo: 'oc_foo' },
     })
-    const card = await buildP2pPanelCard(REQUESTER, INTERNAL, h.deps) as any
+    const card = await buildP2pPanelCard(REQUESTER, h.deps) as any
     expect(names(card)).toEqual(['foo', 'foo*x'])
     expect(h.memberChecks).toEqual([['oc_other_foo', REQUESTER]])
-  })
-
-  test('an external requester gets no account names, quota or host data', async () => {
-    const unexpected: string[] = []
-    const h = harness({
-      sessions: [fakeSession('foo', 'oc_foo', '工作订阅', unexpected), fakeSession('bar', 'oc_bar', '备用', unexpected)],
-      owners: [{ chatId: 'oc_foo', name: 'foo', ownerOpenId: REQUESTER }],
-      bindings: { foo: 'oc_foo' },
-      members: { oc_bar: [REQUESTER] },
-    })
-    const card = await buildP2pPanelCard(REQUESTER, RESTRICTED, h.deps) as any
-
-    expect(rows(card)).toEqual([row('bar', '已运行 2m'), row('foo', '已运行 2m')])
-    expect(elementIds(card)).toEqual(['console_projects', undefined])
-    expect(h.calls).not.toContain('readAllAccountUsage')
-    expect(h.calls).not.toContain('readSysInfo')
-    const body = JSON.stringify(card)
-    for (const hidden of ['工作订阅', '备用', 'Codex·', 'Claude·', '主机', '账号额度', 'GLM']) expect(body).not.toContain(hidden)
-    expect(unexpected).toEqual([])
   })
 
   test('a failed membership lookup hides only that row and says so', async () => {
@@ -324,10 +311,10 @@ describe('1:1 panel builder', () => {
       members: { oc_alpha: [REQUESTER], oc_beta: [REQUESTER], oc_gamma: [REQUESTER] },
       memberErrors: { oc_beta: sdkRejection(99991400, 'request trigger frequency limit chat oc_beta') },
     })
-    const card = await buildP2pPanelCard(REQUESTER, INTERNAL, h.deps) as any
+    const card = await buildP2pPanelCard(REQUESTER, h.deps) as any
 
     expect(names(card)).toEqual(['alpha', 'gamma'])
-    expect(card.body.elements[0]).toEqual({ tag: 'markdown', content: P2P_LOOKUP_FAILED_NOTE })
+    expect(card.body.elements[0]).toEqual({ tag: 'markdown', text_size: 'notation', content: P2P_LOOKUP_FAILED_NOTE })
     // The note never carries the failing group's identity.
     expect(JSON.stringify(card)).not.toContain('oc_beta')
     expect(JSON.stringify(card)).not.toContain('beta')
@@ -344,7 +331,7 @@ describe('1:1 panel builder', () => {
       oc_bot_left: sdkRejection(232011, 'Operator can NOT be out of the chat.'),
     }
     const quiet = harness({ sessions, members: { oc_alpha: [REQUESTER] }, memberErrors: gone })
-    const card = await buildP2pPanelCard(REQUESTER, INTERNAL, quiet.deps) as any
+    const card = await buildP2pPanelCard(REQUESTER, quiet.deps) as any
     expect(names(card)).toEqual(['alpha'])
     expect(JSON.stringify(card)).not.toContain(P2P_LOOKUP_FAILED_NOTE)
 
@@ -354,7 +341,7 @@ describe('1:1 panel builder', () => {
       members: { oc_alpha: [REQUESTER] },
       memberErrors: { ...gone, oc_foreign: sdkRejection(232010, 'Operator and chat can NOT be in different tenants.') },
     })
-    const noted = await buildP2pPanelCard(REQUESTER, INTERNAL, noisy.deps) as any
+    const noted = await buildP2pPanelCard(REQUESTER, noisy.deps) as any
     expect(names(noted)).toEqual(['alpha'])
     expect(noted.body.elements[0].content).toBe(P2P_LOOKUP_FAILED_NOTE)
   })
@@ -366,7 +353,7 @@ describe('1:1 panel builder', () => {
       bindings: { foo: 'oc_foo' },
       members: { oc_foo: [REQUESTER] },
     })
-    const card = await buildP2pPanelCard(REQUESTER, INTERNAL, h.deps) as any
+    const card = await buildP2pPanelCard(REQUESTER, h.deps) as any
 
     expect(names(card)).toEqual(['foo'])
     expect(h.memberChecks.map(([chatId]) => chatId)).toEqual(['oc_foo', 'oc_foo_x'])
@@ -375,7 +362,7 @@ describe('1:1 panel builder', () => {
 
   test('an empty list renders without any lookup', async () => {
     const h = harness({ sessions: [] })
-    const card = await buildP2pPanelCard(REQUESTER, INTERNAL, h.deps) as any
+    const card = await buildP2pPanelCard(REQUESTER, h.deps) as any
 
     expect(rows(card)).toEqual([])
     expect(card.body.elements[0].header.title.content).toBe('🗂 活跃项目 (0)')
@@ -386,7 +373,7 @@ describe('1:1 panel builder', () => {
 
   test('an unknown sender sees no project and the note', async () => {
     const h = harness({ sessions: [fakeSession('foo', 'oc_foo')], members: { oc_foo: [''] } })
-    const card = await buildP2pPanelCard('', INTERNAL, h.deps) as any
+    const card = await buildP2pPanelCard('', h.deps) as any
 
     expect(rows(card)).toEqual([])
     expect(card.body.elements[0].content).toBe(P2P_LOOKUP_FAILED_NOTE)
@@ -406,18 +393,18 @@ describe('1:1 panel builder', () => {
       inFlight--
       return true
     }
-    const card = await buildP2pPanelCard(REQUESTER, INTERNAL, h.deps) as any
+    const card = await buildP2pPanelCard(REQUESTER, h.deps) as any
 
     expect(names(card)).toEqual(sessions.map(session => session.sessionName))
     expect(peak).toBeGreaterThan(1)
     expect(peak).toBeLessThanOrEqual(P2P_MEMBERSHIP_CONCURRENCY)
   })
 
-  test('host and quota failures stay visible as MISS for an internal requester', async () => {
+  test('host and quota failures show MISS and keep the quota failure reason', async () => {
     const h = harness({ sessions: [] })
     h.deps.readAllAccountUsage = async () => { throw new Error('usage cache unavailable') }
     h.deps.readSysInfo = async () => { throw new Error('ps failed') }
-    const card = await buildP2pPanelCard(REQUESTER, INTERNAL, h.deps) as any
+    const card = await buildP2pPanelCard(REQUESTER, h.deps) as any
     const body = JSON.stringify(card)
     expect(body).toContain('**负载**　MISS')
     expect(body).toContain('usage cache unavailable')
@@ -432,30 +419,16 @@ describe('1:1 reply', () => {
       owners: [{ chatId: 'oc_foo', name: 'foo', ownerOpenId: REQUESTER }],
       bindings: { foo: 'oc_foo' },
     })
-    await replyP2pPanel('oc_p2p', REQUESTER, INTERNAL, h.deps)
+    await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
 
     expect(h.calls).toEqual(['runningSessions', 'listChatOwners', 'boundChatIdForSession', 'readAllAccountUsage', 'readSysInfo', 'sendCard'])
     // The session objects are only read: no start, stop, command or binding call reaches them.
     expect(unexpected).toEqual([])
   })
 
-  test('an event without both tenant keys gets the restricted panel', async () => {
-    const h = harness({
-      sessions: [fakeSession('foo', 'oc_foo', '工作订阅')],
-      members: { oc_foo: [REQUESTER] },
-    })
-    await replyP2pPanel('oc_p2p', REQUESTER, p2pViewerRestricted({ sender: { sender_id: { open_id: REQUESTER } }, tenant_key: 'tenant_app' }), h.deps)
-
-    expect(h.cards).toHaveLength(1)
-    expect(elementIds(h.cards[0])).toEqual(['console_projects', undefined])
-    expect(rows(h.cards[0])).toEqual([row('foo', '已运行 2m')])
-    expect(h.calls).not.toContain('readAllAccountUsage')
-    expect(h.calls).not.toContain('readSysInfo')
-  })
-
   test('a stalled lookup is cut off at the deadline with a fail-closed reply and no further reads', async () => {
     for (const stall of ['owners', 'membership'] as const) {
-      for (const restricted of [INTERNAL, RESTRICTED]) {
+      {
         let release!: () => void
         const gate = new Promise<void>(resolve => { release = resolve })
         const h = harness({
@@ -468,14 +441,24 @@ describe('1:1 reply', () => {
         })
 
         const started = Date.now()
-        await replyP2pPanel('oc_p2p', REQUESTER, restricted, h.deps)
+        await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
         expect(Date.now() - started).toBeLessThan(5_000)
         expect(h.cards).toHaveLength(1)
         const card = h.cards[0]
         expect(rows(card)).toEqual([])
-        expect(card.body.elements[0].content).toBe(restricted ? P2P_LOOKUP_FAILED_NOTE : `${P2P_LOOKUP_FAILED_NOTE}：读取超时`)
-        expect(elementIds(card)).toEqual([undefined, 'console_projects', undefined])
+        expect(card.body.elements[0].content).toBe(`${P2P_LOOKUP_FAILED_NOTE}：读取超时`)
+        expect(elementIds(card)).toEqual([undefined, 'console_projects', 'console_usage', 'console_host', undefined])
         expect(JSON.stringify(card)).not.toContain('工作订阅')
+        // Nothing updates this reply later: the quota section names the timeout instead of staying on 加载中…,
+        // and the host section shows MISS.
+        const section = (id: string) => card.body.elements.find((element: any) => element.element_id === id)
+        const usageSection = section('console_usage')
+        expect(JSON.stringify(usageSection)).not.toContain('加载中')
+        expect(usageSection.elements[0].content).toBe("**额度**　<font color='red'>MISS</font>")
+        expect(usageSection.elements[1].header.title.content).toBe('⚠️ 额度读取失败 (1)')
+        expect(usageSection.elements[1].elements[0].content).toBe('**额度**　读取超时')
+        expect(section('console_host').elements[0].content.split('\n'))
+          .toEqual(['**负载**　MISS', '**内存**　MISS', '**硬盘**　MISS', '**服务** cc-* / codex-*　MISS'])
 
         // Once the stalled request answers, the abandoned build issues nothing more:
         // no further owner or membership lookup, no quota or host read, no second message.
@@ -510,9 +493,9 @@ describe('1:1 reply', () => {
       return false
     }
 
-    await replyP2pPanel('oc_p2p', REQUESTER, INTERNAL, h.deps)
+    await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
     phase = 1
-    await replyP2pPanel('oc_p2p', REQUESTER, INTERNAL, h.deps)
+    await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
     phase = 2
     // Let every request that was already in flight finish.
     await new Promise(resolve => setTimeout(resolve, 200))
@@ -534,7 +517,7 @@ describe('1:1 reply', () => {
         return null
       },
     })
-    await replyP2pPanel('oc_p2p', REQUESTER, INTERNAL, h.deps)
+    await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
 
     const text = h.calls.find(call => call.startsWith('sendTextRaw:'))!
     expect(text).toContain('❌ 面板发送失败')
@@ -543,20 +526,149 @@ describe('1:1 reply', () => {
     expect(text).not.toContain(hidden)
   })
 
-  test('a build failure tells an internal requester why and a restricted one only that it failed', async () => {
+  test('a build failure tells the requester why, with member ids redacted', async () => {
     // Redaction recognises the real open_id shape: ou_ + 32 lowercase hex characters.
     const leaked = `ou_${'5e6f7a8b'.repeat(4)}`
-    for (const [restricted, expected] of [
-      [INTERNAL, '❌ 面板生成失败：snapshot broke for …'],
-      [RESTRICTED, '❌ 面板生成失败'],
-    ] as const) {
-      const broken = fakeSession('foo', 'oc_foo')
-      ;(broken as any).peerSnapshot = () => { throw new Error(`snapshot broke for ${leaked}`) }
-      const h = harness({ sessions: [broken], members: { oc_foo: [REQUESTER] } })
-      await replyP2pPanel('oc_p2p', REQUESTER, restricted, h.deps)
-      expect(h.calls.filter(call => call.startsWith('sendTextRaw:'))).toEqual([`sendTextRaw:${expected}`])
-      expect(h.calls).not.toContain('sendCard')
+    const broken = fakeSession('foo', 'oc_foo')
+    ;(broken as any).peerSnapshot = () => { throw new Error(`snapshot broke for ${leaked}`) }
+    const h = harness({ sessions: [broken], members: { oc_foo: [REQUESTER] } })
+    await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
+    expect(h.calls.filter(call => call.startsWith('sendTextRaw:')))
+      .toEqual(['sendTextRaw:❌ 面板生成失败：snapshot broke for …'])
+    expect(h.calls).not.toContain('sendCard')
+  })
+})
+
+/** The refresh callback value carried by a panel card. */
+function refreshValues(card: any): unknown[] {
+  const values: unknown[] = []
+  JSON.stringify(card, (_key, node) => {
+    if (node && typeof node === 'object' && node.type === 'callback') values.push(node.value)
+    return node
+  })
+  return values
+}
+
+describe('1:1 refresh', () => {
+  test('rebuilds the panel for the clicker and updates the clicked card in place, touching nothing but reads', async () => {
+    const unexpected: string[] = []
+    const h = harness({
+      sessions: [fakeSession('foo', 'oc_foo', '工作订阅', unexpected), fakeSession('bar', 'oc_bar', undefined, unexpected)],
+      members: { oc_foo: [REQUESTER], oc_bar: [SOMEONE_ELSE] },
+    })
+    expect(await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)).toBe('updated')
+
+    expect(h.calls).toEqual([
+      'runningSessions', 'listChatOwners', 'isChatMember', 'isChatMember', 'readAllAccountUsage', 'readSysInfo', 'updateCard',
+    ])
+    // Visibility follows whoever clicked, exactly as for a message.
+    expect(h.memberChecks).toEqual([['oc_foo', REQUESTER], ['oc_bar', REQUESTER]])
+    expect(h.updates).toHaveLength(1)
+    const [messageId, card] = h.updates[0]!
+    expect(messageId).toBe('om_panel')
+    expect(names(card)).toEqual(['foo'])
+    // The refreshed panel keeps its refresh button, so it can be refreshed again.
+    expect(refreshValues(card)).toEqual([{ kind: 'p2p_panel_refresh' }])
+    expect(h.cards).toEqual([])
+    expect(unexpected).toEqual([])
+  })
+
+  test('a card that cannot be updated is answered with a new panel right away', async () => {
+    const h = harness({
+      sessions: [fakeSession('foo', 'oc_foo')],
+      members: { oc_foo: [REQUESTER] },
+      updateError: sdkRejection(230001, 'definitive rejection'),
+    })
+    expect(await refreshP2pPanel('oc_p2p', 'om_old_panel', REQUESTER, h.deps)).toBe('sent')
+
+    expect(h.calls.slice(-2)).toEqual(['updateCard', 'sendCard'])
+    // The very card that could not be written over goes out as a new message, with no text alongside.
+    expect(h.cards).toEqual([h.updates[0]![1]])
+    expect(names(h.cards[0])).toEqual(['foo'])
+    expect(h.calls.some(call => call.startsWith('sendTextRaw:'))).toBe(false)
+  })
+
+  test('when neither the update nor a new card gets through, the reason goes out as text without member ids', async () => {
+    const hidden = `ou_${'0a1b2c3d'.repeat(4)}`
+    const h = harness({
+      sessions: [],
+      updateError: new Error('message.patch rejected'),
+      sendCard: async (_chatId, _card, onFailure) => {
+        onFailure?.({ code: 230013, msg: `bot is invisible to user ids: [${hidden}]`, error: { log_id: 'log-refresh' } })
+        return null
+      },
+    })
+    expect(await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)).toBe('failed')
+
+    const texts = h.calls.filter(call => call.startsWith('sendTextRaw:'))
+    expect(texts).toHaveLength(1)
+    expect(texts[0]).toContain('❌ 面板发送失败')
+    expect(texts[0]).toContain('code=230013')
+    expect(texts[0]).toContain('log_id=log-refresh')
+    expect(texts[0]).not.toContain(hidden)
+  })
+
+  test('a build failure leaves the clicked card alone and explains why in text', async () => {
+    const leaked = `ou_${'5e6f7a8b'.repeat(4)}`
+    const broken = fakeSession('foo', 'oc_foo')
+    ;(broken as any).peerSnapshot = () => { throw new Error(`snapshot broke for ${leaked}`) }
+    const h = harness({ sessions: [broken], members: { oc_foo: [REQUESTER] } })
+    expect(await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)).toBe('failed')
+
+    expect(h.calls.filter(call => call.startsWith('sendTextRaw:')))
+      .toEqual(['sendTextRaw:❌ 面板生成失败：snapshot broke for …'])
+    expect(h.updates).toEqual([])
+    expect(h.cards).toEqual([])
+  })
+
+  test('a stalled refresh keeps the clicked card as it was and says so, instead of blanking it with MISS', async () => {
+    for (const stall of ['owners', 'membership'] as const) {
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      const h = harness({
+        sessions: [fakeSession('foo', 'oc_foo', '工作订阅'), fakeSession('bar', 'oc_bar')],
+        owners: [{ chatId: 'oc_foo', name: 'foo', ownerOpenId: REQUESTER }],
+        bindings: { foo: 'oc_foo' },
+        members: { oc_bar: [REQUESTER] },
+        deadlineMs: 20,
+        ...(stall === 'owners' ? { ownersGate: gate } : { memberGate: gate }),
+      })
+      const started = Date.now()
+      expect(await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)).toBe('failed')
+      expect(Date.now() - started).toBeLessThan(5_000)
+
+      // The last good snapshot stays on the card; only a short text explains the refresh timed out.
+      expect(h.updates).toEqual([])
+      expect(h.cards).toEqual([])
+      expect(h.calls.filter(call => call.startsWith('sendTextRaw:'))).toEqual([`sendTextRaw:${P2P_REFRESH_TIMEOUT_TEXT}`])
+      // The abandoned build issues nothing more once the stalled lookup answers.
+      const issued = [...h.calls]
+      release()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(h.calls).toEqual(issued)
+      expect(h.updates).toEqual([])
+      expect(h.cards).toEqual([])
     }
+  })
+
+  test('a panel with some lookups failed is still a fresh read and replaces the card', async () => {
+    const h = harness({
+      sessions: [fakeSession('alpha', 'oc_alpha'), fakeSession('beta', 'oc_beta')],
+      members: { oc_alpha: [REQUESTER], oc_beta: [REQUESTER] },
+      memberErrors: { oc_beta: sdkRejection(99991400, 'request trigger frequency limit') },
+    })
+    expect(await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)).toBe('updated')
+    const card = h.updates[0]![1]
+    expect(names(card)).toEqual(['alpha'])
+    expect(card.body.elements[0].content).toBe(P2P_LOOKUP_FAILED_NOTE)
+  })
+
+  // The daemon's admission already rejects callbacks without open_message_id; this only guards direct calls.
+  test('given no message id it never patches and sends a new panel', async () => {
+    const h = harness({ sessions: [] })
+    expect(await refreshP2pPanel('oc_p2p', '', REQUESTER, h.deps)).toBe('sent')
+    expect(h.calls).not.toContain('updateCard')
+    expect(h.cards).toHaveLength(1)
   })
 })
 
@@ -573,6 +685,7 @@ describe('1:1 panel with the Feishu helpers', () => {
       readSysInfo: async () => sysinfo,
       sendCard: feishu.sendCard,
       sendTextRaw: feishu.sendTextRaw,
+      updateCard: feishu.updateCardFailFast,
     }
   }
 
@@ -583,7 +696,7 @@ describe('1:1 panel with the Feishu helpers', () => {
     setChatMembers('oc_baz', [SOMEONE_ELSE])
     setChatMemberCheckError('oc_qux', new Error('chatMembers.get failed'))
     const sessions = [fakeSession('foo[b]', 'oc_foo_b'), fakeSession('bar', 'oc_bar'), fakeSession('baz', 'oc_baz'), fakeSession('qux', 'oc_qux')]
-    await replyP2pPanel('oc_p2p', REQUESTER, RESTRICTED, feishuDeps(sessions))
+    await replyP2pPanel('oc_p2p', REQUESTER, feishuDeps(sessions))
 
     expect(chatMemberChecks).toEqual([['oc_bar', REQUESTER], ['oc_baz', REQUESTER], ['oc_qux', REQUESTER]])
     expect(sentCards).toHaveLength(1)
@@ -595,10 +708,26 @@ describe('1:1 panel with the Feishu helpers', () => {
   test('a failing owner list is reported as hidden rows, not as an error', async () => {
     setChatOwnersError(new Error('chat.list failed'))
     setChatMembers('oc_bar', [REQUESTER])
-    await replyP2pPanel('oc_p2p', REQUESTER, INTERNAL, feishuDeps([fakeSession('bar', 'oc_bar')]))
+    await replyP2pPanel('oc_p2p', REQUESTER, feishuDeps([fakeSession('bar', 'oc_bar')]))
 
     expect(names(sentCards[0])).toEqual(['bar'])
     expect((sentCards[0] as any).body.elements[0].content).toBe(P2P_LOOKUP_FAILED_NOTE)
+    expect(sentRawTexts).toEqual([])
+  })
+
+  test('a refresh writes over the clicked card, and falls back to one new card when that is refused', async () => {
+    setChatMembers('oc_bar', [REQUESTER])
+    const deps = feishuDeps([fakeSession('bar', 'oc_bar')])
+    expect(await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, deps)).toBe('updated')
+    expect(updatedCards.map(([messageId]) => messageId)).toEqual(['om_panel'])
+    expect(names(updatedCards[0]![1])).toEqual(['bar'])
+    expect(sentCards).toEqual([])
+
+    setUpdateCardHandler(async () => { throw new Error('message.patch refused') })
+    expect(await refreshP2pPanel('oc_p2p', 'om_old_panel', REQUESTER, deps)).toBe('sent')
+    expect(updatedCards.map(([messageId]) => messageId)).toEqual(['om_panel', 'om_old_panel'])
+    expect(sentCards).toHaveLength(1)
+    expect(names(sentCards[0])).toEqual(['bar'])
     expect(sentRawTexts).toEqual([])
   })
 })
@@ -645,7 +774,7 @@ describe('daemon routing for 1:1 chats', () => {
     expect(route).toBeGreaterThan(-1)
     const branch = (statements[route] as ts.IfStatement).thenStatement as ts.Block
     expect(branch.statements.map(statement => statement.getText(source))).toEqual([
-      'await replyP2pPanel(chatId, userOpenId, p2pViewerRestricted(data), p2pPanelDeps)',
+      'await replyP2pPanel(chatId, userOpenId, p2pPanelDeps)',
       'return',
     ])
     const first = (pattern: RegExp) => statements.findIndex(statement => pattern.test(statement.getText(source)))
@@ -675,9 +804,35 @@ describe('daemon routing for 1:1 chats', () => {
       isChatMember: 'feishu.isChatMember',
       boundChatIdForSession: 'feishu.boundChatIdForSession',
       readAllAccountUsage: 'readAllAccountUsage',
-      readSysInfo: 'readSysInfo',
+      // 硬盘按项目工作目录所在的磁盘（[runtime].projects_root）显示，不是固定的 / 或 $HOME。
+      readSysInfo: '() => readSysInfo(config.runtime.projects_root)',
       sendCard: 'feishu.sendCard',
       sendTextRaw: 'feishu.sendTextRaw',
+      // 刷新用快速失败的更新：飞书明确拒绝时马上改发新面板，不等一分钟的输出宽限期。
+      updateCard: 'feishu.updateCardFailFast',
     })
+  })
+
+  // The refresh button has no Session behind it: it must be routed before the "会话不存在" guard,
+  // refuse chats that are known groups, and only re-read the panel for whoever clicked.
+  test('the refresh button is routed before the session guard and only re-reads the panel', () => {
+    const handler = source.statements.find((statement): statement is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === 'handleCardAction')
+    const statements = [...handler!.body!.statements]
+    const route = statements.findIndex(statement => ts.isIfStatement(statement)
+      && statement.expression.getText(source) === "value.kind === 'p2p_panel_refresh'")
+    const sessionGuard = statements.findIndex(statement => /\bsessions\.get\(chatId\)/.test(statement.getText(source)))
+    expect(route).toBeGreaterThan(-1)
+    expect(sessionGuard).toBeGreaterThan(route)
+    const branch = ((statements[route] as ts.IfStatement).thenStatement as ts.Block).statements.map(statement => statement.getText(source))
+    expect(branch).toHaveLength(3)
+    expect(branch[0]).toStartWith('if (sessions.has(chatId) || feishu.chatNameCache.has(chatId)) {')
+    expect(branch[0]).not.toMatch(/refreshP2pPanel|replyP2pPanel|sendCard|sendText/)
+    expect(branch[1]).toBe("const outcome = await refreshP2pPanel(chatId, String(data?.context?.open_message_id ?? ''), userId, p2pPanelDeps)")
+    // The panel module presents every outcome itself (updated card, new card or text), so no generic receipt follows.
+    expect(branch[2]).toBe("return withBusinessOutcome({ __cardActionPresented: true }, outcome !== 'failed')")
+    // The clicker is the callback's operator, never anything carried by the button.
+    const userId = statements.find(statement => /^const userId = /.test(statement.getText(source)))
+    expect(userId?.getText(source)).toBe("const userId = data?.operator?.open_id ?? ''")
   })
 })

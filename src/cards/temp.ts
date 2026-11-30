@@ -52,6 +52,8 @@ export interface ResumeListCardOpts {
   /** 调用方登记的短期选择面板 id；回调必须同时校验 panel 和 choice。 */
   panelId: string
   entries: ResumeListEntry[]
+  /** 本群就地续接所选会话（Antigravity CLI 不能分叉），而不是创建独立分支。 */
+  inPlace?: boolean
 }
 
 export interface WriteLogEntry {
@@ -75,7 +77,7 @@ export interface SelectionResultCardOpts {
 
 export interface ResumeSelectionResultCardOpts {
   projectName: string
-  provider: 'claude' | 'codex' | 'dsh'
+  provider: AgentProvider
   selectedPreview: string
   /** 所选会话最后一条用户输入；缺失时省略。 */
   selectedLastPreview?: string | null
@@ -86,6 +88,8 @@ export interface ResumeSelectionResultCardOpts {
   previousSessionId: string | null
   newSessionId: string | null
   bindingState: 'changed' | 'prepared' | 'unchanged' | 'unknown'
+  /** 就地续接所选会话（Antigravity CLI 不能分叉）：changed 为 agy 已确认，prepared 为等首条消息确认。 */
+  inPlace?: boolean
   message: string
   ok: boolean
 }
@@ -152,11 +156,16 @@ export function turnListCard(opts: TurnListCardOpts): object {
 export function resumeListCard(opts: ResumeListCardOpts): object {
   const elements: object[] = []
   if (!opts.entries.length) {
-    elements.push({ tag: 'markdown', content: `_项目「${opts.projectName}」没有可创建分支的历史会话。_` })
+    elements.push({
+      tag: 'markdown',
+      content: `_项目「${opts.projectName}」没有${opts.inPlace ? '可续接' : '可创建分支'}的历史会话。_`,
+    })
   } else {
     elements.push({
       tag: 'markdown',
-      content: '💡 选择一个历史会话，在**当前群**创建独立对话分支；源会话不动。\n新分支共享当前 cwd 和磁盘文件；只分叉对话历史，不复制或回滚文件。',
+      content: opts.inPlace
+        ? '💡 选择一个历史会话，在**当前群**就地续接：Antigravity CLI 不支持分叉，本群直接接着写这个会话，不另建分支；已在其他群使用的会话不能续接。\n续接共享当前 cwd 和磁盘文件，不复制或回滚文件。'
+        : '💡 选择一个历史会话，在**当前群**创建独立对话分支；源会话不动。\n新分支共享当前 cwd 和磁盘文件；只分叉对话历史，不复制或回滚文件。',
     })
     for (const e of opts.entries) {
       elements.push({
@@ -181,7 +190,7 @@ export function resumeListCard(opts: ResumeListCardOpts): object {
             weight: 1,
             elements: [{
               tag: 'button',
-              text: { tag: 'plain_text', content: '分支' },
+              text: { tag: 'plain_text', content: opts.inPlace ? '续接' : '分支' },
               type: 'primary',
               behaviors: [{
                 type: 'callback',
@@ -201,7 +210,7 @@ export function resumeListCard(opts: ResumeListCardOpts): object {
     schema: '2.0',
     config: { update_multi: true },
     header: {
-      title: { tag: 'plain_text', content: `🔁 rs 独立分支 · ${opts.projectName}` },
+      title: { tag: 'plain_text', content: `🔁 rs ${opts.inPlace ? '续接会话' : '独立分支'} · ${opts.projectName}` },
       template: 'purple',
     },
     body: { elements },
@@ -270,6 +279,7 @@ export function selectionResultCard(opts: SelectionResultCardOpts): object {
  * trusted selection snapshot visible after the buttons are consumed, so the
  * user can verify which backend/history produced the current branch. */
 export function resumeSelectionResultCard(opts: ResumeSelectionResultCardOpts): object {
+  if (opts.inPlace) return resumeInPlaceResultCard(opts)
   const provider = agentProviderLabel(opts.provider)
   const stateLabel = opts.bindingState === 'changed'
     ? '已接入'
@@ -353,6 +363,62 @@ export function resumeSelectionResultCard(opts: ResumeSelectionResultCardOpts): 
   }
 }
 
+/** rs 就地续接（Antigravity CLI 不能分叉）的终态卡：本群改写所选会话，不另建分支。 */
+function resumeInPlaceResultCard(opts: ResumeSelectionResultCardOpts): object {
+  const state = {
+    changed: { title: '已续接', template: 'green', headline: '✅ 已在当前群就地续接所选会话' },
+    prepared: { title: '已续接', template: 'purple', headline: '⏳ 已在当前群就地续接所选会话，等待 Antigravity CLI 确认' },
+    unchanged: { title: '未切换', template: 'red', headline: '❌ 续接失败' },
+    unknown: { title: '状态待确认', template: 'orange', headline: '⚠️ 续接结果需要确认' },
+  }[opts.bindingState]
+  const outcome = opts.bindingState === 'changed'
+    ? [
+        '**当前群**',
+        `续接会话 ${inlineCode(compactSessionId(opts.newSessionId ?? opts.sourceSessionId))}`,
+        '',
+        'Antigravity CLI 不支持分叉：本群直接接着写这个会话，不另建分支；与当前群共享 cwd 和磁盘文件。',
+      ]
+    : opts.bindingState === 'prepared'
+      ? [
+          '**当前群**',
+          '已就地续接该会话（agy 不支持分叉，本群直接接着写这个会话）；发送下一条消息时由 Antigravity CLI 确认。',
+          '',
+          '与当前群共享 cwd 和磁盘文件。',
+        ]
+      : opts.bindingState === 'unchanged'
+        ? [escapeMarkdown(opts.message), '', `本群原绑定 ${inlineCode(compactSessionId(opts.previousSessionId))}；所选会话未修改。`]
+        : [
+            escapeMarkdown(opts.message),
+            '',
+            `进程报告的会话 ${inlineCode(compactSessionId(opts.newSessionId))}；当前绑定无法确认。`,
+            '请发送 hi 或 rs 检查当前状态，不要把本卡视为成功回执。',
+          ]
+  return {
+    schema: '2.0',
+    config: { update_multi: true },
+    header: {
+      title: { tag: 'plain_text', content: `🔁 rs ${state.title} · ${opts.projectName}` },
+      template: state.template,
+    },
+    body: {
+      elements: [
+        { tag: 'markdown', content: state.headline },
+        {
+          tag: 'markdown',
+          content: [
+            `**所选会话 · ${agentProviderLabel(opts.provider)}**`,
+            `**${fmtTime(opts.selectedTs)}**`,
+            `🚩 ${inlineCode(opts.selectedPreview.slice(0, 80) || '(无摘要)')}`,
+            ...(opts.selectedLastPreview ? [`🏁 ${inlineCode(opts.selectedLastPreview.slice(0, 80))}`] : []),
+            `会话 ${inlineCode(compactSessionId(opts.sourceSessionId))}`,
+          ].join('\n'),
+        },
+        { tag: 'markdown', content: outcome.join('\n') },
+      ],
+    },
+  }
+}
+
 /** btw / bye 的生命周期提示卡：创建、加入、退出、解散和失败都用同一套版式。
  * `retiring` 用于外部群的 bye：机器人不能解散外部群，停止会话后自己退群，群由群主手动解散。 */
 export type TempSessionNoticeState =
@@ -414,12 +480,11 @@ export function tempSessionNoticeCard(opts: TempSessionNoticeCardOpts): object {
   }
 }
 
-/** `bl` 列表的一行：租约 + 当前 daemon 中已构造的会话状态。 */
+/** `bl` 列表的一行：租约 + 当前 daemon 中已构造的会话状态。
+ * 列表只含当前项目的临时会话，项目名由卡片说明行统一承载，条目不再逐行重复。 */
 export interface BtwListEntry {
   /** 临时群名 / 会话名（`<基名>*<备注或时间>`）。 */
   chatName: string
-  /** 去掉 `*后缀` 的所属项目，WT 临时群保留 `[分支]`。 */
-  projectName: string
   /** 租约创建时间；旧记录或未登记会话为 null。 */
   createdAt: number | null
   /** 是否为发送 `bl` 的当前群。 */
@@ -435,6 +500,8 @@ export interface BtwListEntry {
 }
 
 export interface BtwListCardOpts {
+  /** 列表所属项目（剥掉 `*` 后缀的基名）；省略时只写通用说明。 */
+  projectName?: string
   entries: BtwListEntry[]
 }
 
@@ -448,15 +515,17 @@ const BTW_LIST_STATUS: Record<string, { emoji: string; label: string }> = {
 
 export function btwListCard(opts: BtwListCardOpts): object {
   const elements: object[] = []
+  // 列表只含当前项目的临时群：项目名在说明行写一次，避免逐条重复，也避免读成整机列表少了别的项目。
+  const scope = opts.projectName ? `项目 ${inlineCode(opts.projectName)}` : ''
   if (!opts.entries.length) {
-    elements.push({ tag: 'markdown', content: '_还没有临时会话。发送 `btw` 创建。_' })
+    elements.push({ tag: 'markdown', content: `_${scope ? `${scope}：` : ''}还没有临时会话。发送 \`btw\` 创建。_` })
   } else {
     const running = opts.entries.filter(entry => entry.running).length
     elements.push({
       tag: 'markdown',
       content: [
         `共 **${opts.entries.length}** 个临时会话${running ? ` · 已启动 **${running}** 个` : ''}`,
-        '_按创建时间倒序；`btw` 创建，`bye` 自己退出，最后一人退出时解散。_',
+        `_${scope ? `${scope} · ` : ''}按创建时间倒序；\`btw\` 创建，\`bye\` 自己退出，最后一人退出时解散。_`,
       ].join('\n'),
     })
     const rows = opts.entries.map(btwListEntryMarkdown)
@@ -485,7 +554,6 @@ function btwListEntryMarkdown(entry: BtwListEntry): string {
   return [
     `**${inlineCode(entry.chatName)}**${entry.isCurrent ? ' · 本群' : ''}`,
     [
-      `项目 ${inlineCode(entry.projectName)}`,
       entry.createdAt === null ? '创建 MISS' : `创建 ${fmtTime(entry.createdAt)}`,
       btwListModelLabel(entry),
       `${status.emoji} ${status.label}`,

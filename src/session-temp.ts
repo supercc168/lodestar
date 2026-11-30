@@ -9,6 +9,8 @@
  * 本地守卫叠加(保护线,04-CONTEXT):claim 通过 ≠ lifecycle 可抢占——
  * hasPreservedWatchdogRecovery/beginLifecycle 守卫保留在动作体内,叠加在
  * 上游 claim 校验之上,不是替换。
+ * Antigravity CLI 本身不能分叉：rs 选中的历史会话在本群就地续接（resume），
+ * 已被别的群使用的会话拒绝续接。
  *
  * **rs 历史列表**:Claude 扫 claude code transcript 目录(~/.claude/projects/
  * <encoded-cwd>/*.jsonl,同 cwd 会话天然同目录);Codex 走 app-server
@@ -16,6 +18,7 @@
  */
 
 import type { Session } from './session'
+import type { AgentProvider } from './agent-process'
 import * as feishu from './feishu'
 import { formatFeishuError, redactMemberIds } from './feishu-errors'
 import { logError } from './log'
@@ -36,6 +39,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { diagnosticIdLabel, messageOf } from './session-util'
 import { newGroupFields, type NewGroupFields } from './session-group-owner'
 import { claudeSessionAccount } from './claude-session-accounts'
+import { AGY_FORK_UNSUPPORTED } from './agy-process'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const PANEL_TTL_MS = 30 * 60 * 1000
@@ -55,7 +59,7 @@ export interface TempSelectionResult {
 
 export interface ResumeSelectionPresentation {
   projectName: string
-  provider: 'claude' | 'codex' | 'dsh'
+  provider: AgentProvider
   selectedPreview: string
   selectedTs: number
   sourceSessionId: string
@@ -65,6 +69,8 @@ export interface ResumeSelectionPresentation {
   previousSessionId: string | null
   newSessionId: string | null
   bindingState: 'changed' | 'prepared' | 'unchanged' | 'unknown'
+  /** 就地续接所选会话（Antigravity CLI 不能分叉），而不是从它创建独立分支。 */
+  inPlace?: boolean
 }
 
 type PanelMode = 'fork' | 'back' | 'resume'
@@ -79,7 +85,8 @@ interface ForkChoice {
 
 interface ResumeChoice {
   kind: 'resume'
-  launch: Extract<ConversationLaunch, { kind: 'fork' }>
+  /** fork：从所选历史创建独立分支；resume：本群就地续接所选会话（Antigravity CLI）。 */
+  launch: Extract<ConversationLaunch, { kind: 'fork' | 'resume' }>
   sourcePreview: string
   sourceLastPreview?: string
   sourceTs: number
@@ -94,7 +101,7 @@ interface TempPanelState {
   id: string
   mode: PanelMode
   requesterOpenId: string
-  provider: 'claude' | 'codex' | 'dsh'
+  provider: AgentProvider
   sourceSessionId: string | null
   workDir: string
   baseName: string
@@ -107,6 +114,11 @@ interface TempPanelState {
 
 const panelsBySession = new WeakMap<Session, Map<string, TempPanelState>>()
 const reservedTempChatNames = new Set<string>()
+/** 正在就地续接的 Antigravity 会话 → 发起的会话名：两个群同时点选同一会话时，后到的在检查时就能看到。 */
+const claimedAgyConversations = new Map<string, string>()
+
+/** rs 就地续接成功的回执（agy 没有分叉）。 */
+export const AGY_IN_PLACE_RESUMED = '已就地续接该会话（agy 不支持分叉，本群直接接着写这个会话）'
 
 /** 临时群基名:剥掉 `*` 临时后缀,保留 [slug] worktree 后缀(上游 ff44afb:
  *  temp-of-worktree 留在 worktree cwd,群名/子临时群名随 worktree 走;上游
@@ -394,6 +406,10 @@ function userMessageText(message: any): string {
 // ── Picker cards ─────────────────────────────────────────────────────
 
 async function showTurnList(s: Session, mode: 'fork' | 'back', userOpenId: string): Promise<void> {
+  if (s.selectedProvider === 'agy') {
+    await feishu.sendText(s.chatId, `❌ ${mode === 'fork' ? 'fk' : 'bk'} 不可用：${AGY_FORK_UNSUPPORTED}。需要换个方向时发送 clear 开始新会话。`)
+    return
+  }
   if (!userOpenId) {
     await feishu.sendText(s.chatId, '❌ 找不到发起人，无法创建安全选择卡。')
     return
@@ -454,11 +470,15 @@ export async function showResumeList(s: Session, userOpenId: string): Promise<vo
     await feishu.sendText(s.chatId, '❌ 找不到发起人，无法创建安全选择卡。')
     return
   }
+  // Antigravity CLI 不能分叉（见 AGY_FORK_UNSUPPORTED）：所选会话在本群就地续接。
+  const inPlace = s.selectedProvider === 'agy'
   let history: ConversationSummary[]
   try {
     history = s.selectedProvider === 'codex'
       ? await s.listCodexConversations()
-      : s.selectedProvider === 'dsh' ? await s.listDshConversations() : listClaudeSessions(s.workDir, s.claudeHistoryOptions())
+      : s.selectedProvider === 'dsh' ? await s.listDshConversations()
+      : s.selectedProvider === 'agy' ? await s.listAgyConversations()
+      : listClaudeSessions(s.workDir, s.claudeHistoryOptions())
   } catch (error) {
     await feishu.sendTextRaw(s.chatId, `❌ 历史会话读取失败: ${error instanceof Error ? error.message : error}`)
     return
@@ -467,9 +487,10 @@ export async function showResumeList(s: Session, userOpenId: string): Promise<vo
   const entries = recentHistory(history).map(summary => {
     const choiceId = randomUUID()
     const sourceAccountId = summary.provider === 'claude' ? claudeSessionAccount(summary.sessionId) : null
+    const source = { provider: summary.provider, sessionId: summary.sessionId, cwd: summary.cwd }
     choices.set(choiceId, {
       kind: 'resume',
-      launch: { kind: 'fork', source: { provider: summary.provider, sessionId: summary.sessionId, cwd: summary.cwd } },
+      launch: inPlace ? { kind: 'resume', source } : { kind: 'fork', source },
       sourcePreview: summary.preview,
       ...(summary.lastPreview ? { sourceLastPreview: summary.lastPreview } : {}),
       sourceTs: summary.ts,
@@ -485,7 +506,7 @@ export async function showResumeList(s: Session, userOpenId: string): Promise<vo
     }
   })
   const panel = createPanel(s, 'resume', userOpenId, choices)
-  const card = cards.resumeListCard({ projectName: baseSessionName(s), panelId: panel.id, entries })
+  const card = cards.resumeListCard({ projectName: baseSessionName(s), panelId: panel.id, entries, ...(inPlace ? { inPlace } : {}) })
   let messageId: string | null
   let failure: unknown
   try { messageId = await feishu.sendCard(s.chatId, card, error => { failure = error }) } catch (error) {
@@ -653,10 +674,12 @@ export async function runBtwCommand(
   )
 }
 
-/** `bl` / `btwlist`：列出本机登记的全部临时会话（btw/fk 都算），
- * 并合并本 daemon 已构造会话的实时状态；只读本地租约、内存和运行中后端的本机进程状态，不发网络查询。 */
+/** `bl` / `btwlist`：列出与当前群同一项目的临时会话（btw/fk 都算），
+ * 并合并本 daemon 已构造会话的实时状态；只读本地租约、内存和运行中后端的本机进程状态，不发网络查询。
+ * 项目按 `stripTempSuffix` 的基名区分：主群只列 `<项目>*…`，WT 群只列 `<项目>[分支]*…`，不跨项目。 */
 export async function runBtwListCommand(s: Session): Promise<void> {
-  const peers = new Map((await s.tempSessionPeers()).map(peer => [peer.chatId, peer]))
+  const projectName = baseSessionName(s)
+  const peers = new Map((await s.tempSessionPeers(projectName)).map(peer => [peer.chatId, peer]))
   const entries = new Map<string, cards.BtwListEntry>()
   const entryFor = (
     chatName: string,
@@ -667,7 +690,6 @@ export async function runBtwListCommand(s: Session): Promise<void> {
     const selection = peer ? null : feishu.getSessionModelSelection(chatName)
     return {
       chatName,
-      projectName: feishu.tempProjectName(chatName) ?? chatName,
       createdAt,
       isCurrent: chatId === s.chatId,
       status: peer?.status ?? null,
@@ -679,6 +701,7 @@ export async function runBtwListCommand(s: Session): Promise<void> {
     }
   }
   for (const lease of feishu.listTempSessionLeases()) {
+    if (feishu.stripTempSuffix(lease.sessionName) !== projectName) continue
     entries.set(lease.chatId, entryFor(lease.sessionName, lease.chatId, lease.createdAt, peers.get(lease.chatId)))
   }
   // 兼容租约机制之前创建、但本 daemon 已加载的临时群：内存里仍在就同样列出。
@@ -696,7 +719,7 @@ export async function runBtwListCommand(s: Session): Promise<void> {
   let messageId: string | null = null
   let failure: unknown
   try {
-    messageId = await feishu.sendCard(s.chatId, cards.btwListCard({ entries: list }), error => { failure = error })
+    messageId = await feishu.sendCard(s.chatId, cards.btwListCard({ projectName, entries: list }), error => { failure = error })
   } catch (error) {
     failure = error
   }
@@ -879,6 +902,52 @@ export async function onBackSelect(s: Session, panelId: string, choiceId: string
   }
 }
 
+type ResumeFinish = (
+  ok: boolean,
+  message: string,
+  bindingState: ResumeSelectionPresentation['bindingState'],
+  newSessionId?: string | null,
+) => TempSelectionResult
+
+/**
+ * Antigravity CLI 的 rs：agy 不能分叉，所选会话在本群就地续接（ACP `session/resume`）。已被别的群使用
+ * （保存的续接点或存活的进程）的会话拒绝续接，本群绑定不变：两个群续接同一会话会同时写入它。
+ */
+async function resumeInPlace(
+  s: Session,
+  launch: Extract<ConversationLaunch, { kind: 'resume' }>,
+  finish: ResumeFinish,
+): Promise<TempSelectionResult> {
+  const sourceId = launch.source.sessionId
+  const claimedBy = claimedAgyConversations.get(sourceId)
+  const holder = claimedBy && claimedBy !== s.sessionName ? claimedBy : s.agyConversationHolder(sourceId)
+  if (holder) {
+    return finish(false,
+      `该会话已在群「${holder}」中使用；Antigravity CLI 不能分叉，两个群续接同一会话会同时写入它。请到该群继续，或另选会话、发送 hi 开始新会话`,
+      'unchanged')
+  }
+  claimedAgyConversations.set(sourceId, s.sessionName)
+  try {
+    if (!await s.rollbackTo(launch, { anchors: [], base: launch, pendingLaunch: null })) {
+      return finish(false, '续接失败；原会话绑定未改，请检查日志后重试', 'unchanged')
+    }
+  } catch (error) {
+    return finish(false, `续接失败: ${messageOf(error)}`, 'unknown')
+  } finally {
+    if (claimedAgyConversations.get(sourceId) === s.sessionName) claimedAgyConversations.delete(sourceId)
+  }
+  const proc = s.proc
+  // 以进程确实恢复在所选会话上为准：session/resume 成功后进程即公布该会话（已接入）；没有公布时只能用
+  // resumedSessionId 识别，等第一条消息再确认。
+  if (!proc?.isAlive() || proc.provider !== 'agy' || (proc.sessionId ?? proc.resumedSessionId) !== sourceId
+    || s.lastSessionId !== sourceId) {
+    return finish(false, '续接进程没有确认所选会话；为避免误判，本次不标记为续接成功', 'unknown', proc?.sessionId ?? null)
+  }
+  return proc.sessionId === sourceId
+    ? finish(true, AGY_IN_PLACE_RESUMED, 'changed', sourceId)
+    : finish(true, `${AGY_IN_PLACE_RESUMED}；发送下一条消息时由 Antigravity CLI 确认`, 'prepared')
+}
+
 export async function onResumeSelect(s: Session, panelId: string, choiceId: string, userOpenId: string): Promise<TempSelectionResult> {
   const claimed = claimPanelChoice(s, 'resume', panelId, choiceId, userOpenId)
   if ('error' in claimed) return { ok: false, message: claimed.error, replaceCard: false }
@@ -890,6 +959,7 @@ export async function onResumeSelect(s: Session, panelId: string, choiceId: stri
   const sourceId = choice.launch.source.sessionId
   const sourceProvider = choice.launch.source.provider
   const previousSessionId = s.lastSessionId
+  const inPlace = choice.launch.kind === 'resume'
   const presentation = (
     newSessionId: string | null,
     bindingState: ResumeSelectionPresentation['bindingState'],
@@ -904,6 +974,7 @@ export async function onResumeSelect(s: Session, panelId: string, choiceId: stri
     previousSessionId,
     newSessionId,
     bindingState,
+    ...(inPlace ? { inPlace } : {}),
   })
   const finish = (
     ok: boolean,
@@ -920,6 +991,8 @@ export async function onResumeSelect(s: Session, panelId: string, choiceId: stri
     // isRunning() 恒 true(d9341b6 适配决策),照抄会让 claude idle 选历史永拒。
     // 维持本地既有语义——rollbackTo 内部 restart 本就作废当前 proc,与上游
     // 「防误杀新进程」出发点不同但一致于本地既有 Claude 行为(保护线)。
+    // Antigravity 的 rs 没有分叉能力:选中的历史会话在本群就地续接。
+    if (choice.launch.kind === 'resume') return await resumeInPlace(s, choice.launch, finish)
     if (choice.sourceStatus === 'active') {
       return finish(false, '所选 Codex 会话仍在运行；请先在原位置停止后再创建完整分支', 'unchanged')
     }

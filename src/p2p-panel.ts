@@ -1,12 +1,15 @@
 /**
- * 单聊（1:1）只读面板。单聊不对应任何项目：不建 Session、不写状态、不启动进程、没有按钮，
+ * 单聊（1:1）只读面板。单聊不对应任何项目：不建 Session、不写状态、不启动进程，
  * 所有操作都留在项目群里，方便大家看到发生了什么。任何类型和内容的单聊消息都回同一张面板。
+ * 面板唯一的按钮是结尾的「刷新」：按点击人重读同一张面板，原卡能更新就原地更新，不能就发一张新的；
+ * 面板生成失败或整张超时时原卡保持上次的内容，另发文字说明。同样只读。
  *
  * 活跃项目只列发起人看得到的运行中会话：发起人是会话所在群的成员（实时查询），或是某个群的群主、
  * 该群正是其群名对应项目已保存绑定的群（按 chat_id 锚定，同名、撞名或改名后留下的群不算），且会话就在这个群里，
  * 或是它的 `名*` 临时群、`名[` wt 群及其临时群。群主与成员关系只在本次请求里用于比较，不缓存、不记录，
  * 日志只有固定事件名；查询失败或超时都隐藏受影响的会话，并在卡片上说明。
- * 不能确认发送者与机器人同属一个企业时按外部联系人显示：没有账号名、主机和全部账号额度。
+ * 面板不按读者所属企业区分：上面的可见规则对每个发起人（含外部联系人）都一样，各自只列看得到的项目；
+ * 列出项目的账号与模型、主机和全部账号额度对谁都一样显示。
  *
  * 依赖全部注入且只读（daemon 负责接线），模块本身只引用类型和纯函数，没有建会话、写状态或启动进程的途径。
  */
@@ -28,7 +31,7 @@ export interface P2pPanelSession {
   workload(): Promise<SessionWorkload>
 }
 
-/** 单聊面板的全部依赖，只有读取和发消息。 */
+/** 单聊面板的全部依赖，只有读取、发消息和更新已发出的面板。 */
 export interface P2pPanelDeps {
   /** 当前运行中的全部会话（daemon 的 `Session.all`），按发起人的可见性过滤后列为活跃项目。 */
   runningSessions(): readonly P2pPanelSession[]
@@ -42,9 +45,14 @@ export interface P2pPanelDeps {
   readSysInfo(): Promise<SysInfo>
   sendCard(chatId: string, card: object, onFailure?: (error: unknown) => void): Promise<string | null>
   sendTextRaw(chatId: string, text: string): Promise<string | null>
+  /** 刷新时原地更新被点的那张面板（`message.patch`）；飞书明确拒绝时须立即抛出，调用方马上改发新面板。 */
+  updateCard(messageId: string, card: object): Promise<void>
   /** 整张面板的读取期限，缺省 `P2P_PANEL_DEADLINE_MS`。 */
   deadlineMs?: number
 }
+
+/** 点刷新的结果：原卡已原地更新、改发了一张新面板，或者都没成（已在单聊里用文字说明）。 */
+export type P2pRefreshOutcome = 'updated' | 'sent' | 'failed'
 
 /** 成员查询逐群发请求；同一套依赖（daemon 里所有单聊共用一套）同时最多这么多个，避免打满飞书限流。
  * 超时被放弃的读取还在路上时，下一条单聊的查询也算在里面。 */
@@ -52,6 +60,10 @@ export const P2P_MEMBERSHIP_CONCURRENCY = 4
 /** 整张面板的读取期限：卡住的查询不能一直占着这个单聊的消息队列。到期后不再发起任何读取，不重试。 */
 export const P2P_PANEL_DEADLINE_MS = 20_000
 export const P2P_LOOKUP_FAILED_NOTE = '⚠️ 部分项目读取失败，已隐藏'
+/** 刷新时整张面板没在期限内读完：不拿全是 MISS 的超时面板盖掉原卡，原卡保持上次的内容，只发这句。 */
+export const P2P_REFRESH_TIMEOUT_TEXT = '⚠️ 面板刷新超时，原卡保持上次的内容，可稍后再点刷新'
+/** 超时回复之后不会自动更新（只有点刷新才重读）：额度区明确写读取超时（MISS），不能停在「加载中…」；主机区没有数据即 MISS。 */
+const TIMED_OUT_USAGE: AccountUsage = { id: 'timeout', label: '额度', usage: { state: 'network', windows: [], reason: '读取超时' } }
 
 /** `chatMembers.get` 的这几种拒绝说明群已不在或机器人已不在群里：chat_id 无效、群已解散、操作者不在群里。 */
 const CHAT_GONE_CODES = new Set(['232006', '232009', '232011'])
@@ -59,24 +71,6 @@ const CHAT_GONE_CODES = new Set(['232006', '232009', '232011'])
 /** `im.message.receive_v1` 的单聊消息。 */
 export function isP2pMessage(message: unknown): boolean {
   return (message as { chat_type?: unknown } | null | undefined)?.chat_type === 'p2p'
-}
-
-type TenantFields = {
-  tenant_key?: unknown
-  header?: { tenant_key?: unknown }
-  sender?: { tenant_key?: unknown }
-  event?: { sender?: { tenant_key?: unknown } }
-}
-
-/**
- * 单聊面板是否按外部联系人显示：事件里发送者与机器人的租户字段都在且相同才算本企业成员，
- * 任一缺失或不同都按外部处理。只用于单聊面板；`RequesterTenant`（缺失按内部）不受影响。
- */
-export function p2pViewerRestricted(event: unknown): boolean {
-  const data = (event ?? {}) as TenantFields
-  const sender = data.sender?.tenant_key ?? data.event?.sender?.tenant_key
-  const app = data.tenant_key ?? data.header?.tenant_key
-  return !(typeof sender === 'string' && sender.trim() !== '' && sender === app)
 }
 
 /** 发起人当群主、并且就是其群名对应项目已保存绑定的那个群。 */
@@ -269,11 +263,10 @@ function openDeadline(deps: P2pPanelDeps): PanelDeadline {
   return { at: Date.now() + (deps.deadlineMs ?? P2P_PANEL_DEADLINE_MS), signal: new AbortController().signal }
 }
 
-/** 单聊面板卡片。内部成员另有账号名、主机与全部账号额度；受限时没有，额度与主机也不读取。
+/** 单聊面板卡片：只列发起人看得到的项目，账号名、当前模型、主机与全部账号额度不按读者区分。
  * 期限到了在下一个检查点抛出，不再发起读取。 */
 export async function buildP2pPanelCard(
   requesterOpenId: string,
-  restricted: boolean,
   deps: P2pPanelDeps,
   deadline: PanelDeadline = openDeadline(deps),
 ): Promise<object> {
@@ -281,30 +274,34 @@ export async function buildP2pPanelCard(
   checkDeadline(deadline)
   const [workloads, accountUsages, sysinfo] = await Promise.all([
     Promise.all(sessions.map(session => session.workload())),
-    restricted ? undefined : readAccountUsage(deps),
-    restricted ? undefined : readHost(deps),
+    readAccountUsage(deps),
+    readHost(deps),
   ])
   checkDeadline(deadline)
   return p2pConsoleCard({
-    // 受限时由模板去掉账号名。
     peers: sessions.map((session, index) => ({ ...session.peerSnapshot(), workload: workloads[index] })),
-    restricted,
-    ...(restricted ? {} : { accountUsages, sysinfo }),
+    accountUsages,
+    sysinfo,
     ...(failed ? { notice: P2P_LOOKUP_FAILED_NOTE } : {}),
   })
 }
 
+/** 一次面板生成的结果：读完的面板（可含部分查询失败的提示）、整张超时，或生成失败及要发给发起人的说明。 */
+type ComposedPanel =
+  | { readonly kind: 'card'; readonly card: object }
+  | { readonly kind: 'timeout' }
+  | { readonly kind: 'failed'; readonly text: string }
+
+/** 超时回复：全部隐藏，额度区写读取超时、主机区 MISS。 */
+function timedOutPanelCard(): object {
+  return p2pConsoleCard({ peers: [], accountUsages: [TIMED_OUT_USAGE], notice: `${P2P_LOOKUP_FAILED_NOTE}：读取超时` })
+}
+
 /**
- * 回复一条单聊消息：只发一张只读面板。整张面板超过期限就按全部隐藏回复，并中止仍在进行的构建：
- * 它不再发起读取，迟到的结果和错误都丢弃。卡片发不出去时改发纯文本，附飞书诊断并去掉成员 ID。
- * 生成失败或超时，受限读者只看到固定提示，内部成员另附原因。
+ * 按期限生成一张要发给发起人的面板。整张面板超过期限就中止仍在进行的构建：它不再发起读取，
+ * 迟到的结果和错误都丢弃。生成失败时得到要发给发起人的文字说明（原因已脱敏）。
  */
-export async function replyP2pPanel(
-  chatId: string,
-  requesterOpenId: string,
-  restricted: boolean,
-  deps: P2pPanelDeps,
-): Promise<void> {
+async function composeP2pPanel(requesterOpenId: string, deps: P2pPanelDeps): Promise<ComposedPanel> {
   const deadlineMs = deps.deadlineMs ?? P2P_PANEL_DEADLINE_MS
   const controller = new AbortController()
   const deadline: PanelDeadline = { at: Date.now() + deadlineMs, signal: controller.signal }
@@ -318,7 +315,7 @@ export async function replyP2pPanel(
   let card: object | null = null
   let buildFailure: { error: unknown } | null = null
   try {
-    card = await Promise.race([buildP2pPanelCard(requesterOpenId, restricted, deps, deadline), expired])
+    card = await Promise.race([buildP2pPanelCard(requesterOpenId, deps, deadline), expired])
   } catch (error) {
     // 期限到了才失败的构建按超时处理；其余是真实的生成失败。
     if (!controller.signal.aborted) buildFailure = { error }
@@ -330,18 +327,17 @@ export async function replyP2pPanel(
   if (buildFailure) {
     logError('p2p-panel: build failed', buildFailure.error)
     const { error } = buildFailure
-    const reason = restricted ? '' : `：${redactMemberIds(error instanceof Error ? error.message : String(error))}`
-    await deps.sendTextRaw(chatId, `❌ 面板生成失败${reason}`)
-    return
+    return { kind: 'failed', text: `❌ 面板生成失败：${redactMemberIds(error instanceof Error ? error.message : String(error))}` }
   }
   if (card === null) {
     logDiagnostic('p2p-panel: build timed out')
-    card = p2pConsoleCard({
-      peers: [],
-      restricted: true,
-      notice: restricted ? P2P_LOOKUP_FAILED_NOTE : `${P2P_LOOKUP_FAILED_NOTE}：读取超时`,
-    })
+    return { kind: 'timeout' }
   }
+  return { kind: 'card', card }
+}
+
+/** 发一张新面板。卡片发不出去时改发纯文本，附飞书诊断并去掉成员 ID。返回卡片是否发出。 */
+async function sendPanelCard(chatId: string, card: object, deps: P2pPanelDeps): Promise<boolean> {
   let failure: unknown
   let messageId: string | null = null
   try {
@@ -349,5 +345,53 @@ export async function replyP2pPanel(
   } catch (error) {
     failure = error
   }
-  if (!messageId) await deps.sendTextRaw(chatId, redactMemberIds(`❌ 面板发送失败\n${formatFeishuError(failure)}`))
+  if (messageId) return true
+  await deps.sendTextRaw(chatId, redactMemberIds(`❌ 面板发送失败\n${formatFeishuError(failure)}`))
+  return false
+}
+
+/**
+ * 回复一条单聊消息：只发一张只读面板。超时按全部隐藏回复；卡片发不出去时改发纯文本，附飞书诊断并去掉成员 ID。
+ * 生成失败或超时都附上原因（已脱敏）。
+ */
+export async function replyP2pPanel(
+  chatId: string,
+  requesterOpenId: string,
+  deps: P2pPanelDeps,
+): Promise<void> {
+  const panel = await composeP2pPanel(requesterOpenId, deps)
+  if (panel.kind === 'failed') {
+    await deps.sendTextRaw(chatId, panel.text)
+    return
+  }
+  await sendPanelCard(chatId, panel.kind === 'card' ? panel.card : timedOutPanelCard(), deps)
+}
+
+/**
+ * 面板结尾的「刷新」：按点击人重新生成同一张面板（可见规则与期限都与回复消息相同），读完了才先原地更新被点的卡；
+ * 更新不了（消息太旧、已撤回、飞书拒绝或瞬态错误重试用尽）就发一张新面板，新面板也发不出去时改发纯文本。
+ * 读不出来（生成失败或整张超时）时原卡保持上次的内容，不拿全是 MISS 的超时面板盖掉它，只发文字说明。
+ * 与回复一样只读：不建会话、不写状态，原因只进日志的固定事件名。
+ */
+export async function refreshP2pPanel(
+  chatId: string,
+  messageId: string,
+  requesterOpenId: string,
+  deps: P2pPanelDeps,
+): Promise<P2pRefreshOutcome> {
+  const panel = await composeP2pPanel(requesterOpenId, deps)
+  if (panel.kind !== 'card') {
+    await deps.sendTextRaw(chatId, panel.kind === 'failed' ? panel.text : P2P_REFRESH_TIMEOUT_TEXT)
+    return 'failed'
+  }
+  // daemon 的 admission 已拒绝缺 message_id 的回调；这里只防直接调用时拿空 ID 去更新。
+  if (messageId) {
+    try {
+      await deps.updateCard(messageId, panel.card)
+      return 'updated'
+    } catch (error) {
+      logError('p2p-panel: refresh update failed', error)
+    }
+  }
+  return await sendPanelCard(chatId, panel.card, deps) ? 'sent' : 'failed'
 }

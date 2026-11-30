@@ -153,7 +153,7 @@ export async function runCommand(
     await s.runWorktreeCommand((wt[1] ?? '').trim(), userOpenId, requester)
     return true
   }
-  // bl/btwlist = 列出本机登记的全部临时会话；btw = 开临时会话(同目录,自动启动)，
+  // bl/btwlist = 列出当前项目的临时会话（基名相同，不列别的项目）；btw = 开临时会话(同目录,自动启动)，
   // `btw 备注` 用备注代替时间后缀；bye = 散临时群；fk/fork = 列当前会话 turn 分叉；
   // bk/back = 列 turn；点选并通过 stale/owner 校验后才终止并切到新分支。
   const btw = raw.trim().match(/^btw(?:[ \t]+([^\r\n]+))?$/i)
@@ -328,6 +328,9 @@ export async function runCommand(
       // but the daemon can't reach into it directly; in practice the
       // sendInterrupt() control_request causes the SDK to discard
       // queued input alongside the in-flight call.
+      // 主动停止不补发：欠下的完成通知在这里作废，打断的续跑轮收尾后也不会再计时推送；
+      // 仍在跑的后台任务不受 stop 影响，结束时照常补发。
+      const backgroundContinues = s.dropCompletionNoticeForStop()
       if (!preserveRecovery) {
         s.clearStaleIdleQueueState('stop')
         s.clearMultiMsgBuffer('stop command')
@@ -336,7 +339,10 @@ export async function runCommand(
         await feishu.sendText(s.chatId, '🛑 已停止自动恢复尝试；原 thread 和排队消息仍保留，可发送 restart 继续。')
         return true
       }
-      if (!s.currentTurn && s.pendingUserMessageCount === 0 && s.pendingMidTurnMsgs.length === 0) {
+      // 卡片还没落地（openTurnCard 在途、currentTurn 为空）时 stop 同样打断这一轮：
+      // 开卡方落地后以「🛑 打断」收尾、不再提交输入。
+      const stoppedOpening = s.stopOpeningTurn()
+      if (!stoppedOpening && !s.currentTurn && s.pendingUserMessageCount === 0 && s.pendingMidTurnMsgs.length === 0) {
         if (cancelledFiles) {
           await s.closeTurnCard('🛑 已取消未完成的文件上传')
           await feishu.sendText(s.chatId, '🛑 已取消未完成的文件上传，已上传文件保留')
@@ -376,7 +382,8 @@ export async function runCommand(
         s.pendingUserMessageCount = 0
         s.pendingMidTurnMsgs = []
         s.pendingTurnInputs = []
-        s.lastUserOpenId = ''
+        // 后台任务还在跑时留着发送者：它们结束时的补发要推给这个人。
+        if (!backgroundContinues) s.lastUserOpenId = ''
         s.pendingReactionIds = new Map()
         s.currentBatchReactionIds = new Map()
       }
@@ -384,6 +391,8 @@ export async function runCommand(
       // repaint the footer after this stop path already closed the card.
       // Must be set BEFORE the interrupt — the result can land next tick.
       s.userInterrupted = true
+      // 开卡窗口里的这一轮由开卡方收尾，这里不再找打断上下文。
+      if (stoppedOpening) return true
       const interrupt = s.beginTurnInterrupt('user')
       if (!interrupt) log('session-commands.stop_no_live_process')
       // 主动封口,把 footer 改成 🛑 打断、停止 footer 状态计时、把 streaming_mode
@@ -465,8 +474,12 @@ export async function runCommand(
         )
         return true
       }
+      // Antigravity 不能分叉：进程还在时 rs 一律按 restart 语义（打断 + 恢复当前会话），
+      // 只有进程已停才列历史并就地续接。
+      const agyProcessAlive = s.selectedProvider === 'agy' && !!s.proc?.isAlive()
       if (
-        !s.currentTurn
+        !agyProcessAlive
+        && !s.currentTurn
         && s.pendingUserMessageCount === 0
         && s.pendingMidTurnMsgs.length === 0
       ) {

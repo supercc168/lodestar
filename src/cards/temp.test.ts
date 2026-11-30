@@ -136,6 +136,76 @@ test('resumeListCard:按钮只带 panel/choice,并说明创建独立分支', () 
   expect(JSON.stringify(card)).not.toContain('sessionId')
 })
 
+test('resumeListCard:Antigravity 就地续接，按钮与说明不提分支', () => {
+  const card = resumeListCard({
+    projectName: 'p',
+    panelId: 'panel-agy',
+    inPlace: true,
+    entries: [{ choiceId: 'choice-agy-1', preview: '修复登录流程', ts: 1, label: '…a1b2c3' }],
+  }) as any
+  const btn = card.body.elements.find((e: any) => e.tag === 'column_set')!.columns[1].elements[0]
+  expect(btn.text.content).toBe('续接')
+  expect(btn.behaviors[0].value).toEqual({ kind: 'temp_resume_select', panel_id: 'panel-agy', choice_id: 'choice-agy-1' })
+  expect(card.header.title.content).toBe('🔁 rs 续接会话 · p')
+  const text = JSON.stringify(card)
+  expect(text).toContain('就地续接')
+  expect(text).toContain('Antigravity CLI 不支持分叉')
+  expect(text).toContain('已在其他群使用的会话不能续接')
+  expect(text).not.toContain('创建独立对话分支')
+  const empty = resumeListCard({ projectName: 'p', panelId: 'panel-agy-empty', inPlace: true, entries: [] }) as any
+  expect(JSON.stringify(empty)).toContain('没有可续接的历史会话')
+})
+
+test('resumeSelectionResultCard:Antigravity 就地续接的四种终态', () => {
+  const base = {
+    projectName: 'project',
+    provider: 'agy' as const,
+    selectedPreview: '修复登录流程',
+    selectedTs: new Date(2026, 10, 29, 15, 40).getTime(),
+    sourceSessionId: 'aaaa1111-2222-3333-4444-5555c0ffee01',
+    previousSessionId: 'bbbb1111-2222-3333-4444-5555deadbeef',
+    inPlace: true,
+  }
+  const prepared = resumeSelectionResultCard({
+    ...base, newSessionId: null, bindingState: 'prepared', ok: true,
+    message: '已就地续接该会话（agy 不支持分叉，本群直接接着写这个会话）；发送下一条消息时由 Antigravity CLI 确认',
+  }) as any
+  expect(prepared.header.title.content).toBe('🔁 rs 已续接 · project')
+  expect(prepared.header.template).toBe('purple')
+  const preparedText = JSON.stringify(prepared)
+  expect(preparedText).toContain('所选会话 · Antigravity')
+  expect(preparedText).toContain('已就地续接该会话（agy 不支持分叉，本群直接接着写这个会话）')
+  expect(preparedText).toContain('会话 `…ffee01`')
+  expect(preparedText).not.toContain('独立分支')
+  expect(preparedText).not.toContain('MISS')
+
+  const changed = resumeSelectionResultCard({
+    ...base, newSessionId: base.sourceSessionId, bindingState: 'changed', ok: true, message: '已就地续接该会话',
+  }) as any
+  expect(changed.header.template).toBe('green')
+  expect(JSON.stringify(changed)).toContain('续接会话 `…ffee01`')
+  expect(JSON.stringify(changed)).toContain('Antigravity CLI 不支持分叉')
+
+  const refused = resumeSelectionResultCard({
+    ...base, newSessionId: null, bindingState: 'unchanged', ok: false,
+    message: '该会话已在群「project*0315-1200」中使用；Antigravity CLI 不能分叉',
+  }) as any
+  expect(refused.header.title.content).toBe('🔁 rs 未切换 · project')
+  expect(refused.header.template).toBe('red')
+  const refusedText = JSON.stringify(refused)
+  expect(refusedText).toContain('❌ 续接失败')
+  expect(refusedText).toContain('project\\\\*0315\\\\-1200')
+  expect(refusedText).toContain('本群原绑定 `…adbeef`；所选会话未修改')
+
+  const unknown = resumeSelectionResultCard({
+    ...base, newSessionId: null, bindingState: 'unknown', ok: false, message: '续接进程没有确认所选会话',
+  }) as any
+  expect(unknown.header.template).toBe('orange')
+  expect(JSON.stringify(unknown)).toContain('不要把本卡视为成功回执')
+  expect(JSON.stringify(unknown)).toContain('进程报告的会话 `MISS`')
+  for (const card of [prepared, changed, refused, unknown]) expect(JSON.stringify(card)).not.toContain('callback')
+})
+
 test('selectionResultCard:终态卡不再包含 callback 按钮', () => {
   const card = selectionResultCard({ title: '⏪ 会话回滚', message: '已回滚', ok: true }) as any
   expect(card.config.update_multi).toBe(true)
@@ -448,10 +518,10 @@ test('tempSessionNoticeCard：错误态保留原因，缺失时不伪造成功',
 
 test('btwListCard：汇总数量、当前群、模型与运行状态', () => {
   const card = btwListCard({
+    projectName: 'project',
     entries: [
       {
         chatName: 'project*修复登录',
-        projectName: 'project',
         createdAt: new Date(2026, 7, 22, 9, 5).getTime(),
         isCurrent: true,
         status: 'idle',
@@ -462,7 +532,6 @@ test('btwListCard：汇总数量、当前群、模型与运行状态', () => {
       },
       {
         chatName: 'project*0821-1337',
-        projectName: 'project',
         createdAt: null,
         isCurrent: false,
         status: null,
@@ -478,6 +547,7 @@ test('btwListCard：汇总数量、当前群、模型与运行状态', () => {
   expect(card.header.title.content).toBe('📋 bl · btw 列表')
   expect(card.header.template).toBe('turquoise')
   expect(text).toContain('共 **2** 个临时会话 · 已启动 **1** 个')
+  expect(text).toContain('项目 `project` · 按创建时间倒序')
   expect(text).toContain('project*修复登录')
   expect(text).toContain('· 本群')
   expect(text).toContain('创建 08-22 09:05')
@@ -489,11 +559,15 @@ test('btwListCard：汇总数量、当前群、模型与运行状态', () => {
   expect(text).toContain('模型 MISS')
   expect(text).toContain('⚪ 未运行')
   expect(text).not.toContain('callback')
+  // 列表只含本项目：项目名只在说明行出现一次，条目行不再逐条重复。
+  const rows: string[] = card.body.elements[1].content.split('\n\n')
+  expect(rows).toHaveLength(2)
+  expect(rows.filter(row => row.includes('项目'))).toEqual([])
 })
 
 test('btwListCard：运行中会话在状态后写出子 Agent 与后台进程数，0 不显示', () => {
   const base = {
-    projectName: 'project', createdAt: null, isCurrent: false, running: true,
+    createdAt: null, isCurrent: false, running: true,
     provider: 'claude' as const, model: null, effort: null,
   }
   const card = btwListCard({
@@ -511,10 +585,13 @@ test('btwListCard：运行中会话在状态后写出子 Agent 与后台进程�
 })
 
 test('btwListCard：空列表显示占位，不伪造条目', () => {
-  const card = btwListCard({ entries: [] }) as any
+  const card = btwListCard({ projectName: 'project', entries: [] }) as any
   const text = JSON.stringify(card)
-  expect(text).toContain('还没有临时会话')
+  expect(text).toContain('项目 `project`：还没有临时会话')
   expect(text).toContain('btw')
   expect(text).not.toContain('共 **')
+
+  // 不带项目时保持原来的通用说明。
+  expect(JSON.stringify(btwListCard({ entries: [] }))).toContain('_还没有临时会话')
 })
 

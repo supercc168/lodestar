@@ -129,7 +129,10 @@ function makeHarness(sessionName = 'project', provider: 'claude' | 'codex' = 'co
     },
     ownsLifecycle: (lease: object | null | undefined) =>
       !!lease && lease === currentLease && !state.leaseStolen,
-    tempSessionPeers: () => state.peers.map(peer => ({ ...peer })),
+    // 替身按真 Session 的契约只返回同一项目（基名相同）的临时群。
+    tempSessionPeers: (baseName = feishu.stripTempSuffix(session.sessionName)) => state.peers
+      .filter(peer => feishu.stripTempSuffix(peer.sessionName) === baseName)
+      .map(peer => ({ ...peer })),
     runBtwListCommand: () => runBtwListCommand(session),
     listCodexConversations: async () => state.history.slice(),
     claudeHistoryOptions: () => ({ configDir: process.env.CLAUDE_CONFIG_DIR }),
@@ -516,11 +519,14 @@ describe('session-temp Codex btw/fork(上游 ff44afb)', () => {
     expect(calls).toEqual([['ou_owner', '修复 登录'], ['ou_owner', '']])
   })
 
-  test('bl 列出全部临时租约并合并已加载会话状态', async () => {
+  test('bl 只列当前项目的临时租约并合并已加载会话状态', async () => {
     const h = makeHarness('project*修复登录')
     tempSessionLeases.push(
       { sessionName: 'project*0821-1337', chatId: 'oc_old', createdAt: new Date(2026, 7, 21, 13, 37).getTime() },
       { sessionName: 'project*修复登录', chatId: h.session.chatId, createdAt: new Date(2026, 7, 22, 9, 5).getTime() },
+      // 别的项目（含同前缀的项目）的临时群不属于本群的项目，不能出现在列表里。
+      { sessionName: 'other*0821-1337', chatId: 'oc_other', createdAt: new Date(2026, 7, 23, 10, 0).getTime() },
+      { sessionName: 'project-v2*0821-1337', chatId: 'oc_v2', createdAt: new Date(2026, 7, 23, 11, 0).getTime() },
     )
     modelSelections.set('project*0821-1337', {
       provider: 'codex', model: 'gpt-5.6-sol', effort: 'high', tokenSourceId: 'codex-sub',
@@ -528,6 +534,15 @@ describe('session-temp Codex btw/fork(上游 ff44afb)', () => {
     h.state.peers.push({
       sessionName: 'project*修复登录',
       chatId: h.session.chatId,
+      status: 'working',
+      running: true,
+      provider: 'claude',
+      model: 'claude-opus-4-1',
+      effort: 'high',
+    })
+    h.state.peers.push({
+      sessionName: 'other*运行中',
+      chatId: 'oc_other_running',
       status: 'working',
       running: true,
       provider: 'claude',
@@ -542,6 +557,12 @@ describe('session-temp Codex btw/fork(上游 ff44afb)', () => {
     expect(card.header.template).toBe('turquoise')
     const text = cardJson(card)
     expect(text).toContain('共 **2** 个临时会话 · 已启动 **1** 个')
+    expect(text).toContain('项目 `project`')
+    // 项目名只在说明行出现一次，条目行不重复。
+    expect(text.split('项目 `project`')).toHaveLength(2)
+    expect(text).not.toContain('other*0821-1337')
+    expect(text).not.toContain('other*运行中')
+    expect(text).not.toContain('project-v2*0821-1337')
     expect(text.indexOf('project*修复登录')).toBeLessThan(text.indexOf('project*0821-1337'))
     expect(text).toContain('· 本群')
     expect(text).toContain('Claude')
@@ -553,11 +574,39 @@ describe('session-temp Codex btw/fork(上游 ff44afb)', () => {
     expect(text).toContain('⚪ 未运行')
   })
 
+  test('bl 在 WT 群只列该分支的临时群，不混入主项目或其他分支', async () => {
+    const h = makeHarness('project[feature]')
+    tempSessionLeases.push(
+      { sessionName: 'project[feature]*0821-1200', chatId: 'oc_feature', createdAt: 1 },
+      { sessionName: 'project*0821-1337', chatId: 'oc_main', createdAt: 2 },
+      { sessionName: 'project[other]*0821-1338', chatId: 'oc_other_branch', createdAt: 3 },
+    )
+    h.state.peers.push(
+      { sessionName: 'project[feature]*旧群', chatId: 'oc_legacy_feature', status: 'idle', running: true, provider: 'codex', model: null, effort: null },
+      { sessionName: 'project*运行中', chatId: 'oc_main_peer', status: 'idle', running: true, provider: 'codex', model: null, effort: null },
+    )
+
+    expect(await runCommand(h.session, 'bl', 'ou_owner')).toBe(true)
+
+    const text = cardJson(sentCards.at(-1))
+    expect(text).toContain('项目 `project[feature]`')
+    // 分支临时群同样只在说明行写一次项目（含 [分支]），条目行不重复。
+    expect(text.split('项目 `project[feature]`')).toHaveLength(2)
+    expect(text).toContain('共 **2** 个临时会话')
+    expect(text).toContain('project[feature]*0821-1200')
+    expect(text).toContain('project[feature]*旧群')
+    expect(text).not.toContain('project*0821-1337')
+    expect(text).not.toContain('project*运行中')
+    expect(text).not.toContain('project[other]*0821-1338')
+  })
+
   test('btwlist 别名同样列出；带参数不吞普通消息', async () => {
     const h = makeHarness()
 
     expect(await runCommand(h.session, ' btwlist ', 'ou_owner')).toBe(true)
-    expect(cardJson(sentCards.at(-1))).toContain('还没有临时会话')
+    const text = cardJson(sentCards.at(-1))
+    expect(text).toContain('项目 `project`：还没有临时会话')
+    expect(text).toContain('发送 `btw` 创建')
 
     const untouched = {}
     expect(await runCommand(untouched as any, 'bl 项目', 'ou_owner')).toBe(false)
@@ -1370,5 +1419,78 @@ describe('session-temp rs Claude account', () => {
       else process.env.CLAUDE_CONFIG_DIR = previousConfigDir
       rmSync(root, { recursive: true, force: true })
     }
+  })
+})
+
+describe('session-temp Antigravity rs（就地续接）', () => {
+  function agyHarness(name: string) {
+    const h = makeHarness(name)
+    h.session.selectedProvider = 'agy'
+    h.session.lastSessionId = null
+    h.state.routing = { provider: 'agy', tokenSourceId: 'agy', model: 'gemini-4-neon', effort: 'xhigh' }
+    h.session.listAgyConversations = async () => h.state.history.slice()
+    h.session.agyConversationHolder = () => null
+    return h
+  }
+  const row = (sessionId: string, preview: string): ConversationSummary =>
+    ({ provider: 'agy', sessionId, cwd: '/workspace/project', preview, ts: Date.now() })
+  const restoredOn = (resumedSessionId: string) => ({ provider: 'agy', isAlive: () => true, sessionId: null, resumedSessionId })
+
+  test('两个群同时点选同一个 agy 会话：后到的在先到的续接期间就被拒绝', async () => {
+    const first = agyHarness('agy-first')
+    const second = agyHarness('agy-second')
+    first.state.history = [row('conv-shared', 'shared-input')]
+    second.state.history = [row('conv-shared', 'shared-input')]
+    let release!: () => void
+    first.session.rollbackTo = async (launch: ConversationLaunch, branchState: any) => {
+      first.rollbackCalls.push(launch)
+      first.rollbackStates.push(branchState)
+      await new Promise<void>(resolve => { release = resolve })
+      first.session.lastSessionId = 'conv-shared'
+      first.session.proc = restoredOn('conv-shared')
+      return true
+    }
+    await showResumeList(first.session, 'ou_owner')
+    const firstPick = pickerValue(sentCards.at(-1), 'shared-input')
+    await showResumeList(second.session, 'ou_owner')
+    const secondPick = pickerValue(sentCards.at(-1), 'shared-input')
+
+    const pending = onResumeSelect(first.session, firstPick.panelId, firstPick.choiceId, 'ou_owner')
+    while (first.rollbackCalls.length === 0) await new Promise(resolve => setTimeout(resolve, 1))
+    const refused = await onResumeSelect(second.session, secondPick.panelId, secondPick.choiceId, 'ou_owner')
+    expect(refused.ok).toBe(false)
+    expect(refused.message).toContain('该会话已在群「agy-first」中使用')
+    expect(refused.resumePresentation).toMatchObject({ bindingState: 'unchanged', inPlace: true })
+    expect(second.rollbackCalls).toEqual([])
+
+    release()
+    const accepted = await pending
+    expect(accepted).toMatchObject({ ok: true, resumePresentation: { provider: 'agy', bindingState: 'prepared', inPlace: true } })
+    // 不能分叉：选中的会话原样就地续接，基线就是它本身，不保留旧锚点。
+    expect(first.rollbackCalls).toEqual([{ kind: 'resume', source: { provider: 'agy', sessionId: 'conv-shared', cwd: '/workspace/project' } }])
+    expect(first.rollbackStates[0]).toEqual({ anchors: [], base: first.rollbackCalls[0], pendingLaunch: null })
+  })
+
+  test('进程没有恢复在所选会话上时不算续接成功；列会话失败如实报错', async () => {
+    const h = agyHarness('agy-unconfirmed')
+    h.state.history = [row('conv-picked', 'picked-input')]
+    h.session.rollbackTo = async (launch: ConversationLaunch) => {
+      h.rollbackCalls.push(launch)
+      h.session.lastSessionId = 'conv-picked'
+      h.session.proc = restoredOn('conv-other')
+      return true
+    }
+    await showResumeList(h.session, 'ou_owner')
+    const pick = pickerValue(sentCards.at(-1), 'picked-input')
+    const result = await onResumeSelect(h.session, pick.panelId, pick.choiceId, 'ou_owner')
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain('没有确认所选会话')
+    expect(result.resumePresentation?.bindingState).toBe('unknown')
+
+    h.session.listAgyConversations = async () => { throw new Error('agy acp 会话列表查询超时（20s）') }
+    const cardsBefore = sentCards.length
+    await showResumeList(h.session, 'ou_owner')
+    expect(sentCards).toHaveLength(cardsBefore)
+    expect(sentRawTexts.at(-1)).toBe('❌ 历史会话读取失败: agy acp 会话列表查询超时（20s）')
   })
 })

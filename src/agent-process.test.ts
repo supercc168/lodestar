@@ -20,7 +20,7 @@ import { validateConversationLaunch, type ConversationLaunch } from './conversat
 
 describe('AgentProvider 三元联合', () => {
   test('AGENT_PROVIDERS 恰好三值且联合由其派生', () => {
-    expect(AGENT_PROVIDERS).toEqual(['codex', 'claude', 'dsh'])
+    expect(AGENT_PROVIDERS).toEqual(['codex', 'claude', 'dsh', 'agy'])
   })
 
   test('isAgentProvider 只认三元联合', () => {

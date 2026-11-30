@@ -1,4 +1,5 @@
 import { localFetch } from './network'
+import { isLoopback } from './network-proxy'
 import { requireAgentDescription, PROJECT_AGENT_INPUT_ERROR } from './agent-run-types'
 import { readAgentOperatorClient, readAgentProjectClient } from './agent-project-client'
 import { HelpRequest, UsageError } from './cli-errors'
@@ -335,26 +336,28 @@ function cliContext(project?: string): CliContext {
     }
     return { ...readAgentProjectClient(), project }
   }
-  const delegation = process.env.DSH_LODESTAR_AGENT_CONTEXT
-  if (delegation !== undefined) {
-    // DSH 子进程自带的委派上下文(DSH 侧 lodestar-agent 回连同一 daemon)。它优先
-    // 于宿主遗留的 LODESTAR_AGENT_*;但只接受合法 shape —— 非法即抛错,不回落到
-    // 旧 env(半可信调用不得被静默接受)。JSON.parse 的报错会把原始串回显出来
-    // (串里含 capability),故解析失败一律折叠为不含上下文的固定错误。
-    let parsed: any
-    try { parsed = JSON.parse(delegation) } catch { parsed = undefined }
-    const rawBaseUrl = typeof parsed?.baseUrl === 'string' ? parsed.baseUrl : ''
-    const capability = typeof parsed?.capability === 'string' ? parsed.capability : ''
-    if (!rawBaseUrl.trim() || !capability.trim()) {
-      throw new Error('invalid DSH Lodestar delegation context')
-    }
-    return { baseUrl: rawBaseUrl.trim().replace(/\/+$/, ''), capability }
-  }
+  // 受管上下文由启动时给本进程注入的 LODESTAR_AGENT_URL/CAPABILITY 判定。DSH 启动时删掉它们，
+  // 改由 DSH_LODESTAR_AGENT_CONTEXT 经 ShellEnv 传给自己的 shell 与原生后代；两者同时出现时，
+  // DSH 上下文只能是宿主环境遗留的旧任务（例如 daemon 从受管 DSH shell 启动），不能借用。
   const baseUrl = String(process.env.LODESTAR_AGENT_URL ?? '').replace(/\/+$/, '')
   const capability = String(process.env.LODESTAR_AGENT_CAPABILITY ?? '')
-  if (!baseUrl || !capability) {
-    throw new Error('lodestar agent must run inside a Lodestar-managed Agent session (missing capability)')
-  }
+  if (baseUrl && capability) return { baseUrl, capability }
+  if (process.env.DSH_LODESTAR_AGENT_CONTEXT !== undefined) return dshDelegationContext(process.env.DSH_LODESTAR_AGENT_CONTEXT)
+  throw new Error('lodestar agent must run inside a Lodestar-managed Agent session (missing capability)')
+}
+
+/** DSH 委派上下文须是 `{ baseUrl, capability }`，且 baseUrl 指向本机回环地址。 */
+function dshDelegationContext(raw: string): CliContext {
+  let context: { baseUrl?: unknown; capability?: unknown } | null = null
+  try { context = JSON.parse(raw) } catch {}
+  const baseUrl = typeof context?.baseUrl === 'string' ? context.baseUrl.replace(/\/+$/, '') : ''
+  const capability = typeof context?.capability === 'string' ? context.capability.trim() : ''
+  let local = false
+  try {
+    const url = new URL(baseUrl)
+    local = (url.protocol === 'http:' || url.protocol === 'https:') && isLoopback(url)
+  } catch {}
+  if (!local || !capability) throw new Error('invalid DSH Lodestar delegation context')
   return { baseUrl, capability }
 }
 

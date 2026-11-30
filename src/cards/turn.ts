@@ -21,7 +21,8 @@ export function footerModelLabel(provider: AgentProvider, model?: string | null,
 
 export interface TurnPlanStep {
   step: string
-  status: 'pending' | 'inProgress' | 'completed' | string
+  /** Codex / DSH 只发前三种；`skipped`、`failed` 来自 Antigravity 的步骤清单。 */
+  status: 'pending' | 'inProgress' | 'completed' | 'skipped' | 'failed' | string
 }
 
 export interface ThreadGoal {
@@ -53,6 +54,8 @@ function planStatusIcon(s: string): string {
     case 'pending':     return '☐'
     case 'inProgress':  return '🔄'
     case 'completed':   return '✅'
+    case 'skipped':     return '⏭️'
+    case 'failed':      return '❌'
     default:            return '·'
   }
 }
@@ -85,10 +88,14 @@ function planStats(plan: TurnPlanStep[]): string {
   const completed = plan.filter(item => item.status === 'completed').length
   const inProgress = plan.filter(item => item.status === 'inProgress').length
   const pending = plan.filter(item => item.status === 'pending').length
+  const skipped = plan.filter(item => item.status === 'skipped').length
+  const failed = plan.filter(item => item.status === 'failed').length
   const parts = [`${plan.length} 项`]
   if (inProgress) parts.push(`${inProgress} 进行中`)
   if (completed) parts.push(`${completed} 完成`)
   if (pending) parts.push(`${pending} 待办`)
+  if (skipped) parts.push(`${skipped} 跳过`)
+  if (failed) parts.push(`${failed} 失败`)
   return parts.join(' · ')
 }
 
@@ -138,10 +145,11 @@ export function footerContextPercentLabel(
 
 /** 统一口径:入 = 新增输入(未命中缓存的部分,含缓存写入)、缓 = 缓存命中、
  *  出 = 输出;三项相加等于本轮总 token。Codex 的 input_tokens 已包含缓存命中,
- *  需要减掉;Claude/DSH 的 input_tokens 不含缓存命中,缓存写入单独加上。 */
+ *  需要减掉;Claude/DSH 的 input_tokens 不含缓存命中,缓存写入单独加上;Antigravity
+ *  (ACP 的 inputTokens/cachedReadTokens/cachedWriteTokens)与 Claude 同口径。 */
 export function footerTokenDetailLine(
   usage: CodexUsage | null | undefined,
-  provider: 'codex' | 'claude' | 'dsh' = 'codex',
+  provider: AgentProvider = 'codex',
 ): string {
   const input = finiteOrUndefined(usage?.input_tokens)
   const cached = finiteOrUndefined(usage?.cache_read_input_tokens)

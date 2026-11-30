@@ -23,6 +23,7 @@ import { isCodexReasoningEffort, resolveCodexBin } from './codex-process'
 import {
   AGENT_PROVIDERS,
   isAgentProvider,
+  isAgyReasoningEffort,
   isClaudeReasoningEffort,
   isDshReasoningEffort,
   providerFromModel,
@@ -37,7 +38,7 @@ import {
   SESSION_TURNS_MAP_FILE,
   TEMP_SESSION_LEASES_FILE,
 } from './paths'
-import { log, logError } from './log'
+import { log, logDiagnostic, logError } from './log'
 import { attachmentDir } from './attachments'
 import { sessionActivity } from './session-activity'
 import { sync as spawnSync } from 'cross-spawn'
@@ -147,6 +148,7 @@ export function clearTempSessionLease(sessionName: string, chatId?: string): voi
 }
 
 /** 本机登记的全部临时会话租约，按创建时间倒序（同刻按群名），供 `bl` 列表。
+/** 本机登记的全部临时会话租约，按创建时间倒序（同刻按群名），供 `bl` 列表按项目筛选。
  * 返回副本，调用方不能借此改动持久状态。 */
 export function listTempSessionLeases(): TempSessionLease[] {
   return [...tempSessionLeaseByChat.values()]
@@ -459,9 +461,10 @@ function saveSessionResumeMapChecked(): void {
   const obj: Record<string, Partial<Record<AgentProvider, ConversationRef>>> = {}
   for (const [sessionName, refs] of lastSessionRefByName) {
     const persisted: Partial<Record<AgentProvider, ConversationRef>> = {}
-    if (refs.codex) persisted.codex = { ...refs.codex }
-    if (refs.claude) persisted.claude = { ...refs.claude }
-    if (refs.dsh) persisted.dsh = { ...refs.dsh }
+    for (const provider of AGENT_PROVIDERS) {
+      const ref = refs[provider]
+      if (ref) persisted[provider] = { ...ref }
+    }
     obj[sessionName] = persisted
   }
   writeJsonStateAtomic(SESSION_RESUME_MAP_FILE, obj)
@@ -523,6 +526,15 @@ export function getSessionResumeRef(
 ): ConversationRef | null {
   const ref = lastSessionRefByName.get(sessionName)?.[provider]
   return ref ? { ...ref } : null
+}
+
+/** Session names whose saved resume binding for `provider` is this native conversation. */
+export function sessionNamesBoundToConversation(provider: AgentProvider, sessionId: string): string[] {
+  const names: string[] = []
+  for (const [sessionName, refs] of lastSessionRefByName) {
+    if (refs[provider]?.sessionId === sessionId) names.push(sessionName)
+  }
+  return names
 }
 
 /** Remove one provider's resume id, or every provider id when omitted. */
@@ -1056,6 +1068,8 @@ export function loadSessionModelMap(): void {
         : null
       const normalizedEffort = provider === 'dsh'
         ? isDshReasoningEffort(effort) ? effort : null
+        : provider === 'agy'
+        ? isAgyReasoningEffort(effort) ? effort : null
         : provider === 'claude'
         ? isClaudeReasoningEffort(effort) ? effort : null
         : isCodexReasoningEffort(effort) ? effort : null
@@ -1182,6 +1196,27 @@ export function clearSessionConversationState(sessionName: string, chatIdHint?: 
       ? failures[0]
       : new AggregateError(failures, `failed to clear and restore conversation state for ${sessionName}`)
   }
+}
+
+/**
+ * 群已不存在（解散，或外部群里机器人已退群）时只清这个 chat 自己的状态：活跃时间、该 chat_id 的临时会话
+ * 租约，以及群名与群类型缓存（群名缓存不清的话 `chatIdForSession` 会按群名兜底解析到已解散的群）。
+ * 绑定、resume、模型与 turns 按群名保存，可能属于同名的另一个群：只有群名绑定确实指向本群时，
+ * 调用方才另用 `clearSessionConversationState` 清理（见 `chat-disband.ts`）。
+ */
+export function forgetChatState(chatId: string): void {
+  if (!chatId) return
+  chatNameCache.delete(chatId)
+  externalChatCache.delete(chatId)
+  const lease = tempSessionLeaseByChat.get(chatId)
+  if (lease) {
+    tempSessionLeaseByChat.delete(chatId)
+    try { saveTempSessionLeases() } catch (error) {
+      tempSessionLeaseByChat.set(chatId, lease)
+      throw error
+    }
+  }
+  sessionActivity.forget(chatId)
 }
 
 // ── Alive-on-shutdown marker ──────────────────────────────────────────
@@ -1631,6 +1666,15 @@ async function ensureUserInChat(chatId: string, userOpenId: string): Promise<boo
   if (add.code && add.code !== 0) {
     throw sdkApiError('feishu chatMembers.create', add)
   }
+  // code 为 0 也不一定进了群：群开了入群审批时成员进待审批列表，ID 无效或不存在时进对应列表。
+  // 这些情况如实报错，不能报“已加入”；只请求了发起人一个人，报错不需要带成员 ID。
+  const listed = (ids: string[] | undefined) => (ids ?? []).includes(userOpenId)
+  if (listed(add.data?.pending_approval_id_list)) {
+    throw new Error('飞书已提交入群申请：该群开启了入群审批，须群主或群管理员通过后才会进群')
+  }
+  if (listed(add.data?.invalid_id_list) || listed(add.data?.not_existed_id_list)) {
+    throw new Error('飞书未能把发起人拉进群：成员 ID 无效或不存在')
+  }
   return true
 }
 
@@ -1707,7 +1751,12 @@ export async function isExternalChat(chatId: string): Promise<boolean> {
   if (!chatId) throw new Error('cannot inspect a group without chat_id')
   const known = externalChatCache.get(chatId)
   if (known !== undefined) return known
-  return (await inLookupWindow(lookupWindow(undefined), 'feishu chat.get', () => fetchChatStatus(chatId))).external
+  const { external } = await inLookupWindow(lookupWindow(undefined), 'feishu chat.get', () => fetchChatStatus(chatId))
+  if (external !== null) return external
+  // 飞书没返回群类型（文档写明调用方不在群里时只返回群名、头像、人数和群状态，内部群同样会缺）：
+  // 沿用原行为按内部群处理、不缓存，下次再读；记一条固定字面量的诊断。
+  logDiagnostic('feishu chat type missing')
+  return false
 }
 
 export interface ChatOwner {
@@ -1719,6 +1768,10 @@ export interface ChatOwner {
 
 /** 单聊面板查询在调用方没给期限时的整体上限。 */
 const LOOKUP_WINDOW_MS = 20_000
+/** 读「最后一条用户消息的发送者」时最多翻的页数：要找回的是任务开始前那条
+ * 指令，通常就贴着群尾；翻完仍只有机器人消息时按未知处理，不无限翻页。 */
+const LAST_SENDER_MAX_PAGES = 5
+const LAST_SENDER_PAGE_SIZE = 50
 
 /**
  * 单聊面板的群主/成员查询共用一个截止到 `deadlineAt` 的恢复窗口：每个请求（含 SDK 取令牌）的超时取单次上限与
@@ -1850,7 +1903,7 @@ async function sendViaSdkWithRetry(
   } // withFeishuRetry logs the final failure; callers surface null.
 }
 
-async function fetchChatStatus(chatId: string): Promise<{ name: string | null; status: string | null; external: boolean }> {
+async function fetchChatStatus(chatId: string): Promise<{ name: string | null; status: string | null; external: boolean | null }> {
   const res = await client.im.chat.get({ path: { chat_id: chatId } })
   if (res.code && res.code !== 0) {
     throw sdkApiError('feishu chat.get', res)
@@ -1859,8 +1912,8 @@ async function fetchChatStatus(chatId: string): Promise<{ name: string | null; s
   return {
     name: res.data?.name ?? null,
     status: res.data?.chat_status ?? null,
-    // 缺字段按内部群处理，与原行为一致。
-    external: res.data?.external === true,
+    // 飞书没返回群类型时为 null；使用方按内部群处理，与原行为一致。
+    external: typeof res.data?.external === 'boolean' ? res.data.external : null,
   }
 }
 
@@ -1903,9 +1956,64 @@ export async function getChatTailMessageId(chatId: string): Promise<string | nul
   })
 }
 
+/** open_id of the last person who wrote in this chat: the newest non-deleted
+ * message from a human sender in the real chat tail. A host-started turn
+ * (the daemon-restart continuation in particular) has no sender of its own,
+ * and a restart clears the in-memory one, but the phone push when the work
+ * finishes still belongs to whoever asked for it. Reading it back from
+ * Feishu keeps person identity out of local state; app/other-bot messages
+ * are skipped. Returns null when the scanned tail holds no human message. */
+export async function lastUserMessageSender(chatId: string): Promise<string | null> {
+  if (!chatId.trim()) throw new Error('cannot read the last message sender without chat_id')
+  // Same bounded read as the other identity lookups: one shared deadline, no
+  // page advertised past it, transient failures retried inside the window.
+  const recovery = lookupWindow(undefined)
+  let pageToken: string | undefined
+  for (let page = 0; page < LAST_SENDER_MAX_PAGES; page++) {
+    const token = pageToken
+    const listed = await inLookupWindow(recovery, 'feishu message.list', async () => {
+      const response = await client.im.message.list({ params: {
+        container_id_type: 'chat',
+        container_id: chatId,
+        sort_type: 'ByCreateTimeDesc',
+        page_size: LAST_SENDER_PAGE_SIZE,
+        ...(token ? { page_token: token } : {}),
+      } })
+      if (response.code && response.code !== 0) throw sdkApiError('feishu message.list', response)
+      return response
+    })
+    if (!Array.isArray(listed.data?.items)) throw new Error('feishu message.list items MISS')
+    for (const item of listed.data.items) {
+      if (item.deleted === true) continue
+      if (item.sender?.sender_type !== 'user') continue
+      const sender = item.sender.id
+      if (typeof sender === 'string' && sender.startsWith('ou_')) return sender
+    }
+    pageToken = listed.data?.page_token
+    if (!pageToken) break
+  }
+  return null
+}
+
 export async function updateCard(messageId: string, card: object): Promise<void> {
   const content = JSON.stringify(neutralizeMarkdownImagesInCard(card))
   await withOutputRecovery(`message.patch message=${messageId}`, async () => {
+    const res: any = await client.im.v1.message.patch({
+      path: { message_id: messageId },
+      data: { content },
+    })
+    if (res?.code !== 0) throw sdkApiError('feishu message.patch', res)
+  })
+}
+
+/**
+ * 单聊面板「刷新」原地更新被点的那张卡（`message.patch`）。与 `updateCard` 不同：飞书明确拒绝（消息太旧、已撤回等）
+ * 立即抛出，不等满一分钟的输出宽限期，调用方马上改发新面板；已知瞬态错误只在 20 秒窗口内按既有退避重试，
+ * 每次请求（含取令牌）的超时取单次上限与窗口剩余时间的较小值。标签与错误不带消息 ID。
+ */
+export async function updateCardFailFast(messageId: string, card: object): Promise<void> {
+  const content = JSON.stringify(neutralizeMarkdownImagesInCard(card))
+  await inLookupWindow(lookupWindow(undefined), 'feishu message.patch', async () => {
     const res: any = await client.im.v1.message.patch({
       path: { message_id: messageId },
       data: { content },
