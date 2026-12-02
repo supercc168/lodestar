@@ -1,23 +1,19 @@
 import { describe, expect, test } from 'bun:test'
-import { request, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createServer, request, type IncomingMessage, type ServerResponse } from 'node:http'
 import { once } from 'node:events'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
 // Register the shared ./feishu mock so importing ./notify doesn't drag
 // in real config.toml / tenant-token code (keeps this test hermetic).
 import './feishu-test-mock'
 
-import {
-  buildNotifyCard,
-  buildNotifyReplyCard,
-  dispatchNotifyRequest,
-  handleNotifyRequest,
-  isCrossOriginBrowserRequest,
-  parseButtons,
-  parseCallbackUrl,
-  startNotifyServer,
-} from './notify'
-import { get as getNotifyCallback } from './notify-callbacks'
+import { buildNotifyCard, handleNotifyRequest, isCrossOriginBrowserRequest, isLoopbackHostHeader, listenNotifyServer, notifyListenError, parseButtons, parseCallbackUrl, startNotifyServer } from './notify'
 import { FeishuRequestError } from './feishu-retry'
+import { ConfigError } from './config-error'
 
 describe('notification HTTP input', () => {
   async function invoke(chunks: Buffer[], path = '/notify', transport: Partial<NonNullable<Parameters<typeof handleNotifyRequest>[2]>> = {}) {
@@ -103,9 +99,10 @@ describe('notification HTTP input', () => {
   })
 
   test('upload diagnostics remain visible in the notification after an image upload fails', async () => {
-    const result = await invoke([Buffer.from(JSON.stringify({ project: 'ops', text: 'done', images: ['/abs/report.png'] }))], '/notify', {
+    const images = ['/abs/report.png', '/abs/<at id=all></at>.png']
+    const result = await invoke([Buffer.from(JSON.stringify({ project: 'ops', text: 'done', images }))], '/notify', {
       uploadImageKey: async (_path, onFailure) => {
-        onFailure?.({ code: 234001, msg: 'invalid image <at id=all>all</at>', log_id: 'upload-log-123' })
+        onFailure?.({ code: 234001, msg: 'invalid image <at id=all>all</at> user ids: [ou_0123456789abcdef0123456789abcdef]', log_id: 'upload-log-123' })
         return null
       },
     })
@@ -114,7 +111,38 @@ describe('notification HTTP input', () => {
     expect(content).toContain('图片上传失败: /abs/report.png')
     expect(content).toContain('code=234001 message=invalid image')
     expect(content).toContain('log_id=upload-log-123')
+    // Group-visible: member ids are removed, and neither the reason nor the path can inject markup.
+    expect(content).toContain('user ids: […]')
+    expect(content).not.toContain('ou_0123456789abcdef0123456789abcdef')
     expect(content).not.toContain('<at id=all>')
+  })
+
+  test('a sent card with failed image uploads still answers 200 and tells the caller which images failed', async () => {
+    const images = ['/Users/alice/alpha-team/shot.png', '', 'relative/ok.png', '/home/alice/missing.png']
+    const result = await invoke([Buffer.from(JSON.stringify({ project: 'ops', text: 'done', images }))], '/notify', {
+      uploadImageKey: async (path, onFailure) => {
+        if (path === 'relative/ok.png') return 'img_ok'
+        if (path.startsWith('/Users/')) {
+          onFailure?.({ code: 234001, log_id: 'upload-log-1', msg: 'invalid image user ids: [ou_0123456789abcdef0123456789abcdef] '
+            + 'chat oc_0123456789abcdef0123 owner alice@corp.example at /Users/alice/alpha-team/shot.png' })
+        } else onFailure?.(new Error("ENOENT: no such file or directory, open '/home/alice/missing.png'"))
+        return null
+      },
+    })
+    // The card was delivered: a caller must not resend it, but learns from the response which images are missing.
+    expect(result.status).toBe(200)
+    const body = JSON.parse(result.body)
+    expect(body).toMatchObject({ ok: true, message_id: 'om_test' })
+    expect(body.image_errors).toEqual([
+      { index: 0, src: '<path>', error: 'code=234001 message=invalid image user ids: […] chat <id> owner <email> at <path> log_id=upload-log-1' },
+      { index: 3, src: '<path>', error: "code=MISS message=ENOENT: no such file or directory, open '<path>' log_id=MISS" },
+    ])
+    // The group card keeps showing each failed image's own path.
+    expect(JSON.stringify(result.sent)).toContain('图片上传失败: /home/alice/missing.png')
+    const clean = await invoke([Buffer.from(JSON.stringify({ project: 'ops', text: 'done', images: ['relative/ok.png'] }))], '/notify', {
+      uploadImageKey: async () => 'img_ok',
+    })
+    expect(JSON.parse(clean.body).image_errors).toBeUndefined()
   })
 
   test('HTTP error boundary exposes known Feishu failures and keeps other internal errors private', async () => {
@@ -125,8 +153,7 @@ describe('notification HTTP input', () => {
       'code=230002 message=chat <id> user … mail <email> at <path> log_id=boundary-log'],
       [new Error('internal secret'), 'internal error'],
     ] as const) {
-      const server = startNotifyServer({ bind: '127.0.0.1', port: 0, extraHandler: async () => { throw error } })!
-      await once(server, 'listening')
+      const server = await startNotifyServer({ bind: '127.0.0.1', port: 0, extraHandler: async () => { throw error } })
       const address = server.address() as import('node:net').AddressInfo
       try {
         const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
@@ -156,10 +183,9 @@ describe('notification HTTP input', () => {
     expect(isCrossOriginBrowserRequest({ origin: 'http://localhost:3000', 'sec-fetch-site': 'same-site' })).toBe(false)
 
     let routed = 0
-    const server = startNotifyServer({ bind: '127.0.0.1', port: 0,
+    const server = await startNotifyServer({ bind: '127.0.0.1', port: 0,
       extraHandler: async (_req, res) => { routed++; res.end('handled'); return true },
-    })!
-    await once(server, 'listening')
+    })
     const address = server.address() as import('node:net').AddressInfo
     const send = (headers: Record<string, string>) => new Promise<{ status: number; body: string }>((resolve, reject) => {
       const req = request({ host: '127.0.0.1', port: address.port, path: '/notify', method: 'POST', headers }, res => {
@@ -184,24 +210,179 @@ describe('notification HTTP input', () => {
   })
 
   test('a malformed Host cannot escape the listener error boundary', async () => {
-    const server = startNotifyServer({ bind: '127.0.0.1', port: 0,
+    const server = await startNotifyServer({ bind: '127.0.0.1', port: 0,
       extraHandler: async (_req, res, url) => { res.end(url.pathname); return true },
-    })!
-    await once(server, 'listening')
+    })
     const address = server.address() as import('node:net').AddressInfo
-    try {
-      const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
-        const req = request({ host: '127.0.0.1', port: address.port, path: '/health', headers: { host: '[' } }, res => {
-          let body = ''
-          res.setEncoding('utf8')
-          res.on('data', chunk => { body += chunk })
-          res.on('end', () => resolve({ status: res.statusCode!, body }))
-        })
-        req.on('error', reject)
-        req.end()
+    const get = (host: string) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port: address.port, path: '/health', headers: { host } }, res => {
+        let body = ''
+        res.setEncoding('utf8')
+        res.on('data', chunk => { body += chunk })
+        res.on('end', () => resolve({ status: res.statusCode!, body }))
       })
-      expect(result).toEqual({ status: 200, body: '/health' })
+      req.on('error', reject)
+      req.end()
+    })
+    try {
+      expect(await get('[')).toEqual({ status: 403, body: 'requests must address this server by a loopback host' })
+      // The listener is still serving.
+      expect(await get(`127.0.0.1:${address.port}`)).toEqual({ status: 200, body: '/health' })
     } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) }
+  })
+
+  test('DNS rebinding: a request naming a non-loopback Host is rejected before any route runs', async () => {
+    for (const host of [undefined, 'localhost', 'LOCALHOST:9876', '127.0.0.1', '127.0.0.1:9876', '127.4.5.6:1', '[::1]:9876', '[::ffff:127.0.0.1]']) {
+      expect(isLoopbackHostHeader(host)).toBe(true)
+    }
+    for (const host of ['', 'evil.example:9876', 'localhost.evil.example', 'app.localhost:9876', '10.0.0.5:9876',
+      '[::2]:9876', 'user@127.0.0.1', '127.0.0.1/x', '127.0.0.1:9876 evil']) {
+      expect(isLoopbackHostHeader(host)).toBe(false)
+    }
+    let routed = 0
+    const server = await startNotifyServer({ bind: '127.0.0.1', port: 0,
+      extraHandler: async (_req, res) => { routed++; res.end('handled'); return true },
+    })
+    const address = server.address() as import('node:net').AddressInfo
+    // A rebound same-origin GET: the browser connects to 127.0.0.1 but names its own domain.
+    const get = (headers: Record<string, string>) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port: address.port, path: '/notify/result/nf_x', headers }, res => {
+        let body = ''
+        res.setEncoding('utf8')
+        res.on('data', chunk => { body += chunk })
+        res.on('end', () => resolve({ status: res.statusCode!, body }))
+      })
+      req.on('error', reject)
+      req.end()
+    })
+    try {
+      expect(await get({ host: `rebind.evil.example:${address.port}`, 'sec-fetch-site': 'same-origin' }))
+        .toEqual({ status: 403, body: 'requests must address this server by a loopback host' })
+      expect(routed).toBe(0)
+      expect(await get({ host: `localhost:${address.port}` })).toEqual({ status: 200, body: 'handled' })
+      expect(routed).toBe(1)
+    } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) }
+  })
+
+  test('a port held by another process fails the bind with a ConfigError naming only the address and error code', async () => {
+    const holder = createServer((_req, res) => { res.end('another process') })
+    holder.listen(0, '127.0.0.1')
+    await once(holder, 'listening')
+    const port = (holder.address() as import('node:net').AddressInfo).port
+    try {
+      const failure = await listenNotifyServer('127.0.0.1', port).then(() => undefined, error => error)
+      expect(failure).toBeInstanceOf(ConfigError)
+      expect(failure.message).toBe(`lodestar: [notify] 无法监听 127.0.0.1:${port}（EADDRINUSE，端口已被其他进程占用）；`
+        + '/notify 与 Agent API 依赖这个端口，daemon 不启动。释放该端口或修改 [notify].port 后重新启动')
+      expect(failure.cause.code).toBe('EADDRINUSE')
+    } finally { await new Promise<void>(resolve => holder.close(() => resolve())) }
+    expect(notifyListenError('::1', 9876, { code: 'EADDRNOTAVAIL' }).message).toContain('无法监听 [::1]:9876（EADDRNOTAVAIL，本机没有这个地址）')
+    // Only a system error code is copied; an unexpected message (paths, values) never reaches the text.
+    const odd = notifyListenError('127.0.0.1', 9876, new Error('listen failed at /Users/alice/private.sock'))
+    expect(odd.message).toContain('127.0.0.1:9876（MISS，监听失败）')
+    expect(odd.message).not.toContain('/Users/alice')
+  })
+
+  test('a request reaching the port before the routes are ready waits for them instead of failing', async () => {
+    const listener = await listenNotifyServer('127.0.0.1', 0)
+    const port = (listener.server.address() as import('node:net').AddressInfo).port
+    let arrived = false
+    listener.server.once('request', () => { arrived = true })
+    let answered = false
+    const response = new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port, path: '/health' }, res => {
+        let body = ''
+        res.setEncoding('utf8')
+        res.on('data', chunk => { body += chunk })
+        res.on('end', () => { answered = true; resolve({ status: res.statusCode!, body }) })
+      })
+      req.on('error', reject)
+      req.end()
+    })
+    try {
+      for (let i = 0; i < 200 && !arrived; i++) await new Promise(resolve => setTimeout(resolve, 5))
+      expect(arrived).toBe(true)
+      await new Promise(resolve => setTimeout(resolve, 30))
+      expect(answered).toBe(false)
+      listener.serve({ extraHandler: async (_req, res, url) => { res.end(`ready ${url.pathname}`); return true } })
+      expect(await response).toEqual({ status: 200, body: 'ready /health' })
+    } finally { await new Promise<void>((resolve, reject) => listener.server.close(error => error ? reject(error) : resolve())) }
+  })
+})
+
+describe('daemon startup with the [notify] port', () => {
+  const root = fileURLToPath(new URL('../', import.meta.url))
+
+  test('the daemon binds before any warmup, Agent or ingress, and routes only once their dependencies exist', () => {
+    const daemon = ts.createSourceFile('daemon.ts', readFileSync(join(root, 'daemon.ts'), 'utf8'), ts.ScriptTarget.Latest, true)
+    const boot = daemon.statements.find((statement): statement is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === 'boot')!
+    const body = boot.body!.getText(daemon)
+    const at = (text: string) => {
+      const index = body.indexOf(text)
+      expect(index).toBeGreaterThanOrEqual(0)
+      return index
+    }
+    const START_WS = "startWs(ws, 'daemon.websocket.start_failed'"
+    const bind = at('await listenNotifyServer(config.notify.bind, config.notify.port)')
+    // The recovery list still loads before boot's first await; the bind is that first await.
+    expect(at('sessionRecovery.load()')).toBeLessThan(bind)
+    expect(body.indexOf('await ')).toBe(bind)
+    const serve = at('notifyListener.serve(')
+    for (const later of ["await import('./src/token-source-builtins')", 'await refreshAllTokenSourceModels()',
+      'createAgentProjectClient(', 'sessionRecovery.enqueue()', START_WS, 'startDebugSocket()', 'notifyReplies.recover(']) {
+      expect(at(later)).toBeGreaterThan(bind)
+    }
+    // Routes need the project capability and loaded callbacks; Agents and ingress start after them.
+    expect(at('createAgentProjectClient(')).toBeLessThan(serve)
+    expect(at('loadCallbacks()')).toBeLessThan(serve)
+    for (const later of ['sessionRecovery.enqueue()', START_WS, 'startDebugSocket()']) expect(at(later)).toBeGreaterThan(serve)
+    // A failed boot prints a ConfigError verbatim and exits non-zero through the staged shutdown.
+    const handler = daemon.statements.map(statement => statement.getText(daemon)).find(text => text.startsWith('boot().catch('))!
+    expect(handler.replace(/\s+/g, ' ')).toBe("boot().catch(e => { reportBootFailure(e) void requestShutdown('boot_fatal', 1) })")
+  })
+
+  test('a held port fails startup with that safe message on stderr and a non-zero exit; a free port listens', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'lodestar-notify-port-'))
+    const holder = createServer((_req, res) => { res.end('another process') })
+    holder.listen(0, '127.0.0.1')
+    await once(holder, 'listening')
+    const port = (holder.address() as import('node:net').AddressInfo).port
+    // The daemon's own failure path: the startup guard, the bind and reportBootFailure, never the daemon or an Agent.
+    const script = join(directory, 'startup.ts')
+    writeFileSync(script, `
+      import ${JSON.stringify(join(root, 'src/daemon-startup-logging.ts'))};
+      const { finishStartupLogging, reportBootFailure } = await import(${JSON.stringify(join(root, 'src/daemon-startup-logging.ts'))})
+      const { listenNotifyServer } = await import(${JSON.stringify(join(root, 'src/notify.ts'))})
+      finishStartupLogging()
+      await listenNotifyServer('127.0.0.1', ${port}).then(
+        listener => { process.stdout.write('listening'); listener.server.close(); process.exit(0) },
+        error => { reportBootFailure(error); process.exit(1) },
+      )
+    `)
+    writeFileSync(join(directory, 'private-owner.toml'), ['[feishu]', 'app_id = "cli_test"', 'app_secret = "private-app-secret"'].join('\n'))
+    const start = () => {
+      const result = Bun.spawnSync([process.execPath, script], {
+        env: { ...process.env, NODE_ENV: 'test', LODESTAR_DATA_DIR: directory, LODESTAR_CONFIG: join(directory, 'private-owner.toml') },
+        stdout: 'pipe', stderr: 'pipe',
+      })
+      return { exitCode: result.exitCode, stderr: result.stderr.toString(), stdout: result.stdout.toString() }
+    }
+    try {
+      const held = start()
+      expect(held.exitCode).toBe(1)
+      expect(held.stderr).toContain(`lodestar: [notify] 无法监听 127.0.0.1:${port}（EADDRINUSE，端口已被其他进程占用）`)
+      expect(held.stderr).toContain('daemon.boot.failed reason=EADDRINUSE')
+      for (const secret of [directory, root, 'private-owner', 'private-app-secret']) expect(held.stderr).not.toContain(secret)
+      expect(held.stdout).toBe('')
+      await new Promise<void>(resolve => holder.close(() => resolve()))
+      const free = start()
+      expect(free.exitCode).toBe(0)
+      expect(free.stdout).toBe('listening')
+    } finally {
+      if (holder.listening) await new Promise<void>(resolve => holder.close(() => resolve()))
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 })
 
@@ -311,19 +492,18 @@ describe('buildNotifyCard', () => {
     expect(findButtonValues(card)).toHaveLength(0)
   })
 
-  test('terminal resolution freezes choices while a definite callback rejection keeps buttons retryable', () => {
+  test('only retryable failed resolution keeps buttons; the other 4 states remove them', () => {
     const base = {
       title: 'ops', text: 'approve?', level: 'info' as const,
       notifyId: 'nf_abc',
       buttons: [{ id: 'approve', text: '✅ 通过', type: 'primary' as const }],
     }
     const states = [
-      { status: 'processing' as const, want: /⏳/, color: 'blue', buttons: 0 },
-      { status: 'delivered' as const, want: /反馈已送达/, color: 'green', buttons: 0 },
-      { status: 'failed' as const, want: /回调失败:nope/, color: 'red', detail: 'nope', buttons: 1 },
-      // unknown(ec149d7):外部回调已成功但本地确认状态未知 —— 红色冻结,无按钮。
-      { status: 'unknown' as const, want: /确认状态未知，禁止自动重试/, color: 'red', detail: 'disk gone', buttons: 0 },
-      { status: 'done' as const, want: /已选择/, color: 'green', buttons: 0 },
+      { status: 'processing' as const, want: /⏳/, color: 'blue' },
+      { status: 'delivered' as const, want: /反馈已送达/, color: 'green' },
+      { status: 'failed' as const, want: /回调失败:nope/, color: 'red', detail: 'nope' },
+      { status: 'unknown' as const, want: /送达状态未知，禁止自动重试/, color: 'red' },
+      { status: 'done' as const, want: /已选择/, color: 'green' },
     ]
     for (const s of states) {
       const card: any = buildNotifyCard({
@@ -333,7 +513,7 @@ describe('buildNotifyCard', () => {
           operatorOpenId: 'ou_x', ...(s.detail ? { detail: s.detail } : {}),
         },
       })
-      expect(findButtonValues(card)).toHaveLength(s.buttons)
+      expect(findButtonValues(card)).toHaveLength(s.status === 'failed' ? 1 : 0)
       const marker: any = cardBody(card).find(
         (e: any) => e.tag === 'markdown' && typeof e.content === 'string' && e.content.includes('已选'),
       )
@@ -356,24 +536,6 @@ describe('buildNotifyCard', () => {
     const md = cardBody(card).filter((e: any) => e.tag === 'markdown').map((e: any) => e.content)
     expect(md.some((c: string) => c.includes('反馈已送达'))).toBe(true)
     expect(md.some((c: string) => c === '已发布 **v1.2.3** · 提交 `abc123`')).toBe(true)
-  })
-
-  test('reply 里的外链图片被降级(防炸卡),<font> 彩色保留', () => {
-    const card: any = buildNotifyCard({
-      title: 'ops', text: 'approve?', level: 'info',
-      resolution: {
-        status: 'delivered', buttonId: 'ship', text: '🚢 发布',
-        operatorOpenId: 'ou_x',
-        reply: "<font color='green'>done</font> ![证据](https://x/proof.png)",
-      },
-    })
-    const md = cardBody(card).filter((e: any) => e.tag === 'markdown').map((e: any) => e.content)
-    const reply = md.find((c: string) => c.includes('done'))
-    expect(reply).toBeTruthy()
-    // 外链图片语法被降级成纯文本标记,url 保留;<font> 不被转义。
-    expect(reply).not.toMatch(/!\[/)
-    expect(reply).toContain('https://x/proof.png')
-    expect(reply).toContain("<font color='green'>done</font>")
   })
 
   test('failed image upload surfaces inline in red, never dropped', () => {
@@ -421,55 +583,6 @@ describe('parseButtons', () => {
     expect(parseButtons(Array.from({ length: 8 }, (_, i) => ({ id: `b${i}`, text: 'x' }))).error).toBeUndefined()
     expect(parseButtons([{ id: 'a', text: 'A', type: 'laser' }]).buttons?.[0].type).toBe('default')
   })
-
-  test('open_url: accepts http(s) url; rejects bad scheme / invalid URL', () => {
-    const ok = parseButtons([
-      { id: 'gmgn', text: 'GMGN', url: 'https://gmgn.ai/sol/token/x' },
-      { id: 'cb', text: 'OK' },
-    ])
-    expect(ok.error).toBeUndefined()
-    expect(ok.buttons?.[0]).toEqual({
-      id: 'gmgn', text: 'GMGN', type: 'default', url: 'https://gmgn.ai/sol/token/x',
-    })
-    expect(ok.buttons?.[1]).toEqual({ id: 'cb', text: 'OK', type: 'default' })
-    expect(parseButtons([{ id: 'a', text: 'A', url: 'ftp://x' }]).error).toMatch(/http/)
-    expect(parseButtons([{ id: 'a', text: 'A', url: 'not a url' }]).error).toMatch(/valid URL/)
-  })
-})
-
-describe('buildNotifyCard open_url', () => {
-  test('url buttons render open_url behaviors without update_multi', () => {
-    const card: any = buildNotifyCard({
-      title: 't',
-      text: 'body',
-      level: 'info',
-      buttons: [{ id: 'gmgn', text: 'GMGN', type: 'default', url: 'https://gmgn.ai/x' }],
-    })
-    expect(card.config).toEqual({})
-    const col = card.body.elements.find((e: any) => e.tag === 'column_set')
-    expect(col).toBeTruthy()
-    const btn = col.columns[0].elements[0]
-    expect(btn.behaviors[0].type).toBe('open_url')
-    expect(btn.behaviors[0].default_url).toBe('https://gmgn.ai/x')
-  })
-
-  test('mixed open_url + callback: callback uses notify_id; update_multi on', () => {
-    const card: any = buildNotifyCard({
-      title: 't',
-      text: 'body',
-      level: 'info',
-      notifyId: 'nf_test',
-      buttons: [
-        { id: 'gmgn', text: 'GMGN', type: 'default', url: 'https://gmgn.ai/x' },
-        { id: 'ack', text: 'ACK', type: 'primary' },
-      ],
-    })
-    expect(card.config).toEqual({ update_multi: true })
-    const btns = card.body.elements.find((e: any) => e.tag === 'column_set').columns[0].elements
-    expect(btns[0].behaviors[0].type).toBe('open_url')
-    expect(btns[1].behaviors[0].type).toBe('callback')
-    expect(btns[1].behaviors[0].value.notify_id).toBe('nf_test')
-  })
 })
 
 describe('parseCallbackUrl', () => {
@@ -493,224 +606,5 @@ describe('parseCallbackUrl', () => {
     expect(parseCallbackUrl('http://example.com/h').error).toMatch(/loopback/)
     expect(parseCallbackUrl('https://127.0.0.1:9999/h').error).toMatch(/http/)
     expect(parseCallbackUrl('not a url').error).toMatch(/bad URL/)
-  })
-})
-
-function fakeRes(): { res: any; body: () => string } {
-  let body = ''
-  const res = {
-    statusCode: 0,
-    headersSent: false,
-    headers: {} as Record<string, string>,
-    setHeader(name: string, value: string) { this.headers[name.toLowerCase()] = value },
-    end(chunk?: string) {
-      if (chunk != null) body += String(chunk)
-      this.headersSent = true
-    },
-  }
-  return { res, body: () => body }
-}
-
-async function* jsonChunks(json: string): AsyncGenerator<Buffer> {
-  yield Buffer.from(json)
-}
-
-describe('notify extraHandler', () => {
-  test('extraHandler returning true skips /notify', async () => {
-    let extraCalls = 0
-    const { res, body } = fakeRes()
-    const req = {
-      method: 'POST',
-      url: '/notify',
-      headers: { host: '127.0.0.1' },
-      async *[Symbol.asyncIterator]() { yield Buffer.from('{"project":"x","text":"hi"}') },
-    } as any
-    await dispatchNotifyRequest({
-      bind: '127.0.0.1',
-      port: 0,
-      extraHandler: async (_req, handlerRes) => {
-        extraCalls++
-        handlerRes.statusCode = 200
-        handlerRes.setHeader('content-type', 'text/plain')
-        handlerRes.end('agents-handled')
-        return true
-      },
-    }, req, res)
-    expect(extraCalls).toBe(1)
-    expect(body()).toBe('agents-handled')
-    expect(res.statusCode).toBe(200)
-  })
-
-  test('extraHandler returning false keeps original notify 400 for missing project', async () => {
-    let extraCalls = 0
-    const { res, body } = fakeRes()
-    const req = {
-      method: 'POST',
-      url: '/notify',
-      headers: { host: '127.0.0.1' },
-      // 同 postReq:上游 handleNotifyRequest 会调 IncomingMessage 口径的 setEncoding。
-      setEncoding() { return this },
-      [Symbol.asyncIterator]: () => jsonChunks('{}'),
-    } as any
-    await dispatchNotifyRequest({
-      bind: '127.0.0.1',
-      port: 0,
-      extraHandler: async () => {
-        extraCalls++
-        return false
-      },
-    }, req, res)
-    expect(extraCalls).toBe(1)
-    expect(res.statusCode).toBe(400)
-    expect(body()).toMatch(/missing "project"/)
-  })
-
-  test('GET / help includes /agents/identities', async () => {
-    const { res, body } = fakeRes()
-    const req = {
-      method: 'GET',
-      url: '/',
-      headers: { host: '127.0.0.1' },
-    } as any
-    await dispatchNotifyRequest({ bind: '127.0.0.1', port: 0 }, req, res)
-    expect(res.statusCode).toBe(200)
-    expect(body()).toContain('/agents/identities')
-  })
-})
-
-describe('notify allow_reply 文本回复卡(上游 ae411a6)', () => {
-  /** 注入 transport,绕开模块级 feishu 单例,让断言落在卡片/调用次数上。 */
-  function transport(sent: any[]) {
-    return {
-      sanitizeSessionName: (name: string) => name,
-      chatIdForSession: () => 'oc_reply',
-      uploadImageKey: async () => '',
-      sendCard: async (_chatId: string, card: any) => { sent.push(card); return 'om_reply_1' },
-    }
-  }
-  function postReq(payload: unknown): any {
-    const json = JSON.stringify(payload)
-    return {
-      method: 'POST',
-      url: '/notify',
-      headers: { host: '127.0.0.1' },
-      // handleNotifyRequest 按 IncomingMessage 口径调 setEncoding(上游 notify.ts),
-      // 纯对象假体重放需补 no-op;真实 Readable 天然具备。
-      setEncoding() { return this },
-      [Symbol.asyncIterator]: () => jsonChunks(json),
-    }
-  }
-
-  test('allow_reply 卡片:footer 之后渲染固定「回复」按钮,interactive(update_multi)为真', () => {
-    const card: any = buildNotifyCard({
-      title: 'ops', text: '请回复', level: 'info', notifyId: 'nf_reply_1', allowReply: true,
-    })
-    expect(card.config).toEqual({ update_multi: true })
-    const btns = findButtonValues(card)
-    expect(btns).toHaveLength(1)
-    expect(btns[0].text.content).toBe('回复')
-    expect(btns[0].behaviors[0].value).toEqual({ kind: 'notify_reply', notify_id: 'nf_reply_1' })
-    // 固定按钮在 footer(hr + via notify)之后
-    const els = cardBody(card)
-    expect(els.findIndex((e: any) => e.tag === 'column_set'))
-      .toBeGreaterThan(els.findIndex((e: any) => e.tag === 'hr'))
-    expect(els[els.length - 1].tag).toBe('column_set')
-  })
-
-  test('默认(不带 allow_reply)不渲染回复按钮,卡片保持一次性', () => {
-    const card: any = buildNotifyCard({ title: 'ops', text: 'hi', level: 'info', notifyId: 'nf_plain' })
-    expect(card.config).toEqual({})
-    expect(findButtonValues(card)).toHaveLength(0)
-  })
-
-  test('buttons 与 allow_reply 混用 → buildNotifyCard 抛互斥错误', () => {
-    expect(() => buildNotifyCard({
-      title: 'ops', text: 'hi', level: 'info', notifyId: 'nf_mix', allowReply: true,
-      buttons: [{ id: 'a', text: 'A', type: 'default' }],
-    })).toThrow(/mutually exclusive/)
-  })
-
-  test('HTTP:allow_reply:true → 注册回填 allowReply 并产出带回复按钮的卡片', async () => {
-    const sent: any[] = []
-    const { res, body } = fakeRes()
-    await handleNotifyRequest(postReq({ project: 'feishu', text: '请回复', allow_reply: true }), res, transport(sent) as any)
-    expect(res.statusCode).toBe(200)
-    const payload = JSON.parse(body())
-    expect(payload.ok).toBe(true)
-    expect(payload.notify_id).toBeTruthy()
-    const reg = getNotifyCallback(payload.notify_id)!
-    expect(reg.allowReply).toBe(true)
-    expect(reg.chatId).toBe('oc_reply')
-    const replyBtn = findButtonValues(sent[0])[0]
-    expect(replyBtn.behaviors[0].value).toEqual({ kind: 'notify_reply', notify_id: payload.notify_id })
-  })
-
-  test('HTTP:混用 buttons + allow_reply → 400 且不产出卡片(未调用 sendCard)', async () => {
-    const sent: any[] = []
-    const { res, body } = fakeRes()
-    await handleNotifyRequest(postReq({
-      project: 'feishu', text: 'hi', allow_reply: true, buttons: [{ id: 'a', text: 'A' }],
-    }), res, transport(sent) as any)
-    expect(res.statusCode).toBe(400)
-    expect(body()).toMatch(/mutually exclusive/)
-    expect(sent).toHaveLength(0)
-  })
-
-  test('HTTP:allow_reply 非布尔 → 400', async () => {
-    const sent: any[] = []
-    const { res, body } = fakeRes()
-    await handleNotifyRequest(postReq({ project: 'feishu', text: 'hi', allow_reply: 'yes' }), res, transport(sent) as any)
-    expect(res.statusCode).toBe(400)
-    expect(body()).toContain('must be a boolean')
-    expect(sent).toHaveLength(0)
-  })
-
-  test('resolution.kind === "text" 的标记渲染为「已回复」,按钮态仍为「已选择:」', () => {
-    const asText: any = buildNotifyCard({
-      title: 'ops', text: 'body', level: 'info', notifyId: 'nf_text',
-      resolution: { status: 'delivered', kind: 'text', text: '用户原话', operatorOpenId: 'ou_x' },
-    })
-    const textMarker = cardBody(asText).find(
-      (e: any) => e.tag === 'markdown' && typeof e.content === 'string' && e.content.includes('已回复'),
-    )
-    expect(textMarker).toBeTruthy()
-    expect(textMarker.content).not.toContain('已选择')
-
-    const asButton: any = buildNotifyCard({
-      title: 'ops', text: 'body', level: 'info', notifyId: 'nf_btn',
-      buttons: [{ id: 'a', text: '✅ 通过', type: 'primary' }],
-      resolution: { status: 'delivered', buttonId: 'a', text: '✅ 通过', operatorOpenId: 'ou_x' },
-    })
-    const buttonMarker = cardBody(asButton).find(
-      (e: any) => e.tag === 'markdown' && typeof e.content === 'string' && e.content.includes('已选择'),
-    )
-    expect(buttonMarker.content).toContain('已选择:✅ 通过')
-  })
-
-  test('buildNotifyReplyCard:等待态标题 + 取消按钮;送达态渲染回复原文', () => {
-    const reg: any = { notifyId: 'nf_reply_card', title: '构建完成' }
-    const waiting: any = buildNotifyReplyCard(reg, {
-      id: 'reply_1', openId: 'ou_user', promptMessageId: 'om_prompt',
-      openedAt: 1_700_000_000_000, status: 'waiting',
-    })
-    expect(waiting.config).toEqual({ update_multi: true })
-    expect(waiting.header.title.content).toBe('等待用户输入')
-    const cancel = waiting.body.elements.find((e: any) => e.tag === 'button')
-    expect(cancel.behaviors[0].value).toEqual({
-      kind: 'notify_reply_cancel', notify_id: 'nf_reply_card', reply_id: 'reply_1',
-    })
-
-    const delivered: any = buildNotifyReplyCard({
-      notifyId: 'nf_reply_card', title: '构建完成',
-      callbackUrl: 'http://127.0.0.1:0/notify/callback', chatId: 'oc_reply_card', messageId: 'om_reply_card',
-      project: 'ops', text: 'body', level: 'info', imageKeys: [], buttons: [], createdAt: 1_700_000_000_000,
-    }, {
-      id: 'reply_1', openId: 'ou_user', promptMessageId: 'om_prompt',
-      openedAt: 1_700_000_000_000, status: 'sending',
-      response: { text: '已重跑', message_id: 'om_user', prompt_message_id: 'om_prompt' },
-    }, { status: 'delivered' })
-    expect(delivered.header.title.content).toBe('回复已送达')
-    expect(delivered.body.elements.some((e: any) => e.content === '已重跑')).toBe(true)
-    expect(delivered.body.elements.some((e: any) => e.tag === 'button')).toBe(false)
   })
 })

@@ -1,16 +1,13 @@
 /** Text replies to local notifications. Called through the daemon's shared
- * per-chat actor, so prompt creation and incoming messages retain FIFO order.
- *
- * 上游 ae411a6 摘录。全部副作用(sendCard/updateCard/sendText/dispatch)与
- * `onWaitingChanged` 由调用方注入 —— 本文件不 import 任何运行时单例
- * (daemon / feishu / session),因此可在单测里端到端驱动。 */
+ * per-chat actor, so prompt creation and incoming messages retain FIFO order. */
 import { randomUUID } from 'node:crypto'
 import {
-  get, pendingRepliesForChat, hasReplyMessage, setReplyState, markResolved, markUnknown,
+  get, findPendingReply, pendingRepliesForChat, hasReplyMessage, setReplyState, markResolved, markUnknown,
   recordCallbackSuccess, markUnknownRecovered, markRestartRecovered, isDispatching, setDispatching, clearDispatching,
   type NotifyRegistration, type NotifyReplyState, type NotifyTextResponse, type DispatchResult,
 } from './notify-callbacks'
 import { buildNotifyCardFromReg, buildNotifyReplyCard, type NotifyResolution } from './notify'
+import { formatFeishuError, redactMemberIds } from './feishu-errors'
 
 interface ReplyActionResult {
   ok: boolean
@@ -28,48 +25,35 @@ export interface NotifyReplyMessage {
 }
 
 export function createNotifyReplyRuntime(deps: {
-  sendCard(chatId: string, card: object): Promise<string | null>
+  sendCard(chatId: string, card: object, onFailure?: (error: unknown) => void): Promise<string | null>
   updateCard(messageId: string, card: object): Promise<void>
-  sendText(chatId: string, text: string): Promise<string | null>
+  sendText(chatId: string, text: string, onFailure?: (error: unknown) => void): Promise<string | null>
   dispatch(reg: NotifyRegistration, response: NotifyTextResponse, openId: string): Promise<DispatchResult>
   onWaitingChanged(chatId: string): void
   logError(event: string, error: unknown): void
 }) {
   const detailOf = (error: unknown) => error instanceof Error ? error.message : String(error)
-  const unavailable = (
-    reg: NotifyRegistration | undefined,
-    chatId: string,
-    openId: string,
-    version?: number,
-  ): string | null => {
+  const unavailable = (reg: NotifyRegistration | undefined, chatId: string, openId: string): string | null => {
     if (!reg) return '通知已过期或已移除'
     if (!openId) return '无法识别回复人，操作未执行'
     if (chatId && chatId !== reg.chatId) return '通知不属于当前群，操作未执行'
-    if (reg.requestId && (version !== reg.appliedVersion || reg.appliedVersion !== reg.desiredVersion
-      || reg.transportState !== 'applied')) return '通知版本已过期或尚未送达，操作未执行'
     if (!reg.allowReply) return '此通知未开启文字回复'
-    if (reg.unknownAt) return `回复送达状态未知，禁止自动重试：${reg.unknownReason}`
+    if (reg.unknownAt) return `回复送达状态未知，禁止自动重试：${redactMemberIds(reg.unknownReason ?? 'MISS')}`
     if (reg.resolvedAt) return '此通知已处理'
     if (isDispatching(reg.notifyId)) return '通知正在处理中'
     return null
   }
-  // A failed error notice must not make an already consumed reply execute twice.
-  /** Returns whether the notice reached the chat; callers decide if that is fatal.
-   * 错误通道本身绝不抛出（02-REVIEW WR-01）：提示发不出去不等于业务消费失败。 */
-  const report = async (chatId: string, message: string): Promise<boolean> => {
+  const report = async (chatId: string, message: string) => {
     deps.logError('notify.reply.presentation_failed', new Error(message))
-    try {
-      if (await deps.sendText(chatId, `❌ ${message}`)) return true
-      deps.logError('notify.reply.error_notice_failed', new Error('error notice not delivered'))
-      return false
-    } catch (error) {
-      deps.logError('notify.reply.error_notice_failed', error)
-      return false
+    let failure: unknown
+    // 群内提示可能引用飞书拒绝原文（卡片更新失败、回复未送达原因），去掉其中回显的成员 ID。
+    if (!await deps.sendText(chatId, `❌ ${redactMemberIds(message)}`, error => { failure = error })) {
+      throw new Error(`通知回复错误提示发送失败: ${formatFeishuError(failure)}；原错误：${message}`)
     }
   }
-  const update = async (reg: NotifyRegistration, messageId: string, card: object, context: string): Promise<boolean> => {
-    try { await deps.updateCard(messageId, card); return true }
-    catch (error) { return await report(reg.chatId, `${context}，卡片更新失败：${detailOf(error)}`) }
+  const update = async (reg: NotifyRegistration, messageId: string, card: object, context: string) => {
+    try { await deps.updateCard(messageId, card) }
+    catch (error) { await report(reg.chatId, `${context}，卡片更新失败：${formatFeishuError(error)}`) }
   }
 
   return {
@@ -86,12 +70,10 @@ export function createNotifyReplyRuntime(deps: {
       if (reg.dispatchState && reg.unknownAt) {
         const state = reg.dispatchState
         const button = reg.buttons.find(button => button.id === state.buttonId)
-        const shown = await update(reg, reg.messageId, buildNotifyCardFromReg(reg, {
+        await update(reg, reg.messageId, buildNotifyCardFromReg(reg, {
           status: 'unknown', buttonId: state.buttonId, text: button?.text ?? state.buttonId,
           operatorOpenId: '', detail: reg.unknownReason,
         }), '按钮回调送达状态未知')
-        // 没能让用户看到状态就保留记录，下次启动再试一次（只重试一次）。
-        if (!shown) throw new Error('通知状态卡未能展示，保留记录等待下次启动重试')
         markUnknownRecovered(reg.notifyId)
         return
       }
@@ -101,17 +83,16 @@ export function createNotifyReplyRuntime(deps: {
         kind: 'text', status: 'unknown', text: state.response?.text ?? '',
         operatorOpenId: state.openId ?? '', detail: reg.unknownReason,
       }
-      const promptShown = await update(reg, state.promptMessageId, buildNotifyReplyCard(reg, state, resolution), '回复送达状态未知')
-      const cardShown = await update(reg, reg.messageId, buildNotifyCardFromReg(reg, resolution), '回复送达状态未知')
+      await update(reg, state.promptMessageId, buildNotifyReplyCard(reg, state, resolution), '回复送达状态未知')
+      await update(reg, reg.messageId, buildNotifyCardFromReg(reg, resolution), '回复送达状态未知')
       // Only after the card update (or its failure notice) reached the chat;
-      // a failed presentation leaves the record for the next boot.
-      if (!promptShown || !cardShown) throw new Error('通知状态卡未能展示，保留记录等待下次启动重试')
+      // a thrown presentation error leaves the record for the next boot.
       markUnknownRecovered(reg.notifyId)
     },
 
-    async open(notifyId: string, chatId: string, openId: string, version?: number): Promise<ReplyActionResult> {
+    async open(notifyId: string, chatId: string, openId: string): Promise<ReplyActionResult> {
       const reg = get(notifyId)
-      const error = unavailable(reg, chatId, openId, version)
+      const error = unavailable(reg, chatId, openId)
       if (error || !reg) return { ok: false, message: error! }
       if (reg.replyState?.status === 'waiting' || reg.replyState?.status === 'sending') {
         return { ok: false, message: '此通知正在等待回复，请先在群里输入或由回复人取消' }
@@ -127,23 +108,16 @@ export function createNotifyReplyRuntime(deps: {
         // opening the new prompt fails.
         for (const previous of previousReplies) {
           const cancelled: NotifyReplyState = { ...previous.replyState!, status: 'cancelled', cancelReason: 'switched' }
-          // 逐条 best-effort:单条取消失败(落盘/更新异常)不得中断整轮切换,更不得
-          // 把 open() 掀翻 —— 否则会留下"部分 cancelled、部分 waiting"且无新提示卡
-          // 的半取消状态,用户只能看到一条错误回执(02-REVIEW WR-01)。
-          try {
-            setReplyState(previous.notifyId, cancelled)
-            await update(previous, cancelled.promptMessageId, buildNotifyReplyCard(previous, cancelled), '已放弃上一条回复并切换通知')
-          } catch (error) {
-            deps.logError('notify.reply.cancel_failed', error)
-          }
+          setReplyState(previous.notifyId, cancelled)
+          await update(previous, cancelled.promptMessageId, buildNotifyReplyCard(previous, cancelled), '已放弃上一条回复并切换通知')
         }
         const state: NotifyReplyState = {
           id: randomUUID(), openId,
           promptMessageId: '', openedAt: Date.now(), status: 'waiting',
-          ...(reg.requestId ? { version: reg.appliedVersion } : {}),
         }
-        const messageId = await deps.sendCard(reg.chatId, buildNotifyReplyCard(reg, state))
-        if (!messageId) return { ok: false, message: '等待输入卡片发送失败，未开始接收回复，请重新点击「回复」' }
+        let failure: unknown
+        const messageId = await deps.sendCard(reg.chatId, buildNotifyReplyCard(reg, state), error => { failure = error })
+        if (!messageId) return { ok: false, message: `等待输入卡片发送失败，未开始接收回复，请重新点击「回复」\n${redactMemberIds(formatFeishuError(failure))}` }
         state.promptMessageId = messageId
         try { setReplyState(notifyId, state) }
         catch (error) {
@@ -158,22 +132,15 @@ export function createNotifyReplyRuntime(deps: {
       }
     },
 
-    async cancel(
-      notifyId: string,
-      replyId: string,
-      chatId: string,
-      openId: string,
-      version?: number,
-    ): Promise<ReplyActionResult> {
+    async cancel(notifyId: string, replyId: string, chatId: string, openId: string): Promise<ReplyActionResult> {
       const reg = get(notifyId)
-      const error = unavailable(reg, chatId, openId, version)
+      const error = unavailable(reg, chatId, openId)
       if (error || !reg) return { ok: false, message: error! }
       const state = reg.replyState
       if (!state || state.id !== replyId || state.status !== 'waiting') {
         return { ok: false, message: '此回复已结束或正在发送，无法取消' }
       }
       if (state.openId !== openId) return { ok: false, message: '仅点击「回复」的人可以取消' }
-      if (reg.requestId && state.version !== version) return { ok: false, message: '回复版本已过期，无法取消' }
       const cancelled = { ...state, status: 'cancelled' as const }
       setReplyState(notifyId, cancelled)
       deps.onWaitingChanged(reg.chatId)
@@ -187,15 +154,10 @@ export function createNotifyReplyRuntime(deps: {
       // Durable dedupe: a replay must neither POST twice nor become an Agent
       // prompt after the reply stopped waiting (including after a restart).
       if (hasReplyMessage(chatId, messageId)) return true
-      // 本地上游等价物:上游 `findPendingReply(chatId, openId)` 是
-      // `pendingRepliesForChat(chatId).find(rec => rec.replyState?.openId === openId)`。
-      // 本地 findPendingReply 保持 boolean 签名(D-01),这里直接取注册记录。
-      const reg = pendingRepliesForChat(chatId).find(rec => rec.replyState?.openId === openId)
+      const reg = findPendingReply(chatId, openId)
       if (!reg?.replyState) return false
       const state = reg.replyState
       if (createTime > 0 && createTime < state.openedAt) return false
-      if (reg.requestId && (state.version !== reg.appliedVersion
-        || reg.appliedVersion !== reg.desiredVersion || reg.transportState !== 'applied')) return false
       // The user's latest reply-button selection owns this input even when
       // Feishu attaches an older quoted message or a later Agent question.
       if (state.status !== 'waiting' || isDispatching(reg.notifyId)) {
@@ -216,7 +178,8 @@ export function createNotifyReplyRuntime(deps: {
         try {
           // Do not POST until both the durable input and its visible receipt
           // exist. A presentation failure here is still safely retryable.
-          await deps.updateCard(state.promptMessageId, buildNotifyReplyCard(reg, sending))
+          try { await deps.updateCard(state.promptMessageId, buildNotifyReplyCard(reg, sending)) }
+          catch (error) { throw new Error(formatFeishuError(error)) }
           if (reg.callbackUrl) result = await deps.dispatch(reg, response, openId)
           else {
             markResolved(reg.notifyId, undefined, openId)
@@ -231,7 +194,6 @@ export function createNotifyReplyRuntime(deps: {
           const recorded = reg.callbackUrl
             ? recordCallbackSuccess(reg.notifyId, undefined, openId)
             : { state: 'complete' as const }
-          if (recorded.state === 'unknown') deps.logError('notify.reply.unknown', new Error(recorded.detail))
           resolution = {
             kind: 'text', text, operatorOpenId: openId,
             status: recorded.state === 'unknown' ? 'unknown' : reg.callbackUrl ? 'delivered' : 'done',

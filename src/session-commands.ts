@@ -228,6 +228,8 @@ export async function runCommand(
     await feishu.sendText(s.chatId, `⏳ agy 任务正在执行；请等待完成，或发送 stop 打断后再执行 ${command}。`)
     return true
   }
+  // 会话控制命令放弃补录模型的等待态（md 在 showModelPanel 里放弃）：之后的普通消息不会再被当成模型名。
+  if (command === 'stop' || command === 'kill' || command === 'restart' || command === 'clear') s.abandonModelCustomPrompt()
   switch (command) {
     case 'model':
       await s.showModelPanel()
@@ -342,10 +344,13 @@ export async function runCommand(
       // 卡片还没落地（openTurnCard 在途、currentTurn 为空）时 stop 同样打断这一轮：
       // 开卡方落地后以「🛑 打断」收尾、不再提交输入。
       const stoppedOpening = s.stopOpeningTurn()
-      if (!stoppedOpening && !s.currentTurn && s.pendingUserMessageCount === 0 && s.pendingMidTurnMsgs.length === 0) {
-        if (cancelledFiles) {
+      // 开卡失败后无卡续写的恢复轮/⏰ 轮同样是正在执行的 turn：打断它，排在它后面的消息一并取消。
+      const stoppedCardless = !stoppedOpening && s.stopCardlessTurn()
+      const sdkQueued = s.pendingUserMessageCount > 0
+      if (!stoppedOpening && !stoppedCardless && !s.currentTurn && !sdkQueued && s.pendingMidTurnMsgs.length === 0) {        if (cancelledFiles) {
           await s.closeTurnCard('🛑 已取消未完成的文件上传')
-          await feishu.sendText(s.chatId, '🛑 已取消未完成的文件上传，已上传文件保留')
+          // 聊天附件收尾时已经说过（附没发出的文件名）就不再重复；只有云空间文件时由这里说。
+          await s.announceFileCancellation()
           return true
         }
         const statusCard = await s.openStatusCard('stop', '⚪ 当前没有正在执行的 turn', 'grey')
@@ -387,7 +392,13 @@ export async function runCommand(
         s.pendingReactionIds = new Map()
         s.currentBatchReactionIds = new Map()
       }
-      // Tag the imminent SDK `result` so the result handler does not
+      // 开卡窗口里的这一轮交给开卡方收尾，卡片落地即显示「🛑 打断」，与正常打断一致。
+      if (stoppedOpening && !sdkQueued) return true
+      // 无卡续写的这一轮已由 stopCardlessTurn 打断；没有卡可写「🛑 打断」，改发一条文字。
+      if (stoppedCardless && !sdkQueued) {
+        await feishu.sendText(s.chatId, '🛑 已打断（这一轮未能建卡，它的输出不再推送）')
+        return true
+      }      // Tag the imminent SDK `result` so the result handler does not
       // repaint the footer after this stop path already closed the card.
       // Must be set BEFORE the interrupt — the result can land next tick.
       s.userInterrupted = true

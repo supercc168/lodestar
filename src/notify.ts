@@ -18,23 +18,18 @@
  *       "images":  ["/abs/a.png", ...],        // optional, uploaded + embedded
  *       "buttons": [                           // optional, one full-width row each
  *         {"id":"approve","text":"✅ 通过","type":"primary"},
- *         {"id":"gmgn","text":"GMGN","url":"https://gmgn.ai/..."}  // open_url
+ *         {"id":"reject", "text":"❌ 拒绝","type":"danger"}
  *       ],
- *       "callback": "http://127.0.0.1:9999/hook"  // optional loopback URL (push; callback buttons only)
- *       "request_id": "hub:instance:card",         // optional durable idempotency key
- *       "version": 1                                // optional with request_id; default 1
+ *       "callback": "http://127.0.0.1:9999/hook"  // optional loopback URL (push)
  *     }
  *   For a text-reply card, omit buttons and set "allow_reply": true.
  *   For a plain notification, omit both. All three types support text/images.
- *   → 200 { ok: true, message_id, notify_id? }
+ *   → 200 { ok: true, message_id, notify_id?, image_errors? }
+ *         image_errors=[{index,src,error}] lists images that failed to upload
+ *         (the card shows them in red); the card itself was sent
  *   → 400 bad/empty json or missing/invalid field
  *   → 404 project not bound to any Feishu group
  *   → 502 feishu sendCard failed (network / API rejection)
- *
- *   PUT /notify/<notify_id>
- *     body={project,version,...complete supported card fields}
- *     → patches the original message; never sends a replacement
- *     → 200 applied/current, 202 durable unknown, 409 identity/version conflict
  *
  *   GET /notify/result/<notify_id>
  *     → 200 {notify_id,project,message_id,resolved,button?,resolved_at?}
@@ -61,25 +56,18 @@
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { log, logError } from './log'
-import { isLoopback } from './network-proxy'
+import { ConfigError } from './config-error'
+import { isLoopback, isLoopbackHost } from './network-proxy'
 import * as feishu from './feishu'
 import { formatFeishuError, redactMemberIds } from './feishu-errors'
 import { FeishuRequestError } from './feishu-retry'
-import { redactFeishuDiagnostic } from './agent-visible-text'
+import { agentVisibleText, redactFeishuDiagnostic } from './agent-visible-text'
 import { downgradeExternalImagesForCardKit, sanitizeMarkdownForCardKit } from './cards/elements'
 import {
   buildNotifyResult,
-  canonicalNotifyHash,
-  canonicalNotifyRequestHash,
   get as getCallback,
-  getByRequestId,
-  isDispatching,
-  mutateRegistration,
-  NOTIFY_CREATE_RETRY_WINDOW_MS,
   register as registerCallback,
-  withNotifyLock,
   type NotifyButton,
-  type NotifyDesiredBody,
   type NotifyRegistration,
   type NotifyReplyState,
 } from './notify-callbacks'
@@ -98,21 +86,11 @@ const BUTTON_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
 const BUTTON_TEXT_MAX = 64
 const MIXED_INTERACTION_ERROR = '"buttons" and "allow_reply":true are mutually exclusive; choose button selection or text reply'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
-const REQUEST_ID_MAX = 200
-const VERSIONED_FIELDS = new Set([
-  'request_id', 'version', 'project', 'text', 'title', 'level', 'images', 'buttons', 'allow_reply', 'callback',
-])
 
 export interface ParsedButton {
   id: string
   text: string
   type: ButtonType
-  /**
-   * Optional https? URL. When set, the button uses Feishu `open_url`
-   * behavior (native browser open) instead of a notify callback.
-   * Pure open_url cards do not need `callback` / notify registration.
-   */
-  url?: string
 }
 
 /** Value payload baked into every notify button — routes the click back
@@ -121,8 +99,6 @@ interface NotifyActionValue {
   kind: 'notify_callback'
   notify_id: string
   button_id: string
-  version?: number
-  project?: string
 }
 
 /** Post-click card state. The card transitions through these as a click
@@ -130,8 +106,8 @@ interface NotifyActionValue {
  *   - `processing` (push mode only): click received, push in flight
  *   - `delivered`: push acked 2xx → final success marker
  *   - `failed`: push rejected/timeout → inline failure reason
- *   - `unknown`: external callback succeeded but durable local confirmation
- *                failed — freeze and forbid automatic retry
+ *   - `unknown`: interrupted dispatch or failed durable local confirmation
+ *                leaves delivery uncertain — freeze and forbid automatic retry
  *   - `done`: pull / display-only mode — no push, freeze on the verdict
  * `operatorOpenId` is carried in the callback payload for the caller's
  * audit; the card itself shows only the choice + status. */
@@ -165,9 +141,6 @@ export function buildNotifyCard(opts: {
   /** Text-reply mode. Mutually exclusive with nonempty buttons. */
   allowReply?: boolean
   notifyId?: string
-  project?: string
-  /** Durable transport view. Included in callback values for new-mode cards. */
-  version?: number
   /** Post-click status marker — replaces the button row. See
    * {@link NotifyResolutionStatus} for the transitions. */
   resolution?: NotifyResolution
@@ -179,10 +152,7 @@ export function buildNotifyCard(opts: {
   const emoji = opts.level === 'error' ? '❌'
     : opts.level === 'warn' ? '⚠️'
     : '🔔'
-  const hasButtons = !!(opts.buttons?.length)
-  // Callback buttons need notifyId; pure open_url buttons do not.
-  const hasCallbackButtons = !!(opts.buttons?.some((b) => !b.url) && opts.notifyId)
-  const interactive = hasButtons || (!!opts.allowReply && !!opts.notifyId)
+  const interactive = !!((opts.buttons?.length || opts.allowReply) && opts.notifyId)
   const d = new Date()
   const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
   const elements: object[] = []
@@ -194,9 +164,11 @@ export function buildNotifyCard(opts: {
       // No silent fallback: surface the failed upload inline so the caller
       // knows which local image never made it onto the card.
       const detail = img.error ? `\n${sanitizeMarkdownForCardKit(img.error)}` : ''
-      elements.push({ tag: 'markdown', content: `<font color='red'>📷 图片上传失败: ${img.src}${detail}</font>` })
+      elements.push({ tag: 'markdown', content: `<font color='red'>📷 图片上传失败: ${sanitizeMarkdownForCardKit(img.src)}${detail}</font>` })
     }
   }
+  // opts.text 用只降图片、不转义 HTML 的变体:notify 调用方会主动用 <font color='...'>
+  // 做彩色强调(上面图片上传失败行就是这么渲染的),全量转义会把它变成字面文本。
   elements.push({ tag: 'markdown', content: downgradeExternalImagesForCardKit(opts.text ?? '') || '_（空消息）_' })
 
   if (opts.resolution) {
@@ -213,78 +185,50 @@ export function buildNotifyCard(opts: {
       // 只有服务重启会把主卡改成 cancelled：输入没有提交，用户需要重新点击「回复」。
       marker = `<font color='orange'>⚠️ 回复已失效${r.detail ? `（${sanitizeMarkdownForCardKit(r.detail)}）` : ''}，请重新点击「回复」 · ${hhmm}</font>`
     } else if (r.status === 'failed') {
-      marker = `<font color='red'>⚠️ ${r.kind === 'text' ? choice : `已选:${r.text}`} · 回调失败:${sanitizeMarkdownForCardKit(r.detail ?? '未知')} · ${hhmm}</font>`
+      // 失败原因可能是飞书拒绝原文（如回复回执卡更新失败），群内展示前去掉回显的成员 ID。
+      marker = `<font color='red'>⚠️ ${r.kind === 'text' ? choice : `已选:${r.text}`} · 回调失败:${sanitizeMarkdownForCardKit(redactMemberIds(r.detail ?? '未知'))} · ${hhmm}</font>`
     } else if (r.status === 'delivered') {
       marker = `<font color='green'>✅ ${choice} · 反馈已送达 · ${hhmm}</font>`
     } else if (r.status === 'unknown') {
-      // 外部回调已成功但本地墓碑未确认(ec149d7):冻结并禁止自动重试,
-      // 与 daemon 侧 unknownAt 准入冻结(01-05)同一语义的可见终态。
-      marker = `<font color='red'>⚠️ ${choice} · ${r.kind === 'text' ? '送达状态未知，禁止自动重试' : '外部回调已成功，但本地确认状态未知，禁止自动重试'} · ${hhmm}</font>`
+      marker = `<font color='red'>⚠️ ${choice} · 送达状态未知，禁止自动重试 · ${hhmm}</font>`
     } else {
       // 'done' — pull / display-only mode (no push to acknowledge).
       marker = `<font color='green'>✅ ${choice} · ${hhmm}</font>`
     }
     elements.push({ tag: 'markdown', content: marker })
     // Caller's reply (push mode, delivered) — its own line below the
-    // marker, so the caller can surface an outcome to the group. 与
-    // opts.text 同一变体:reply 也是 notify 调用方文本,允许 <font> 彩色,
-    // 只降级外链图片防炸卡(外链 url 被当 img_key 拒会让整次 update 失败)。
+    // marker, so the caller can surface an outcome to the group.
     if (r.status === 'delivered' && r.reply) {
-      elements.push({ tag: 'markdown', content: downgradeExternalImagesForCardKit(r.reply) })
+      elements.push({ tag: 'markdown', content: sanitizeMarkdownForCardKit(r.reply) })
     }
   }
-  // 明确回调失败或回复提示被重启取消都是可重试的终态(上游 ae411a6):
-  // 回复按钮据此保留,其余终态(processing/delivered/done/unknown)不再可答。
   const canAnswer = interactive
     && (!opts.resolution || opts.resolution.status === 'failed' || opts.resolution.status === 'cancelled')
   if (canAnswer && opts.buttons?.length) {
     // One full-width column whose elements stack vertically ⇒ each
-    // button gets its own row. open_url buttons always render; callback
-    // buttons require notifyId (otherwise they'd ship a dead value —
-    // silently drop them, preserving pre-open_url safety).
-    const rendered = opts.buttons!.flatMap((btn): object[] => {
-      if (btn.url) {
-        return [{
+    // button gets its own row, however many there are. Avoids the
+    // side-by-side crush when labels are long or there are >3 options.
+    elements.push({
+      tag: 'column_set',
+      columns: [{
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        elements: opts.buttons!.map((btn) => ({
           tag: 'button',
           text: { tag: 'plain_text', content: btn.text },
           type: btn.type,
           behaviors: [{
-            type: 'open_url' as const,
-            default_url: btn.url,
-            android_url: btn.url,
-            ios_url: btn.url,
-            pc_url: btn.url,
+            type: 'callback',
+            value: {
+              kind: 'notify_callback',
+              notify_id: opts.notifyId,
+              button_id: btn.id,
+            } as NotifyActionValue,
           }],
-        }]
-      }
-      if (!opts.notifyId) return []
-      return [{
-        tag: 'button',
-        text: { tag: 'plain_text', content: btn.text },
-        type: btn.type,
-        behaviors: [{
-          type: 'callback' as const,
-          value: {
-            kind: 'notify_callback',
-            notify_id: opts.notifyId,
-            button_id: btn.id,
-            ...(opts.version !== undefined ? { version: opts.version } : {}),
-            ...(opts.project !== undefined ? { project: opts.project } : {}),
-          } as NotifyActionValue,
-        }],
-      }]
+        })),
+      }],
     })
-    if (rendered.length > 0) {
-      elements.push({
-        tag: 'column_set',
-        columns: [{
-          tag: 'column',
-          width: 'weighted',
-          weight: 1,
-          elements: rendered,
-        }],
-      })
-    }
   }
 
   elements.push({ tag: 'hr' })
@@ -295,21 +239,16 @@ export function buildNotifyCard(opts: {
       tag: 'column', width: 'weighted', weight: 1,
       elements: [{
         tag: 'button', text: { tag: 'plain_text', content: '回复' }, type: 'primary',
-        behaviors: [{ type: 'callback', value: {
-          kind: 'notify_reply', notify_id: opts.notifyId,
-          ...(opts.version !== undefined ? { version: opts.version } : {}),
-          ...(opts.project !== undefined ? { project: opts.project } : {}),
-        } }],
+        behaviors: [{ type: 'callback', value: { kind: 'notify_reply', notify_id: opts.notifyId } }],
       }],
     }] })
   }
-  // update_multi only when the card can freeze for the whole group: callback
-  // buttons or a text-reply reservation. Pure open_url cards are one-shot
-  // navigation — no update.
-  const groupUpdatable = hasCallbackButtons || (!!opts.allowReply && !!opts.notifyId)
   return {
     schema: '2.0',
-    config: groupUpdatable ? { update_multi: true } : {},
+    // update_multi so the post-click resolved card propagates to every
+    // member of the group, not just the clicker. Set only when the card
+    // is actually interactive — plain one-shot cards keep the empty default.
+    config: interactive ? { update_multi: true } : {},
     header: {
       title: { tag: 'plain_text', content: `${emoji} ${opts.title}` },
       template,
@@ -337,11 +276,7 @@ export function buildNotifyReplyCard(
     const mention = state.openId ? `<at id=${state.openId}></at> ` : ''
     elements.push({ tag: 'markdown', content: `${mention}请在群里发送一条文字消息作为回复。\n你的下一条文字优先用于这条通知，完成后再回答 Agent 的提问。点击其他通知的「回复」会放弃本次回复；群控制命令仍然优先。` })
     elements.push({ tag: 'button', text: { tag: 'plain_text', content: '取消回复' }, type: 'default',
-      behaviors: [{ type: 'callback', value: {
-        kind: 'notify_reply_cancel', notify_id: reg.notifyId, reply_id: state.id,
-        ...(state.version !== undefined ? { version: state.version } : {}),
-        ...(reg.requestId ? { project: reg.project } : {}),
-      } }],
+      behaviors: [{ type: 'callback', value: { kind: 'notify_reply_cancel', notify_id: reg.notifyId, reply_id: state.id } }],
     })
   }
   if (status === 'cancelled' && state.cancelReason === 'switched') {
@@ -352,7 +287,7 @@ export function buildNotifyReplyCard(
     elements.push({ tag: 'markdown', content: '服务重启，本次回复已失效，尚未提交任何内容。请点击原通知的「回复」按钮后重新输入。' })
   }
   const detail = resolution?.detail ?? state.error
-  if (detail) elements.push({ tag: 'markdown', content: `<font color='red'>${sanitizeMarkdownForCardKit(detail)}</font>` })
+  if (detail) elements.push({ tag: 'markdown', content: `<font color='red'>${sanitizeMarkdownForCardKit(redactMemberIds(detail))}</font>` })
   if (status === 'failed') elements.push({ tag: 'markdown', content: '请点击原通知的「回复」按钮后重新输入。' })
   if (status === 'unknown') elements.push({ tag: 'markdown', content: '无法确认是否已送达，请联系通知发起方核实；已禁止自动重试。' })
   if (resolution?.reply) elements.push({ tag: 'markdown', content: sanitizeMarkdownForCardKit(resolution.reply) })
@@ -397,21 +332,7 @@ export function parseButtons(raw: unknown): { buttons?: ParsedButton[]; error?: 
     const type: ButtonType = VALID_BUTTON_TYPES.has(typeRaw as ButtonType)
       ? (typeRaw as ButtonType)
       : 'default'
-    const urlRaw = (entry as any).url
-    let url: string | undefined
-    if (urlRaw !== undefined && urlRaw !== null && String(urlRaw).trim() !== '') {
-      const u = String(urlRaw).trim()
-      let parsed: URL
-      try { parsed = new URL(u) } catch {
-        return { error: `button "${id}" url is not a valid URL` }
-      }
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return { error: `button "${id}" url must be http(s), got "${parsed.protocol}"` }
-      }
-      if (u.length > 2000) return { error: `button "${id}" url too long` }
-      url = u
-    }
-    out.push(url ? { id, text, type, url } : { id, text, type })
+    out.push({ id, text, type })
   }
   return { buttons: out }
 }
@@ -449,37 +370,6 @@ export interface NotifyOptions {
   extraHandler?: (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<boolean>
 }
 
-/** Test/daemon seam: extraHandler true = already handled, skip /notify. */
-export async function dispatchNotifyRequest(
-  opts: NotifyOptions,
-  req: IncomingMessage,
-  res: ServerResponse,
-): Promise<void> {
-  // Routing only needs the request target. Never let an untrusted Host
-  // header escape the async error boundary and crash the HTTP listener.
-  let url: URL
-  try { url = new URL(req.url ?? '/', 'http://localhost') }
-  catch {
-    res.statusCode = 400
-    res.end('bad request URL')
-    return
-  }
-  // Reaching this port is treated as the owner's own request; a browser page must not
-  // reach it (any page can POST to loopback). Reject cross-origin browser callers.
-  if (isCrossOriginBrowserRequest(req.headers)) {
-    log('notify.request.cross_origin_rejected')
-    res.statusCode = 403
-    res.setHeader('content-type', 'text/plain; charset=utf-8')
-    res.end('cross-origin requests are not accepted')
-    return
-  }
-  if (opts.extraHandler) {
-    const handled = await opts.extraHandler(req, res, url)
-    if (handled) return
-  }
-  await handleNotifyRequest(req, res)
-}
-
 /**
  * Reaching this port is treated as the owner's own request, and a browser breaks that:
  * any page can send a no-preflight POST to a loopback address. Browsers always attach
@@ -495,13 +385,75 @@ export function isCrossOriginBrowserRequest(headers: IncomingHttpHeaders): boole
   try { return !isLoopback(new URL(String(origin))) } catch { return true }
 }
 
-export function startNotifyServer(opts: NotifyOptions): Server | undefined {
+/**
+ * DNS rebinding: a page whose own name re-resolves to 127.0.0.1 reaches this port as a
+ * same-origin request (a GET carries no `Origin`; `Sec-Fetch-Site` is same-origin), but its
+ * `Host` still names that domain. Local callers address the port by a loopback address or
+ * `localhost`; a request without `Host` (HTTP/1.0) does not come from a browser.
+ */
+export function isLoopbackHostHeader(host: string | undefined): boolean {
+  if (host === undefined) return true
+  if (!/^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::\d{1,5})?$/.test(host)) return false
+  try { return isLoopbackHost(new URL(`http://${host}/`)) } catch { return false }
+}
+
+/** `[notify]` 端口承载 /notify 与 Agent API，Agent 拿到的也是这个地址：监听不了就不能启动。只写配置的回环地址、
+ * 端口与系统错误码，启动入口可以原样输出（不含路径与凭据）。 */
+export function notifyListenError(bind: string, port: number, error: unknown): ConfigError {
+  const raw = (error as { code?: unknown } | null)?.code
+  const code = typeof raw === 'string' && /^E[A-Z0-9_]{1,30}$/.test(raw) ? raw : 'MISS'
+  const reason = code === 'EADDRINUSE' ? '端口已被其他进程占用' : code === 'EACCES' ? '没有权限监听这个端口'
+    : code === 'EADDRNOTAVAIL' ? '本机没有这个地址' : '监听失败'
+  const address = bind.includes(':') ? `[${bind}]:${port}` : `${bind}:${port}`
+  return new ConfigError(`lodestar: [notify] 无法监听 ${address}（${code}，${reason}）；/notify 与 Agent API 依赖这个端口，`
+    + 'daemon 不启动。释放该端口或修改 [notify].port 后重新启动', { cause: error })
+}
+
+export interface NotifyListener {
+  server: Server
+  /** 开始处理请求；之前已经连上的请求等到这里才路由。 */
+  serve(handlers?: Pick<NotifyOptions, 'extraHandler'>): void
+}
+
+/**
+ * 先绑定、后路由：监听成功才 resolve，绑定失败（端口被占用等）以 `notifyListenError` reject。daemon 在预热之前就绑定，
+ * 端口被别的进程占着时立即启动失败；请求等 `serve` 接好路由（其依赖都已就绪）才处理。
+ */
+export function listenNotifyServer(bind: string, port: number): Promise<NotifyListener> {
+  let route!: (handlers: Pick<NotifyOptions, 'extraHandler'>) => void
+  const routed = new Promise<Pick<NotifyOptions, 'extraHandler'>>(resolve => { route = resolve })
   // node:http instead of Bun.serve so the same source runs on both
-  // Bun (dev: `bun daemon.ts`) and Node (prod: `源码构建后 npm i -g .`).
+  // Bun (dev: `bun daemon.ts`) and Node (prod: `npm i -g @leviyuan/lodestar`).
   // Bun has full node:http compat so dev behavior is byte-for-byte preserved.
-  try {
+  return new Promise((resolve, reject) => {
     const server = createServer((req, res) => {
-      dispatchNotifyRequest(opts, req, res).catch((err: any) => {
+      // Routing only needs the request target. Never let an untrusted Host
+      // header escape the async error boundary and crash the HTTP listener.
+      const work = routed.then(async handlers => {
+        let url: URL
+        try { url = new URL(req.url ?? '/', 'http://localhost') }
+        catch {
+          res.statusCode = 400
+          res.end('bad request URL')
+          return
+        }
+        if (!isLoopbackHostHeader(req.headers.host)) {
+          log('notify.request.host_rejected')
+          res.statusCode = 403
+          res.setHeader('content-type', 'text/plain; charset=utf-8')
+          res.end('requests must address this server by a loopback host')
+          return
+        }
+        if (isCrossOriginBrowserRequest(req.headers)) {
+          log('notify.request.cross_origin_rejected')
+          res.statusCode = 403
+          res.setHeader('content-type', 'text/plain; charset=utf-8')
+          res.end('cross-origin requests are not accepted')
+          return
+        }
+        if (!await handlers.extraHandler?.(req, res, url)) await handleNotifyRequest(req, res)
+      })
+      work.catch((err: any) => {
         logError('notify.handler.failed', err)
         if (!res.headersSent) {
           res.statusCode = 500
@@ -512,145 +464,34 @@ export function startNotifyServer(opts: NotifyOptions): Server | undefined {
         }
       })
     })
-    server.on('error', (err: Error) => {
+    const bindFailed = (err: unknown) => {
       logError('notify.server.bind_failed', err)
-    })
-    server.listen(opts.port, opts.bind, () => {
-      log('notify.server.ready')
-    })
-    return server
-  } catch (e) {
-    logError('notify.server.bind_failed', e)
-  }
+      reject(notifyListenError(bind, port, err))
+    }
+    server.on('error', bindFailed)
+    try {
+      server.listen(port, bind, () => {
+        server.off('error', bindFailed)
+        // 监听之后的错误（如 accept 失败）只记日志，监听照常。
+        server.on('error', (err: Error) => logError('notify.server.failed', err))
+        log('notify.server.ready')
+        resolve({ server, serve: handlers => route(handlers ?? {}) })
+      })
+    } catch (e) { bindFailed(e) }
+  })
 }
 
-type NotifyTransport = Pick<typeof feishu,
-  'sanitizeSessionName' | 'chatIdForSession' | 'uploadImageKey' | 'sendCard'>
-  & Partial<Pick<typeof feishu, 'updateCard'>>
-
-function parseVersion(value: unknown): number | null {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 ? value : null
-}
-
-function failureCode(error: unknown): string | number | undefined {
-  const value = error as any
-  return value?.code ?? value?.response?.data?.code ?? value?.cause?.code
-}
-
-function normalizedVersionedBody(body: any): { desired?: NotifyDesiredBody; error?: string } {
-  const project = typeof body.project === 'string' ? body.project.trim() : ''
-  const text = typeof body.text === 'string' ? body.text : ''
-  const titleRaw = typeof body.title === 'string' ? body.title.trim() : ''
-  if (body.title !== undefined && typeof body.title !== 'string') return { error: '"title" must be a string' }
-  if (body.level !== undefined && typeof body.level !== 'string') return { error: '"level" must be a string' }
-  if (body.callback !== undefined && typeof body.callback !== 'string') return { error: '"callback" must be a string' }
-  const levelRaw = (body.level ?? 'info').toLowerCase()
-  if (!project) return { error: 'missing "project"' }
-  if (!text) return { error: 'missing "text"' }
-  if (body.allow_reply !== undefined && typeof body.allow_reply !== 'boolean') {
-    return { error: '"allow_reply" must be a boolean' }
-  }
-  if (body.images !== undefined && !Array.isArray(body.images)) return { error: '"images" must be an array' }
-  if (Array.isArray(body.images) && body.images.some((entry: unknown) => typeof entry !== 'string')) {
-    return { error: 'each image must be a string path' }
-  }
-  const { buttons, error: buttonsError } = parseButtons(body.buttons)
-  if (buttonsError) return { error: buttonsError }
-  const { url: callbackUrl, error: callbackError } = parseCallbackUrl(body.callback)
-  if (callbackError) return { error: callbackError }
-  const allowReply = body.allow_reply === true
-  if (allowReply && buttons?.length) return { error: MIXED_INTERACTION_ERROR }
-  const images = (body.images ?? []).map((entry: unknown) => String(entry ?? '').trim()).filter(Boolean)
-  return {
-    desired: {
-      project,
-      title: titleRaw || project,
-      text,
-      level: (VALID_LEVELS.has(levelRaw as Level) ? levelRaw : 'info') as Level,
-      images,
-      buttons: buttons ?? [],
-      allowReply,
-      callbackUrl: callbackUrl ?? '',
-    },
-  }
-}
-
-async function uploadNotifyImages(
-  desired: NotifyDesiredBody,
-  transport: NotifyTransport,
-): Promise<Array<{ key: string; src: string; error?: string }>> {
-  const images: Array<{ key: string; src: string; error?: string }> = []
-  for (const src of desired.images) {
-    let failure: unknown
-    const key = await transport.uploadImageKey(src, error => { failure = error })
-    images.push({ key: key ?? '', src, ...(failure === undefined ? {} : { error: formatFeishuError(failure) }) })
-  }
-  return images
-}
-
-function transportResult(reg: NotifyRegistration, ok = reg.transportState === 'applied'): object {
-  return {
-    ok,
-    chat_id: reg.chatId,
-    ...(reg.messageId ? { message_id: reg.messageId } : {}),
-    notify_id: reg.notifyId,
-    request_id: reg.requestId,
-    transport_state: reg.transportState,
-    version: reg.desiredVersion,
-    applied_version: reg.appliedVersion,
-    ...(reg.transportDetail ? { detail: reg.transportDetail } : {}),
-  }
-}
-
-function setTransportUnknown(reg: NotifyRegistration, detail: string): void {
-  try {
-    mutateRegistration(reg.notifyId, current => {
-      current.transportState = 'unknown'
-      current.transportDetail = detail
-      current.unknownAt = Date.now()
-      current.unknownReason = detail
-      delete current.unknownBy
-      current.updatedAt = Date.now()
-    })
-  } catch {
-    // The successful/possibly-successful Feishu side effect already happened.
-    // Retain the in-memory freeze even when the state file is unavailable.
-    reg.transportState = 'unknown'
-    reg.transportDetail = detail
-    reg.unknownAt = Date.now()
-    reg.unknownReason = detail
-    delete reg.unknownBy
-    reg.updatedAt = Date.now()
-  }
-}
-
-function applyDesiredToRegistration(
-  reg: NotifyRegistration,
-  desired: NotifyDesiredBody,
-  desiredHash: string,
-  version: number,
-  imageKeys?: Array<{ key: string; src: string; error?: string }>,
-): void {
-  reg.project = desired.project
-  reg.title = desired.title
-  reg.text = desired.text
-  reg.level = desired.level
-  reg.callbackUrl = desired.callbackUrl
-  reg.buttons = desired.buttons
-  reg.allowReply = desired.allowReply
-  reg.imageKeys = imageKeys ?? desired.images.map(src => ({ key: '', src, error: 'upload pending' }))
-  reg.desiredBody = desired
-  reg.desiredHash = desiredHash
-  reg.desiredVersion = version
-  reg.transportState = 'pending'
-  delete reg.transportDetail
-  reg.updatedAt = Date.now()
+/** 绑定并立即路由（测试与不需要分两步的调用方）。 */
+export async function startNotifyServer(opts: NotifyOptions): Promise<Server> {
+  const listener = await listenNotifyServer(opts.bind, opts.port)
+  listener.serve({ extraHandler: opts.extraHandler })
+  return listener.server
 }
 
 export async function handleNotifyRequest(
   req: IncomingMessage,
   res: ServerResponse,
-  transport: NotifyTransport = feishu,
+  transport: Pick<typeof feishu, 'sanitizeSessionName' | 'chatIdForSession' | 'uploadImageKey' | 'sendCard'> = feishu,
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://localhost')
 
@@ -668,12 +509,9 @@ export async function handleNotifyRequest(
   if (req.method === 'GET' && url.pathname === '/') {
     return sendText(200,
       'lodestar notify\n' +
-      'POST /notify        body={project,text,title?,level?,images?,buttons?,allow_reply?,callback?,request_id?,version?}  → push card to the project\'s bound conversation ID (chat_id)\n' +
-      'PUT  /notify/<notify_id>  body={project,version,...complete card fields}  → update the original versioned message in place\n' +
+      'POST /notify        body={project,text,title?,level?,images?,buttons?,allow_reply?,callback?}  → push card to the project\'s bound conversation\n' +
       'GET  /notify/result/<notify_id>  → poll a button choice or text reply (pull mode, no callback server)\n' +
-      'GET  /agents/identities; POST/GET/DELETE /agents/runs[/<id>]  → capability-protected delegated Agents\n' +
-      'POST /agents/relays/test|configure|reload  → capability-protected relay validation and hot reload\n' +
-      'levels: info|warn|error (default info); images=[/abs/*.png] uploaded + embedded\n' +
+      'levels: info|warn|error (default info); images=[/abs/*.png] uploaded + embedded, failed uploads listed in the 200 response as image_errors\n' +
       'card types: plain (neither field), selection (buttons), text reply (allow_reply:true); do not combine buttons and allow_reply:true\n' +
       'all types support text + images; callback=http://127.0.0.1:PORT/path optional for selection/reply (push) — omit to poll\n')
   }
@@ -689,10 +527,9 @@ export async function handleNotifyRequest(
     if (!reg) return sendJson(404, { error: 'unknown notify_id', notify_id: id })
     return sendJson(200, buildNotifyResult(reg))
   }
-  const putPrefix = '/notify/'
-  const isCreate = req.method === 'POST' && url.pathname === '/notify'
-  const isUpdate = req.method === 'PUT' && url.pathname.startsWith(putPrefix)
-  if (!isCreate && !isUpdate) return sendText(405, 'use POST /notify or PUT /notify/:notify_id')
+  if (req.method !== 'POST' || url.pathname !== '/notify') {
+    return sendText(405, 'use POST /notify')
+  }
 
   let raw = ''
   let bytes = 0
@@ -707,246 +544,6 @@ export async function handleNotifyRequest(
   let body: any = {}
   try { body = JSON.parse(raw) } catch { return sendText(400, 'bad json') }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return sendText(400, 'body must be an object')
-
-  if (isUpdate) {
-    let notifyId = ''
-    try { notifyId = decodeURIComponent(url.pathname.slice(putPrefix.length)).trim() }
-    catch { return sendJson(400, { error: 'invalid_notify_id_encoding' }) }
-    if (!notifyId || notifyId.includes('/')) return sendJson(400, { error: 'missing_notify_id' })
-    const version = parseVersion(body.version)
-    if (version === null) return sendJson(400, { error: 'invalid_version' })
-    for (const key of Object.keys(body)) {
-      if (!VERSIONED_FIELDS.has(key)) return sendJson(400, { error: 'unknown_field', field: key })
-    }
-    const parsed = normalizedVersionedBody(body)
-    if (!parsed.desired) return sendJson(400, { error: 'invalid_notify', detail: parsed.error })
-    const desired = parsed.desired
-    const desiredHash = canonicalNotifyHash(desired)
-    return await withNotifyLock(`notify:${notifyId}`, async () => {
-      const reg = getCallback(notifyId)
-      if (!reg?.requestId) return sendJson(404, { error: 'unknown_notify_id', notify_id: notifyId })
-      if (body.request_id !== undefined && body.request_id !== reg.requestId) {
-        return sendJson(409, { error: 'request_id_conflict', ...transportResult(reg, false) })
-      }
-      const sessionName = transport.sanitizeSessionName(desired.project)
-      const currentChatId = transport.chatIdForSession(sessionName)
-      if (desired.project !== reg.project || !currentChatId || currentChatId !== reg.chatId || !reg.messageId) {
-        return sendJson(409, { error: 'notify_binding_changed', ...transportResult(reg, false) })
-      }
-      if (version < (reg.desiredVersion ?? 0)) return sendJson(200, transportResult(reg))
-      if (version === reg.desiredVersion && desiredHash !== reg.desiredHash) {
-        return sendJson(409, { error: 'version_conflict', ...transportResult(reg, false) })
-      }
-      if (version === reg.desiredVersion && reg.transportState === 'unknown') {
-        return sendJson(202, transportResult(reg, false))
-      }
-      if (reg.resolvedAt || reg.unknownAt || reg.dispatchState
-        || reg.replyState?.status === 'waiting' || reg.replyState?.status === 'sending'
-        || isDispatching(reg.notifyId)) {
-        return sendJson(409, { error: 'notify_closed_or_answering', ...transportResult(reg, false) })
-      }
-      if (version === reg.desiredVersion && reg.transportState === 'applied'
-        && reg.appliedVersion === version) return sendJson(200, transportResult(reg))
-      if (version > (reg.desiredVersion ?? 0)) {
-        try {
-          mutateRegistration(reg.notifyId, current => applyDesiredToRegistration(current, desired, desiredHash, version))
-        } catch (error) {
-          return sendJson(500, { error: 'notify_state_persist_failed', detail: String(error) })
-        }
-      }
-      const images = await uploadNotifyImages(desired, transport)
-      try {
-        mutateRegistration(reg.notifyId, current => applyDesiredToRegistration(current, desired, desiredHash, version, images))
-      } catch (error) {
-        return sendJson(500, { error: 'notify_state_persist_failed', detail: String(error) })
-      }
-      const card = buildNotifyCard({
-        title: desired.title,
-        text: desired.text,
-        level: desired.level,
-        images,
-        buttons: desired.buttons as ParsedButton[],
-        allowReply: desired.allowReply,
-        notifyId: reg.notifyId,
-        version,
-        project: desired.project,
-      })
-      try {
-        mutateRegistration(reg.notifyId, current => {
-          current.updateDispatch = { version, startedAt: Date.now() }
-          current.updatedAt = Date.now()
-        })
-      } catch (error) {
-        return sendJson(500, { error: 'notify_state_persist_failed', detail: String(error) })
-      }
-      try {
-        if (transport.updateCard) await transport.updateCard(reg.messageId, card)
-        else await feishu.updateCard(reg.messageId, card)
-      } catch (error) {
-        setTransportUnknown(reg, `Feishu card update outcome is unknown: ${formatFeishuError(error)}`)
-        return sendJson(202, { error: 'feishu_update_unknown', ...transportResult(reg, false) })
-      }
-      try {
-        mutateRegistration(reg.notifyId, current => {
-          current.transportState = 'applied'
-          current.appliedVersion = version
-          current.appliedHash = desiredHash
-          current.appliedBody = desired
-          delete current.updateDispatch
-          delete current.transportDetail
-          current.updatedAt = Date.now()
-        })
-      } catch (error) {
-        setTransportUnknown(reg, `card update succeeded but local confirmation failed: ${error instanceof Error ? error.message : error}`)
-        return sendJson(202, transportResult(reg, false))
-      }
-      return sendJson(200, transportResult(reg))
-    })
-  }
-
-  const requestIdRaw = body.request_id
-  const requestId = requestIdRaw === undefined ? '' : (typeof requestIdRaw === 'string' ? requestIdRaw.trim() : '')
-  if (requestIdRaw === undefined && body.version !== undefined) {
-    return sendJson(400, { error: 'version_requires_request_id' })
-  }
-  if (requestIdRaw !== undefined) {
-    if (!requestId || [...requestId].length > REQUEST_ID_MAX) {
-      return sendJson(400, { error: 'invalid_request_id' })
-    }
-    for (const key of Object.keys(body)) {
-      if (!VERSIONED_FIELDS.has(key)) return sendJson(400, { error: 'unknown_field', field: key })
-    }
-    const version = body.version === undefined ? 1 : parseVersion(body.version)
-    if (version === null) return sendJson(400, { error: 'invalid_version' })
-    const parsed = normalizedVersionedBody(body)
-    if (!parsed.desired) return sendJson(400, { error: 'invalid_notify', detail: parsed.error })
-    const desired = parsed.desired
-    const desiredHash = canonicalNotifyHash(desired)
-    const requestHash = canonicalNotifyRequestHash(version, desired)
-    return await withNotifyLock(`request:${requestId}`, async () => {
-      let reg = getByRequestId(requestId)
-      if (reg) {
-        if (reg.requestHash !== requestHash) {
-          return sendJson(409, { error: 'request_id_conflict', ...transportResult(reg, false) })
-        }
-        if (reg.messageId || reg.transportState === 'applied') {
-          return sendJson(reg.transportState === 'applied' ? 200 : 202, transportResult(reg))
-        }
-        if (reg.transportState === 'unknown') return sendJson(202, transportResult(reg, false))
-        const currentChatId = transport.chatIdForSession(transport.sanitizeSessionName(desired.project))
-        if (!currentChatId || currentChatId !== reg.chatId || desired.project !== reg.project) {
-          return sendJson(409, { error: 'notify_binding_changed', ...transportResult(reg, false) })
-        }
-        if (reg.createAttemptedAt !== undefined
-          && Date.now() - reg.createAttemptedAt >= NOTIFY_CREATE_RETRY_WINDOW_MS) {
-          setTransportUnknown(reg, 'notification creation exceeded Feishu UUID dedupe window')
-          return sendJson(202, transportResult(reg, false))
-        }
-      } else {
-        const sessionName = transport.sanitizeSessionName(desired.project)
-        const chatId = transport.chatIdForSession(sessionName)
-        if (!chatId) {
-          log('notify.binding_missing')
-          return sendJson(404, { error: 'notify_binding_missing', project: desired.project })
-        }
-        reg = {
-          notifyId: `nf_${randomUUID()}`,
-          callbackUrl: desired.callbackUrl,
-          chatId,
-          messageId: '',
-          project: desired.project,
-          title: desired.title,
-          text: desired.text,
-          level: desired.level,
-          imageKeys: desired.images.map(src => ({ key: '', src, error: 'upload pending' })),
-          buttons: desired.buttons,
-          allowReply: desired.allowReply,
-          createdAt: Date.now(),
-          requestId,
-          requestHash,
-          requestVersion: version,
-          requestBody: desired,
-          feishuUuid: randomUUID(),
-          transportState: 'pending',
-          desiredVersion: version,
-          appliedVersion: 0,
-          desiredHash,
-          desiredBody: desired,
-          updatedAt: Date.now(),
-        }
-        try { registerCallback(reg) }
-        catch (error) {
-          return sendJson(500, { error: 'notify_state_persist_failed', detail: String(error) })
-        }
-      }
-
-      return await withNotifyLock(`notify:${reg.notifyId}`, async () => {
-        const images = await uploadNotifyImages(desired, transport)
-        try {
-          mutateRegistration(reg.notifyId, current => applyDesiredToRegistration(current, desired, desiredHash, version, images))
-        } catch (error) {
-          return sendJson(500, { error: 'notify_state_persist_failed', detail: String(error) })
-        }
-        const card = buildNotifyCard({
-          title: desired.title,
-          text: desired.text,
-          level: desired.level,
-          images,
-          buttons: desired.buttons as ParsedButton[],
-          allowReply: desired.allowReply,
-          notifyId: reg.notifyId,
-          version,
-          project: desired.project,
-        })
-        if (reg.createAttemptedAt === undefined) {
-          try {
-            mutateRegistration(reg.notifyId, current => {
-              current.createAttemptedAt = Date.now()
-              current.updatedAt = Date.now()
-            })
-          } catch (error) {
-            return sendJson(500, { error: 'notify_state_persist_failed', detail: String(error) })
-          }
-        }
-        let sendFailure: unknown
-        const messageId = await transport.sendCard(
-          reg.chatId,
-          card,
-          error => { sendFailure = error },
-          reg.feishuUuid,
-        )
-        if (!messageId) {
-          if (String(failureCode(sendFailure)) === '200770') {
-            setTransportUnknown(reg, 'Feishu consumed the stable UUID without returning a recoverable message_id')
-            return sendJson(202, transportResult(reg, false))
-          }
-          try {
-            mutateRegistration(reg.notifyId, current => {
-              current.transportState = 'pending'
-              current.transportDetail = formatFeishuError(sendFailure)
-              current.updatedAt = Date.now()
-            })
-          } catch {}
-          return sendJson(502, { error: 'feishu_send_failed', ...transportResult(reg, false) })
-        }
-        try {
-          mutateRegistration(reg.notifyId, current => {
-            current.messageId = messageId
-            current.transportState = 'applied'
-            current.appliedVersion = version
-            current.appliedHash = desiredHash
-            current.appliedBody = desired
-            delete current.transportDetail
-            current.updatedAt = Date.now()
-          })
-        } catch (error) {
-          setTransportUnknown(reg, `card send succeeded but local confirmation failed: ${error instanceof Error ? error.message : error}`)
-          return sendJson(202, transportResult(reg, false))
-        }
-        return sendJson(200, transportResult(reg))
-      })
-    })
-  }
   if (body.allow_reply !== undefined && typeof body.allow_reply !== 'boolean') {
     return sendText(400, '"allow_reply" must be a boolean')
   }
@@ -966,13 +563,10 @@ export async function handleNotifyRequest(
   // Buttons + callback is the push model (daemon POSTs the click).
   // Buttons without callback is the pull / display-only model: the
   // caller polls GET /notify/result/<id>, or just reads the frozen card.
-  // Pure open_url buttons (url set) need neither registration nor notify_id.
+  // Either way the card must be registered so the click can freeze it.
   const hasButtons = !!(buttons && buttons.length)
   if (hasButtons && allowReply) return sendText(400, MIXED_INTERACTION_ERROR)
-  const hasCallbackButtons = !!(buttons && buttons.some((b) => !b.url))
-  // 本地:纯 open_url 卡没有回调面,不申请 notify_id、不落注册(上游此处
-  // 无 open_url 概念);文本回复卡必须注册,否则回复态无处落盘。
-  const notifiable = hasCallbackButtons || allowReply
+  const interactive = hasButtons || allowReply
   const callbackUrlOrDefault = callbackUrl ?? ''
 
   const level: Level = (VALID_LEVELS.has(levelRaw as Level) ? levelRaw : 'info') as Level
@@ -988,17 +582,22 @@ export async function handleNotifyRequest(
 
   const imageInputs = Array.isArray(body.images) ? body.images : []
   const images: Array<{ key: string; src: string; error?: string }> = []
-  for (const entry of imageInputs) {
+  const imageErrors: Array<{ index: number; src: string; error: string }> = []
+  for (const [index, entry] of imageInputs.entries()) {
     const src = String(entry ?? '').trim()
     if (!src) continue
     let failure: unknown
     const key = await transport.uploadImageKey(src, error => { failure = error })
-    images.push({ key: key ?? '', src, ...(failure === undefined ? {} : { error: formatFeishuError(failure) }) })
+    // 失败原因写在群卡片上：飞书拒绝原因可能回显成员 ID，按群内展示口径去掉。
+    images.push({ key: key ?? '', src, ...(failure === undefined ? {} : { error: redactMemberIds(formatFeishuError(failure)) }) })
+    // 调用方从响应里得知哪张图没上去（index 对应请求的 images 下标）；响应按 Agent 可见口径脱敏。
+    if (!key) imageErrors.push({ index, src: agentVisibleText(src), error: notifyVisibleError(failure) })
   }
 
-  // notify_id is generated up-front so it can be baked into every button's
-  // `value` payload (and the fixed reply button) BEFORE sendCard.
-  const notifyId = notifiable ? `nf_${randomUUID()}` : ''
+  // notify_id is generated up-front so it can be baked into every
+  // button's `value` payload BEFORE sendCard. The registration (which
+  // needs message_id) is filled in after the card is accepted.
+  const notifyId = interactive ? `nf_${randomUUID()}` : ''
   const card = buildNotifyCard({ title, text, level, images, buttons, allowReply, notifyId })
   let sendFailure: unknown
   const messageId = await transport.sendCard(chatId, card, error => { sendFailure = error })
@@ -1007,7 +606,7 @@ export async function handleNotifyRequest(
     return sendText(502, `feishu sendCard failed: ${notifyVisibleError(sendFailure)}`)
   }
 
-  if (notifiable && notifyId) {
+  if (interactive && notifyId) {
     const reg: NotifyRegistration = {
       notifyId,
       callbackUrl: callbackUrlOrDefault,
@@ -1018,8 +617,7 @@ export async function handleNotifyRequest(
       text,
       level,
       imageKeys: images,
-      // Persist callback buttons only (open_url need no freeze/rebuild).
-      buttons: (buttons as NotifyButton[]).filter((b) => !(b as ParsedButton).url),
+      buttons: buttons as NotifyButton[],
       allowReply,
       createdAt: Date.now(),
     }
@@ -1027,11 +625,13 @@ export async function handleNotifyRequest(
   }
 
   // Never echo the conversation id: /notify is reachable by any local
-  // process, including a backend Agent.
+  // process, including a backend Agent. The card is sent, so failed images
+  // stay a 200 (a resend would duplicate the card) and are listed instead.
   sendJson(200, {
     ok: true,
     message_id: messageId,
     ...(notifyId ? { notify_id: notifyId } : {}),
+    ...(imageErrors.length ? { image_errors: imageErrors } : {}),
   })
 }
 
@@ -1049,8 +649,6 @@ export function buildNotifyCardFromReg(
     buttons: reg.buttons,
     allowReply: reg.allowReply,
     notifyId: reg.notifyId,
-    version: reg.requestId ? reg.appliedVersion : undefined,
-    project: reg.requestId ? reg.project : undefined,
     resolution,
   })
 }

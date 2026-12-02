@@ -442,6 +442,8 @@ export interface AskAnswered {
  * (every question answered). Otherwise it's the question currently on
  * screen; everything in `answered` is history. */
 export interface AskState {
+  /** 原生回答回填失败时的原因。 */
+  failure?: string
   currentIdx?: number
   answered: Map<number, AskAnswered>
   /** 面板被更高优先级交互挂起:通知回复进行中 / 排队等其他提问。 */
@@ -564,14 +566,18 @@ export function askUserQuestionElement(
       ? '请先完成或取消通知回复，再回答这个问题。'
       : '先回答当前问题，再显示这个提问。' })
   } else if (isTerminal) {
-    headerText = `${status} 已回答 · ${total}/${total}`
-    bodyElements.push(...(renderAskTimeline(questions, toolUseId, currentIdx, answered, callbackKind) ?? []))
-    const lastUser = [...answered.values()].reverse().find(a => a.user)?.user
-    if (lastUser) {
-      bodyElements.push({
-        tag: 'markdown',
-        content: `\n*— 由 ${lastUser} 回答*`,
-      })
+    headerText = state?.failure ? `❌ 回答未送达 · ${total}/${total}` : `${status} 已回答 · ${total}/${total}`
+    if (state?.failure) {
+      bodyElements.push({ tag: 'markdown', content: `**未送达**：${sanitizeMarkdownForCardKit(state.failure)}；已拒绝该提问` })
+    } else {
+      bodyElements.push(...(renderAskTimeline(questions, toolUseId, currentIdx, answered, callbackKind) ?? []))
+      const lastUser = [...answered.values()].reverse().find(a => a.user)?.user
+      if (lastUser) {
+        bodyElements.push({
+          tag: 'markdown',
+          content: `\n*— 由 ${lastUser} 回答*`,
+        })
+      }
     }
   } else if (currentIdx !== undefined && questions[currentIdx]) {
     headerText = `${status} 等你确认 · ${currentIdx + 1}/${total}`

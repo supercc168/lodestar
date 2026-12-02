@@ -29,6 +29,8 @@ export interface P2pConsoleOpts {
   accountUsages?: AccountUsage[]
   /** 部分项目读取失败等提示，不含 ID。 */
   notice?: string
+  /** 面板所属单聊，用于刷新按钮回调校验。 */
+  chatId?: string
 }
 
 const grey = (text: string): string => `<font color='grey'>${text}</font>`
@@ -111,7 +113,7 @@ function textTag(content: string, color: string): object {
 
 /** 卡片结尾一行：左边是单聊说明，右边是刷新按钮，两边垂直居中，不另占一行。
  * 点了按点击人重读整张面板：原卡能更新就原地更新，不能就发一张新的（`p2p-panel.ts` 的 `refreshP2pPanel`）。 */
-function footerElement(): object {
+function footerElement(chatId?: string): object {
   return {
     tag: 'column_set',
     columns: [
@@ -120,7 +122,7 @@ function footerElement(): object {
         tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center',
         elements: [{
           tag: 'button', text: { tag: 'plain_text', content: '刷新' }, type: 'default', width: 'fill',
-          behaviors: [{ type: 'callback', value: { ...P2P_REFRESH_ACTION } }],
+          behaviors: [{ type: 'callback', value: { ...P2P_REFRESH_ACTION, ...(chatId ? { chat_id: chatId } : {}) } }],
         }],
       },
     ],
@@ -158,7 +160,7 @@ export function p2pConsoleCard(opts: P2pConsoleOpts): object {
         projectsSection(opts.peers),
         usageSection(opts.accountUsages),
         consoleHostElement(opts.sysinfo),
-        footerElement(),
+        footerElement(opts.chatId),
       ],
     },
   }

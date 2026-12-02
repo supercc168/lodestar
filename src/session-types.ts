@@ -130,18 +130,14 @@ export interface TurnState {
    * - taskUpdateI:连续 TaskUpdate/List/Get 合并成"进度快照"面板(复制任务列表
    *   + 标记进行中/完成),遇到非该类工具即定稿。形成 timeline:
    *   创建面板(全待办) → 进度快照1 → 进度快照2 → ...
-   *   null = 该类本 turn 还没活动槽。board 累积在 session 级(session.taskBoard)。 */
+   *   null = 该类本 turn 还没活动槽。列表累积在 session 级(session.taskList),跨 turn 延续。 */
   taskCreateI: number | null
-  taskUpdateI: number | null
-  /** 2b 懒清空:本 turn 是否已因首次 TaskCreate 把 session.taskBoard 清空过。
-   *  首次 TaskCreate 清空(=换主题重建整张清单),同 turn 后续 TaskCreate 累积;
-   *  下个 turn 首次 TaskCreate 再清空。只 TaskUpdate/List/Get 不清空(同任务延续)。
-   *  per-turn,openTurnCard 初始化为 false。 */
   taskBoardResetThisTurn: boolean
-  /** 实时任务总览区(task_board_live)是否已在本 turn 卡片建立。首个 Task 工具触发
-   *  建立(footer 正前),之后每次 Task 工具 add/complete 都 replace 内容。换卡时
-   *  rebuildToolsOnRotate 在新卡重建。建立后它成为插入锚点 —— 后续过程元素
-   *  insert_before 它而非 footer(见 session-tools.taskLiveAnchor)。per-turn。 */
+  taskUpdateI: number | null
+  /** 实时任务总览区(task_board_live)是否已在本 turn 卡片建立。开卡时同一会话还有未完成
+   *  任务、或本 turn 的 Task 工具让列表有了任务就建立(footer 正前),之后列表有变化就
+   *  replace 内容。换卡时 startMidTurnRotate 在新卡重建。建立后它成为插入锚点 —— 后续
+   *  过程元素 insert_before 它而非 footer(见 session-tools.taskLiveAnchor)。per-turn。 */
   taskLiveInserted: boolean
   /** 实时计划区(plan_live)是否已在本 turn 卡片建立。codex 首次 turn/plan/updated
    *  触发建立(任务总览正上、footer 正前),之后每次 plan 更新 replace 成最新快照,
@@ -258,14 +254,14 @@ export interface TurnState {
   /** 本 turn 已处理过的出站路径请求。包括合法绝对路径和被拒绝的非绝对路径,
    * 用来避免增量文本反复扫到同一个 [[send: ...]] 时重复上传或刷日志。 */
   outboundSeenPaths: Set<string>
-  /** 原生附件沿用排队计数；云空间文件在独立卡成功发送后计入。 */
+  /** 聊天附件发到群里后计入；云空间文件在独立卡成功发送后计入。 */
   outboundSentPaths: Set<string>
   /** 已识别过的宿主 askusr marker 原文。assistant 文本是累积增量，
    * 不去重会在每次 delta 上重复建 ask 卡。 */
   hostAskMarkersSeen: Set<string>
-  /** Cloud uploads survive conversation-card rotations and settle before the turn closes.
-   * (上游) */
-  fileDelivery?: FileDeliveryHandle
+  /** Chat attachments (≤ 30 MB), like cloud uploads: settle before the turn closes, cancelled by stop/kill/restart. */
+  chatAttachments?: FileDeliveryHandle
+  /** Cloud uploads survive conversation-card rotations and settle before the turn closes. */  fileDelivery?: FileDeliveryHandle
 }
 
 export type Status = 'idle' | 'working' | 'awaiting_permission' | 'starting' | 'stopped'
@@ -296,8 +292,11 @@ export interface SessionOpts {
   }) => Promise<{ ok: boolean; chatId?: string; error?: string; join?: 'added' | 'present' }>
   /** Daemon hook:解散临时群 + 清掉它的 Session 对象(bye 用;chatId 供精确匹配解散)。
    * 外部群不能解散:`left` 表示会话已停止、机器人已退群,群留给群主手动解散;
-   * `ok` 为 false 且 `left` 时机器人已不在群里,本地清理失败要报到别处。 */
-  onDisbandTempSession?: (chatName: string, chatId: string) => Promise<{ ok: boolean; error?: string; left?: boolean }>
+   * `ok` 为 false 且 `left` 时机器人已不在群里,本地清理失败要报到别处。
+   * `lockTarget`:从别的群发起(wt 删除)时在目标群 actor 里确认空闲再停止、解散;bye 本身就在该群 actor 里,不设。 */
+  onDisbandTempSession?: (chatName: string, chatId: string, opts?: { lockTarget?: boolean }) => Promise<{ ok: boolean; error?: string; left?: boolean }>
+  /** Daemon hook:从别的群进入目标群的消息/卡片 actor 执行(wt 删除 WT 群)。等待有上限,超时不执行并报错。 */
+  runInChat?: <T>(chatId: string, task: () => Promise<T>) => Promise<T>
   /** Daemon-owned delegated Agents are outside Session.proc but must be
    * cancelled by stop/kill/restart and staged daemon shutdown. */
   onCancelAgentRuns?: (sessionName: string, chatId: string, reason: string) => Promise<void>

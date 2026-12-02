@@ -625,7 +625,9 @@ export class Session {
   private orphanAssistantCurrent = ''
   /** 恢复轮 openTurnCard 失败后置位:该轮此后再无卡,正文继续进孤儿缓冲直到
    *  result 纯文本兜底。区别于 openingTurn(仅开卡 await 窗口)。 */
-  private bgResumeCardless = false
+  bgResumeCardless = false
+  /** 取消过未完成的文件上传、还没在群里说过；同一次取消只说一次。 */
+  fileCancellationNoticeOwed = false
   /** result 抢在 openTurnCard 的 sendCard/id_convert await 窗口内到达 →
    *  置位;开卡 IIFE 落地后据此立即收尾,避免卡片永远悬挂、session 卡在
    *  working(旧代码对 user turn 也有此隐患,这里一并收口)。 */
@@ -878,6 +880,8 @@ export class Session {
   agyForwardPrompts = new Map<string, sessionAgy.AgyForwardRecord>()
   /** A stop/kill/restart ended the pending `compact`; its status card says so. */
   manualContextCompactionCancelled = false
+  /** 已把 compact 交给后端；之前取消只标记。 */
+  manualContextCompactionDispatched = false
   /** Claude Code Task 工具(TaskCreate/Update/List/Get)的累积任务板。codex
    * 的 TodoWrite 一次就带完整列表,直接渲染即可;但 Claude Code 把它拆成 4
    * 个单点工具,只有 TaskList 才有完整快照。这里跨 turn / rotate 累积一份
@@ -1049,6 +1053,8 @@ export class Session {
   }
   isRunning(): boolean { return !!this.proc && this.proc.isAlive() }
   currentProvider(): AgentProvider { return this.selectedProvider }
+
+  abandonModelCustomPrompt(): void { sessionModel.abandonModelCustomPrompt(this) }
 
   /** Work that makes replacing an otherwise idle process destructive. Keep
    * this as the single predicate for both the model picker and the final stop
@@ -2964,6 +2970,16 @@ export class Session {
     return true
   }
 
+  /** stop 落在开卡失败后无卡续写的恢复轮/⏰ 轮（`bgResumeCardless`）：后端这一轮还在跑，同样打断，不回「当前没有
+   * 正在执行的 turn」。没有卡可收尾：续窗立即结束，孤儿缓冲随打断作废、不兜底（同 kill），result 按打断丢弃。 */
+  stopCardlessTurn(): boolean {
+    if (!this.bgResumeCardless || this.currentTurn || this.openingTurn) return false
+    this.discardOrphanAssistant()
+    this.userInterrupted = true
+    this.interrupt()
+    return true
+  }
+
   private ownsTurnOpen(owner: TurnOpenOwner | TurnOpenTerminalStash): boolean {
     if (this.openingTurnOwner !== owner) return false
     if (!('proc' in owner)) return true
@@ -3074,7 +3090,7 @@ export class Session {
     return false
   }
 
-  private blockedProcessMessage(): string | null {
+  blockedProcessMessage(): string | null {
     const proc = this.blockedProc
     if (!proc) return null
     if (!proc.isAlive()) {
@@ -3676,6 +3692,13 @@ export class Session {
     let cancelled = false
     for (const delivery of this.fileDeliveries) cancelled = delivery.cancel(reason) || cancelled
     return cancelled
+  }
+
+  /** 停止、重启或群解散取消了未完成的文件上传后，在群里说一次「已取消…已上传文件保留」。 */
+  async announceFileCancellation(unsent: string[] = []): Promise<void> {
+    if (!this.fileCancellationNoticeOwed) return
+    this.fileCancellationNoticeOwed = false
+    await feishu.sendText(this.chatId, `🛑 已取消未完成的文件上传，已上传文件保留${unsent.length ? `（未发出：${unsent.join('、')}）` : ''}`)
   }
 
   private async stopUnlocked(reason = '已终止', opts: LifecycleProgressOpts = {}): Promise<void> {
@@ -4983,7 +5006,7 @@ export class Session {
     this.modelSettingsChange?.cancel('daemon 正在停止')
   }
 
-  private modelSettingsBlockReason(): string | null {
+  modelSettingsBlockReason(): string | null {
     const change = this.modelSettingsChange
     if (!change || change.proc !== this.proc || !change.proc.isAlive()) return null
     return change.phase === 'pending'

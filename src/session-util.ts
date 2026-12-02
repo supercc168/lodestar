@@ -55,7 +55,9 @@ export type LifecycleProgressOpts = {
   resumeIdentity?: ResumeIdentity
   /** Internal: binds preserve flags to one identity-bearing recovery. */
   preservedRecoveryToken?: object
-}
+  /** stop only: the group is gone (dissolved, or the bot left). Card endings and notices cannot be delivered and a
+   * failed one still waits out its one-minute recovery window, so stop only cleans up locally. */
+  chatGone?: boolean}
 
 export type WorktreeActionResult = { ok: boolean; message: string; card: object }
 export type ModelActionResult = {
