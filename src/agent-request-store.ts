@@ -194,6 +194,19 @@ export class AgentRequestStore {
     })
   }
 
+  /** 卡片初始化失败、Agent 根本没启动：该请求号从未被真正持有，释放后同一编号可安全重试。 */
+  release(owner: AgentRunOwner, requestId: string): void {
+    const record = this.findForProject(owner.name, requestId)
+    if (!record || record.owner_key !== agentOwnerKey(owner)) return
+    const key = requestKey(record.binding_id, record.request_id)
+    const previous = this.state.requests[key]
+    delete this.state.requests[key]
+    try { this.persist() } catch (error) {
+      this.state.requests[key] = previous
+      throw error
+    }
+  }
+
   markResolved(owner: AgentRunOwner, requestId: string, runId?: string): AgentRequestRecord {
     const record = this.requireOwned(owner, requestId)
     return this.updateRecord(record, next => {

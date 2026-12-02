@@ -128,7 +128,8 @@ export function neutralizeMarkdownImagesInCard<T>(value: T): T {
  *  彩色的场景(如 notify opts.text)用 downgradeExternalImagesForCardKit。
  *  保留 **粗体** / [文字](url) / 列表 / 代码块等合法 markdown。 */
 export function sanitizeMarkdownForCardKit(text: string): string {
-  return transformMarkdownProse(text, s => downgradeMathBlocksInProse(downgradeExternalImagesInProse(escapeHtmlEntities(s))))
+  return transformMarkdownProse(text, s => downgradeMathBlocksInProse(downgradeExternalImagesInProse(escapeHtmlEntities(s))),
+    c => c.replace(/<at\b/g, '<\u200bat'))
 }
 
 /** 飞书卡片 markdown 不渲染 LaTeX($$…$$ / \[…\] / \(…\) / $…$ 以及
@@ -154,5 +155,5 @@ function downgradeMathBlocksInProse(s: string): string {
  *  失败的根因是外链图片(img_key 被拒),不是 HTML 标签,故只防图片、保留
  *  <font> 等标签;代码块与行内 code 仍字面保留。 */
 export function downgradeExternalImagesForCardKit(text: string): string {
-  return transformMarkdownProse(text, downgradeExternalImagesInProse)
+  return transformMarkdownProse(text, downgradeExternalImagesInProse, c => c.replace(/<at\b/g, '<\u200bat'))
 }

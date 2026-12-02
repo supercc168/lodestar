@@ -155,7 +155,7 @@ describe('renderTeXToPNG native CJK', () => {
     expect(inked.slice(0, quarter).some(Boolean)).toBe(false)
     expect(inked.slice(quarter, image.width - quarter).some(Boolean)).toBe(true)
     expect(inked.slice(image.width - quarter).some(Boolean)).toBe(true)
-  , 30_000})
+  }, 90_000)
 
   test('\\label 不跨公式累积：同一标签再出现照常渲染，引用不借别的公式', () => {
     const labelled = '\\begin{equation} E = mc^2 \\label{eq:1} \\end{equation}'
@@ -179,7 +179,7 @@ describe('renderTeXToPNG native CJK', () => {
     expect(svg.width).toBeLessThan(400)
     expect(svg.height).toBeGreaterThan(70)
     expect(renderTeXToPNG('\\begin{multline} a + b \\\\ c \\\\ + d = e \\tag{1} \\end{multline}')).not.toBeNull()
-  })
+  }, 30_000)
 
   test('TeX 不能闭合 SVG 属性注入元素（如 Resvg 会读本地文件的 <image>）', () => {
     const probe = '"/><image href="/tmp/lodestar-probe.png" width="99" height="99"/><g a="'

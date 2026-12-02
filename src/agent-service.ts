@@ -509,6 +509,11 @@ export class AgentService {
           logError('agent-service: request admission outcome uncertain', error)
           throw new AgentRequestUncertainError(error)
         }
+        if ((error as { agentCardInitFailure?: boolean })?.agentCardInitFailure) {
+          // Agent 未启动的卡片失败不算一次请求：释放编号，重试照常执行。
+          this.requestStore.release(owner, request.requestId!)
+          throw error
+        }
         const current = this.requestStore.lookup(owner, request.requestId!, prepared.binding.binding_id)
         if (current?.state === 'cancel_requested' || current?.state === 'cancelled') {
           this.requestStore.markCancelled(owner, request.requestId!)
@@ -695,7 +700,10 @@ export class AgentService {
           .catch(finalizeError => logError('agent-service: card init failure finalization failed', finalizeError))
         await this.deps.sendTextRaw(owner.chatId, `❌ ${reason}`)
           .catch(noticeError => logError('agent-service: card init failure notice failed', noticeError))
-        throw error
+        // 标记成卡片初始化失败：withRequestId 据此释放请求号，调用方可用同一编号重试。
+        const failure = error instanceof Error ? error : new Error(String(error))
+        ;(failure as Error & { agentCardInitFailure?: boolean }).agentCardInitFailure = true
+        throw failure
       }
     }
     this.runs.set(runId, run)
