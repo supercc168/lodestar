@@ -1801,9 +1801,10 @@ export class Session {
    *  Set by rs history selection or from the live process, cleared after spawn. */
   claudeResumeAccountId: string | undefined
 
+  /** 存活 Codex 进程绑定的订阅账号；中转站（API 来源）进程不属于任何订阅账号（与 codex-reset 同按 boundCodexAccount 判定）。 */
   codexAccountId(): string {
-    return this.proc?.isAlive() && this.proc.provider === 'codex'
-      ? processCodexAccount(this.proc) : this.codexStartAccountOverride ?? codexAccounts.selected(this.sessionName)
+    const live = this.proc?.isAlive() && this.proc.provider === 'codex' ? boundCodexAccount(this.proc) : null
+    return live ?? this.codexStartAccountOverride ?? codexAccounts.selected(this.sessionName)
   }
 
   tokenSource(id: string | null | undefined): TokenSource | undefined {
@@ -3199,7 +3200,8 @@ export class Session {
       }
       const launchOwner = this.pendingConversationLaunch
       try {
-        if (this.proc?.isAlive() && this.proc.provider === 'codex' && processCodexAccount(this.proc) === accountId
+        // 中转站进程（`codex-account` 只改选择、来源被移出配置时仍在运行）不绑定订阅账号，不算「正在使用」默认账号。
+        if (this.proc?.isAlive() && this.proc.provider === 'codex' && boundCodexAccount(this.proc) === accountId
           && this.proc.turnRetry?.reason !== 'quota') {
           opts.onStatus?.(`✅ 正在使用「${codexAccounts.get(accountId).name}」`)
           return true

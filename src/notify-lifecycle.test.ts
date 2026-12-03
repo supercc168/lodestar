@@ -265,8 +265,8 @@ describe('versioned notify lifecycle', () => {
       onWaitingChanged: () => {},
       logError: () => {},
     })
-    expect((await runtime.open(notifyId, reg.chatId, 'ou_operator')).ok).toBe(false)
-    expect((await runtime.open(notifyId, reg.chatId, 'ou_operator')).ok).toBe(true)
+    expect((await runtime.open(notifyId, reg.chatId, 'ou_operator', 3)).ok).toBe(false)
+    expect((await runtime.open(notifyId, reg.chatId, 'ou_operator', 4)).ok).toBe(true)
     expect(await runtime.consume({
       chatId: reg.chatId,
       openId: 'ou_operator',
@@ -275,7 +275,7 @@ describe('versioned notify lifecycle', () => {
       createTime: Date.now(),
     })).toBe(true)
     expect(dispatches).toHaveLength(1)
-    expect((await runtime.open(notifyId, reg.chatId, 'ou_operator')).ok).toBe(false)
+    expect((await runtime.open(notifyId, reg.chatId, 'ou_operator', 4)).ok).toBe(false)
     const result = buildNotifyResult(get(notifyId)!) as any
     expect(result).toMatchObject({
       notify_id: notifyId,

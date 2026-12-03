@@ -1016,8 +1016,8 @@ async function handleCardAction(data: any, answer: CardActionAnswer<object> = as
       return await withNotifyLock(`notify:${notifyId}`, () => handleNotifyCallback(value, chatId, userId, actionMessageId))
     }
     const result = await withNotifyLock(`notify:${notifyId}`, () => value.kind === 'notify_reply'
-      ? notifyReplies.open(notifyId, chatId, userId)
-      : notifyReplies.cancel(notifyId, String(value.reply_id ?? ''), chatId, userId))
+      ? notifyReplies.open(notifyId, chatId, userId, value.version)
+      : notifyReplies.cancel(notifyId, String(value.reply_id ?? ''), chatId, userId, value.version))
     const response = withBusinessOutcome({
       toast: { type: result.ok ? 'success' : 'error', content: result.message },
       __cardActionPresented: result.presented === true,
