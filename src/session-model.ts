@@ -27,7 +27,6 @@ import {
   claudeModelIsApiRoute,
   claudeModelIsGrok,
   GROKCC_TOOL_COMPAT_EFFORT,
-  GROK_OFFICIAL_MAX_EFFORT,
 } from './claude-models'
 import {
   codexModelChoices,
@@ -217,13 +216,6 @@ const FIXED_MODEL_CHOICES = [
   },
   {
     provider: 'claude' as const,
-    model: 'claude:grok',
-    displayName: 'Claude · Grok 4.6 · 无痕',
-    description: 'Grok 4.6 · 无痕 Anthropic Messages · 官方最高 xhigh。',
-    effort: GROK_OFFICIAL_MAX_EFFORT as AgentReasoningEffort,
-  },
-  {
-    provider: 'claude' as const,
     model: 'claude:grokcc',
     displayName: 'Claude · Grok 4.6 · CatCodex',
     description: 'Grok 4.6 · CatCodex Anthropic Messages · 网关兼容 xhigh。',
@@ -258,8 +250,8 @@ function defaultFixedChoiceFor(provider: AgentProvider): SelectableModelChoice {
   return selectableModelChoices().find(c => c.provider === provider) ?? FIXED_MODEL_CHOICES[0]
 }
 
-/** 档位实际锁死的 effort:第三方路由优先用 config 声明的 effort；无痕 Grok
- * 锁 xAI 官方最高 xhigh(Grok 4.6)，CatCodex 锁网关兼容 xhigh。其它未配置时回落默认值。
+/** 档位实际锁死的 effort:第三方路由优先用 config 声明的 effort；CatCodex
+ * 锁网关兼容 xhigh。其它未配置时回落默认值。
  * picker 渲染、选择校验、归一化都走这里,保持三处一致。 */
 function resolvedEffort(item: SelectableModelChoice): AgentReasoningEffort {
   if (item.provider === 'claude') {
@@ -305,15 +297,12 @@ function selectableModelChoices() {
   return [...FIXED_MODEL_CHOICES, ...selectableCodexModelChoices(), ...selectableDshModelChoices()]
 }
 
+/** 旧 codex:grok* / 裸 grok 配置迁到同名 Claude 档位:只认同名固定档位,
+ * 不跨 provider 换档位(已下线的 grok 档位回落到 Claude 登录默认档)。 */
 function configuredClaudeGrokChoice(legacyModel: string | null | undefined) {
   const slug = legacyModel?.replace(/^(?:claude|codex):/i, '') ?? ''
-  const candidates = [`claude:${slug}`, 'claude:grok', 'claude:grokcc']
-  return candidates
-    .map(model => FIXED_MODEL_CHOICES.find(choice => choice.provider === 'claude' && choice.model === model))
-    .find(choice => choice
-      && claudeModelConfigured(choice.model)
-      && claudeModelIsGrok(choice.model))
-    ?? null
+  const choice = FIXED_MODEL_CHOICES.find(c => c.provider === 'claude' && c.model === `claude:${slug}`)
+  return choice && claudeModelConfigured(choice.model) && claudeModelIsGrok(choice.model) ? choice : null
 }
 
 function isPersistedCodexGrok(model: string | null | undefined): boolean {

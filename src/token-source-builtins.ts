@@ -24,7 +24,6 @@ import './token-source-deepseek'
 import './token-source-openrouter'
 import './token-source-dsh'
 import './token-source-dsh-glm'
-import './token-source-grok-wuhen'
 import './token-source-agy'
 
 /** 遍历已登记 factory 构建 source 实例,注册到 instance registry。

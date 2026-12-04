@@ -18,7 +18,7 @@ Lodestar 通过 `AgentProcess` 接口连接 Codex app-server、Claude Agent SDK�
 - `model` 命令展示固定档位（现状，见 `src/session-model.ts` 的 `FIXED_MODEL_CHOICES`）：
   - `claude:fable`（Fable 5）/ `claude:opus`（Opus 5）：官方登录档位，直传 `claude-fable-5` / `claude-opus-5`，走用户 Anthropic 登录态，绝不注入 API key，effort 锁 max。
   - `claude:glm`：第三方 API 路由，token 配在 `[claude.models.glm]`，spawn 时注入 `ANTHROPIC_*` env，effort 跟随 config（如 xhigh）；未配 token 时 picker 可见但选择被拦截。
-  - `claude:grok` / `claude:grokcc`：Wuhen / CatCodex 的 Grok Anthropic Messages 路由，统一由 Claude Agent SDK 启动；无痕档锁官方最高 `xhigh`，CatCodex 档锁网关兼容 `xhigh`，并都设置 `thinking: disabled` 以关闭 Claude 专属 adaptive 控制。
+  - `claude:grokcc`：CatCodex 的 Grok Anthropic Messages 路由，由 Claude Agent SDK 启动，锁网关兼容 `xhigh`，设置 `thinking: disabled` 以关闭 Claude 专属 adaptive 控制。（无痕 wuhen 档位已下线，`[claude.models.grok]` 即使是旧配置也不再进入模型面板。）
   - `codex`（GPT-5.6 Sol）：Codex app-server 后端，内建档 effort 锁 `max`；`[codex.models.*]` 可提供非 Grok 的第三方 API 档位。
   - `claude:deepseek`（2026-08-13 复活）：DeepSeek 官网 Anthropic 兼容端点（`[claude.models.deepseek]`），主力 `deepseek-v4-pro[1m]`，haiku/子 agent 锁 `deepseek-v4-flash`，effort 锁 `max`；详见 `DEEPSEEK_V4_PRO_INTEGRATION.md`。
   - （早期的 `claude:default` 已随二元化 / per-model 路由下线。）
@@ -40,7 +40,7 @@ Lodestar 通过 `AgentProcess` 接口连接 Codex app-server、Claude Agent SDK�
 主动压缩没有固定完成时限，以完成事件为准，进程退出或报错时失败。Claude 只有原生 `compact_boundary` 算压缩成功，普通 `result` 事件不能代替完成通知；其他原生结果都会结束等待：`Not enough messages to compact` 或 `No messages to compact` 视为无需压缩，原生返回的取消、跳过或失败文本按失败显示，等待期间的错误 `result` 和进程退出立即失败。压缩期间收到的 `stop`、`kill`、`restart`、`clear` 会先中断压缩，用户可见行为见[群内命令](usage.md#群内命令)。
 
 ## Claude Model Profiles
-内置档位位于 `src/claude-models.ts`:官方 `fable`(Fable 5)/ `opus`(Opus 5)走用户的 Anthropic 登录态、绝不注入 API key;`glm`、`grok`、`grokcc` 是第三方 API 路由，token 在 `config.toml` 对应的 `[claude.models.*]` 配置。也可在 `config.toml` 覆盖档位或加新档位:
+内置档位位于 `src/claude-models.ts`:官方 `fable`(Fable 5)/ `opus`(Opus 5)走用户的 Anthropic 登录态、绝不注入 API key;`glm`、`grokcc` 是第三方 API 路由，token 在 `config.toml` 对应的 `[claude.models.*]` 配置。也可在 `config.toml` 覆盖档位或加新档位:
 
 ```toml
 # 新群默认档位(可选;不写则默认 fable 登录档位)
@@ -54,12 +54,6 @@ auth_token = "<GLM API key>"
 model      = "glm-5.3"      # 直连智谱,1M 上下文(lodestar 注入 MAX_CONTEXT_TOKENS)
 effort     = "max"            # GLM-5.3 最高思维;官方登录档位锁 max
 
-[claude.models.grok]
-base_url   = "https://api.wuhen-ai.com"
-auth_token = "<Wuhen token>"
-model      = "grok-4.6"
-effort     = "xhigh"
-
 [claude.models.grokcc]
 base_url   = "https://catcodexapi.com" # Claude SDK 使用根地址，不追加 /v1
 auth_token = "<CatCodex token>"
@@ -69,7 +63,7 @@ effort     = "xhigh"
 
 模型路由的真相源是 `config.toml` 的 `[claude.models.*]`(第三方 per-model token 路由):`ClaudeAgentProcess.buildSpawnEnv` 只在 GLM 一类 API 档位 spawn 时注入 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN`,官方 Fable 5 / Opus 登录档位保持干净凭据基线。随后两类档位都会设置 `GSD_RUNTIME=claude`。第一方登录档按飞书当前选定主力注入子 agent alias：选 Fable 5 → fable/opus/sonnet 全为 `claude-fable-5`、haiku=`claude-sonnet-5`；选 Opus 5 → fable/opus/sonnet 全为 `claude-opus-5`、haiku=`claude-sonnet-5`（选 Opus 不注入 Fable，选 Fable 不注入 Opus）；第三方 API 档则把四个 alias 全部锁到当前 profile.model,避免官方 Claude id 泄漏到兼容端点。`[claude.models.*]` 的字段仅认 `display_name / description / model / base_url / auth_token / api_key / route / effort` 以及扁平 `env_<NAME>`；第三方档即使在 config 中分开声明四种 alias,也会在 spawn 边界收敛为当前 model。**别把第三方 env 写进 `~/.claude/settings.json`**:SDK 经 `settingSources:['user']` 会加载它、污染登录档位;`[claude.env]` 仅作可选 escape hatch。
 
-Grok 只属于 Claude backend。[xAI 官方 reasoning 文档](https://docs.x.ai/developers/model-capabilities/text/reasoning)规定 Grok 4.6 effort 为 `low` / `medium` / `high`(默认) / `xhigh`——`xhigh` 是 Grok 4.6 新增的官方最高档(4.5 只有 low/medium/high)。无痕路由按官方最高 `xhigh` 启动；CatCodex 的 Anthropic 网关在 `high` 下可返回纯文本并忽略工具调用，而 `xhigh + thinking: disabled` 连续完成 raw 强制工具选择及 SDK `tool_use/tool_result`，因此 CatCodex 档位锁定 `xhigh`(4.6 起与官方档恰好一致)。两路的 `thinking: { type: "disabled" }` 都只为避免兼容端点接收 Claude 专属 adaptive-thinking 协议，不关闭 Grok 自身 reasoning。失败仍以原始错误暴露，不静默换模型/provider。任何 `[codex.models.*]` 中真实 model id 为 `grok-*` 的 profile 都不进入 picker/TokenSource，Codex spawn 边界也会直接拒绝；旧 `codex:grok*` 持久选择恢复时迁到同名 Claude 档位。
+Grok 只属于 Claude backend（目前内置档位为 CatCodex）。[xAI 官方 reasoning 文档](https://docs.x.ai/developers/model-capabilities/text/reasoning)规定 Grok 4.6 effort 为 `low` / `medium` / `high`(默认) / `xhigh`——`xhigh` 是 Grok 4.6 新增的官方最高档(4.5 只有 low/medium/high)。CatCodex 的 Anthropic 网关在 `high` 下可返回纯文本并忽略工具调用，而 `xhigh + thinking: disabled` 连续完成 raw 强制工具选择及 SDK `tool_use/tool_result`，因此 CatCodex 档位锁定 `xhigh`(4.6 起与官方档恰好一致)。`thinking: { type: "disabled" }` 只为避免兼容端点接收 Claude 专属 adaptive-thinking 协议，不关闭 Grok 自身 reasoning。失败仍以原始错误暴露，不静默换模型/provider。任何 `[codex.models.*]` 中真实 model id 为 `grok-*` 的 profile 都不进入 picker/TokenSource，Codex spawn 边界也会直接拒绝；旧 `codex:grok*` 持久选择恢复时迁到同名 Claude 档位（无痕 `grok` 档位已下线，`codex:grok` 回落到 Claude 登录默认档）。
 
 可执行文件解析:`resolveClaudeExecutableConfig({ apiRoute })` 默认自动查找 `claude`(`~/.local/npm-global/bin` → `~/.local/bin` → PATH → SDK 自带)。`config.toml` 设 `[claude].bin`(支持 `~`)可显式覆盖,路径不存在时 `sendInitialize` 直接抛错,不静默回退。若配置的是 Unix `reclaude`,Lodestar 不把它直接传给 SDK(直接传会退回 CLI stream-json,丢失 dialog/control 协议),而是给 SDK 提供的 native command 建一个临时 PATH shim,再由 reclaude 注入 proxy/CA 后查找这个 `claude`;日志为 `executable=config-reclaude-sdk-native:<路径>`。**关键:第三方 API 路由(GLM/Grok 等,`route:api`)会强制绕开 `[claude].bin`、使用 SDK 自带 native 入口** —— reclaude 的 gateway 会把注入的 `ANTHROPIC_BASE_URL` 劫持回官方 Anthropic,第三方 model id 在官方 deployment 上不存在。官方登录档位走 reclaude + SDK native shim,第三方走 SDK native 直连端点。
 
@@ -176,7 +170,7 @@ GLM、DeepSeek、OpenRouter 等来源先清除冲突的 Anthropic 环境变量�
 `[projects.<name>]` 的 `cwd` 对所有后端生效；`setting_sources`、`strict_mcp` 用于 Claude，`tools`、`load_project_mcp` 用于 Claude 和 DSH 主会话。Claude 主会话默认发现项目 `.mcp.json`。排除 user settings 的 Claude 会话通过 SDK 本地插件加载 daemon 管理的 Skill，安装内容统一由 `managed-skills.ts` 生成。
 
 - 启动时机：Claude SDK 在没有第一条 user input 前不会发 `system/init`，所以 `hi` 启动 Claude 后不会强等 init；首条消息触发 init 和真实 session id。
-- 模型项:Claude 暴露 Fable 5、Opus 5、GLM，以及 Grok 无痕/CatCodex API 档位；登录档位与第三方 profile 各自解析明确的 SDK model id 和环境。Codex 不暴露或启动 Grok。
+- 模型项:Claude 暴露 Fable 5、Opus 5、GLM，以及 CatCodex Grok API 档位；登录档位与第三方 profile 各自解析明确的 SDK model id 和环境。Codex 不暴露或启动 Grok。
 - resume id：Claude `session_id` 与 Codex thread id 分开保存；切换 provider 不共享上下文。
 - compact：Claude SDK 始终没有暴露 Codex `thread/compact/start` 的等价触发接口(0.3.222 仍未);但 CLI 内建 `/compact` slash command 支持 `supportsNonInteractive`,故 `compactThread()` 改为 push 一条 `/compact` user 消息、由 CLI 本地执行压缩,完成后 emit `compact_boundary → context_compacted`,与 Codex 走同一套 `session-compact.ts` 收尾。差异:对话太短时 CLI 回 "Not enough messages to compact." 而不发 `compact_boundary`,watch 的 result 兜底(claude-only)以 no-op 收尾,卡片显示「⚪ 上下文太少,无需压缩」,不干等 120s 超时。
 - ask：Codex 的 `[[askusr: ...]]` host marker 不给 Claude 使用；Claude 的 ask 来自 SDK `AskUserQuestion` / user-dialog，仍渲染成同一套飞书问答卡。
@@ -224,10 +218,9 @@ Lodestar 每次启动 Claude SDK 子进程时自动设置 `CLAUDE_CODE_ENABLE_TO
 2026-07-29 Grok Claude-only 路由验证：
 
 - SDK 固定 `@anthropic-ai/claude-agent-sdk@0.3.220`（内置 Claude Code `2.1.220`），本机全局 Claude Code `2.1.201`。同一套已安装 SDK 对 CatCodex 既完成过完整 tool-use/tool-result，也出现过 `Content block not found`，故不能归因于一个确定的本机版本不兼容。
-- `claude:grok`（Wuhen）用官方 `high + disabled` 时，原始协议与 SDK 均完成 text/tool-use/tool-result，工具内观测到 `CLAUDE_EFFORT=high`，`rawPassed/sdkPassed/passed` 均为 true。
 - `claude:grokcc` 使用 `https://catcodexapi.com` 根地址 + `grok-4.5`；`/v1` 会让 SDK 报模型不存在/无权限，直接请求内部 `grok-4.5-build-free` 又得到 503。`high + disabled` 连续两轮均只返回文本、没有 SDK tool-use，其中一轮连原始强制 tool choice 也未兑现。
 - Claude SDK 类型说明：`high` 是通用深度推理默认档；`xhigh` 官方只对指定 Claude 模型原生生效，其他模型通常回退到 `high`。但 CatCodex 网关对这两个入参产生了可观测的工具行为差异，因此该路由保留 `xhigh` 作为传输兼容参数，而不是把它解释为 xAI reasoning 档位。
-- CatCodex 的 `xhigh + disabled` 连续两轮均确认 `queryEffort=xhigh`、`queryThinking=disabled`，原始强制 tool choice 与 SDK text/tool-use/tool-result 全链路通过；Wuhen 的 `high + disabled` SDK 工具闭环也通过。两条流仍可看到 thinking，符合 Grok 4.5 reasoning 不能关闭的官方语义。
+- CatCodex 的 `xhigh + disabled` 连续两轮均确认 `queryEffort=xhigh`、`queryThinking=disabled`，原始强制 tool choice 与 SDK text/tool-use/tool-result 全链路通过。流里仍可看到 thinking，符合 Grok 4.5 reasoning 不能关闭的官方语义。
 - Grok/TokenSource/Session 定向测试 `13 pass / 0 fail`，全部发布产物构建成功；全量 `bun test` 为 `942 pass / 1 fail`，唯一失败是未修改的 `install/yiui-gsd/yiui-gsd.test.ts` mtime 亚毫秒精度断言（目标文件系统截断为整数毫秒），与既有基线一致。
 
 ## Codex API 档位（`[codex.models.*]`）

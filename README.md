@@ -40,15 +40,9 @@ effort     = "max"             # GLM-5.3 最高思维
 
 `base_url` + `auth_token` 只注入 GLM 档位,Fable 5 / Opus 登录档位保持干净、绝不带 token。其它第三方路由照 `[claude.models.<名>]` 加即可。
 
-**Grok 档位怎么配**:Grok 只走 Claude Agent SDK，不走 Codex。无痕与 CatCodex 分别配置成两个 Claude API 档位：
+**Grok 档位怎么配**:Grok 只走 Claude Agent SDK，不走 Codex。CatCodex 配成一个 Claude API 档位(无痕 wuhen 档位已下线，旧的 `[claude.models.grok]` 不再出现在模型面板)：
 
 ```toml
-[claude.models.grok]
-base_url   = "https://api.wuhen-ai.com"
-auth_token = "<你的 Wuhen token>"
-model      = "grok-4.6"
-effort     = "xhigh"
-
 [claude.models.grokcc]
 base_url   = "https://catcodexapi.com" # Claude SDK 使用根地址，不追加 /v1
 auth_token = "<你的 CatCodex token>"
@@ -56,7 +50,7 @@ model      = "grok-4.6"
 effort     = "xhigh" # CatCodex 网关工具调用兼容参数
 ```
 
-[xAI 官方 reasoning 文档](https://docs.x.ai/developers/model-capabilities/text/reasoning)为 Grok 4.6 定义的 effort 是 `low` / `medium` / `high`(默认) / `xhigh`——`xhigh` 是 Grok 4.6 新增的官方最高档(4.5 只有 low/medium/high)。无痕路由经 Claude SDK 使用官方最高 `xhigh`；CatCodex 的 Anthropic 网关在实测中 `high` 下会返回纯文本、忽略工具调用，只有 `xhigh` 能稳定兑现 Claude Code 工具调用，因此该档位锁 `xhigh`(4.6 起与官方档恰好一致)。两路都设置 `thinking: disabled`，只避免附加 Claude 专属 adaptive-thinking 协议，不关闭 Grok 自身 reasoning。上游若失败，错误会原样显示，不会静默切到其它模型。旧 `[codex.models.grok*]` 不再进入模型面板，启动边界也会拒绝。
+[xAI 官方 reasoning 文档](https://docs.x.ai/developers/model-capabilities/text/reasoning)为 Grok 4.6 定义的 effort 是 `low` / `medium` / `high`(默认) / `xhigh`——`xhigh` 是 Grok 4.6 新增的官方最高档(4.5 只有 low/medium/high)。CatCodex 的 Anthropic 网关在实测中 `high` 下会返回纯文本、忽略工具调用，只有 `xhigh` 能稳定兑现 Claude Code 工具调用，因此该档位锁 `xhigh`(4.6 起与官方档恰好一致)。该档位设置 `thinking: disabled`，只避免附加 Claude 专属 adaptive-thinking 协议，不关闭 Grok 自身 reasoning。上游若失败，错误会原样显示，不会静默切到其它模型。旧 `[codex.models.grok*]` 不再进入模型面板，启动边界也会拒绝。
 
 ## 快速开始
 

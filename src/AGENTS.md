@@ -39,7 +39,7 @@
 | `codex-usage.ts` | 解析 app-server token usage payload，并计算 per-turn absolute total 差值与有效 token。 |
 | `codex-compaction.ts` | 解析多种 app-server / raw response context compaction 事件，并输出统一 `ContextCompactedNotification`。 |
 | `claude-agent-process.ts` | 实现 `AgentProcess` 的 Claude 后端：用 `@anthropic-ai/claude-agent-sdk` 的 `query({ prompt: AsyncIterable })` streaming-input 长驻进程，把 SDK message（`system/init`、assistant text/tool_use、`tool_result`、`result`、`compact_boundary`）映射为统一 Session 事件；`permissionMode: default` + `canUseTool` 回调：`AskUserQuestion` 经 canUseTool 下发、host 拦下渲染卡片并回填 answers，其余工具秒放；`PostToolUseFailure` 在第 2 次相同失败时注入纠错上下文；启动前 `assertClaudeCodeAvailable` 检查 `claude` 可执行文件。 |
-| `claude-models.ts` | Claude model profile：内置 Fable/Opus 登录档与 `glm` / `grok` / `grokcc` API 档，可由 `config.toml` 的 `[claude.models.*]` 覆盖/新增；`resolveClaudeSdkModel` 返回当前档位的真实 SDK model id。spawn 时第一方 alias 按飞书主力（Fable 或 Opus）+ light Sonnet 5 注入（选 Opus 不注入 Fable），第三方 API 档的四个 alias 全部锁回当前 model；无痕 Grok 使用官方最高 `xhigh`，CatCodex 使用网关兼容 `xhigh`，两者都禁用 Claude adaptive thinking。 |
+| `claude-models.ts` | Claude model profile：内置 Fable/Opus 登录档与 `glm` / `grokcc` API 档，可由 `config.toml` 的 `[claude.models.*]` 覆盖/新增；`resolveClaudeSdkModel` 返回当前档位的真实 SDK model id。spawn 时第一方 alias 按飞书主力（Fable 或 Opus）+ light Sonnet 5 注入（选 Opus 不注入 Fable），第三方 API 档的四个 alias 全部锁回当前 model；CatCodex 使用网关兼容 `xhigh` 并禁用 Claude adaptive thinking（无痕 wuhen 档位已下线，旧 `[claude.models.grok]` 不再产生固定档位）。 |
 | `codex-models.ts` | Codex API model profile：解析 `[codex.models.*]`，生成隔离的 app-server provider、wire API、真实 model id 与 key env。真实 model id 为 `grok-*` 的旧 profile 只用于识别迁移，不进入 picker/TokenSource，Codex spawn 边界直接拒绝。 |
 | `token-source.ts` | TokenSource **适配层**（非上游全量 registry）：把 `claude-models` / `codex-models` 与内建 login 档收敛为统一 `resolveTokenSource(provider, model)`；提供 `resolveClaudeSpawnEnv`（scrub ANTHROPIC_* → api 才注入 → tier lock + `GSD_RUNTIME`）、`resolveCodexSpawnOverrides`、`resolveUsageSource`。真相源仍是 `[claude.models.*]`/`[codex.models.*]`，**不**引入 `[token_source.*]` TOML，**不**改 `model` 面板 UX。reclaude 等包装器仍走 `[claude] bin`；API 路由用 `isApiRoute()` 绕开。 |
 | `card-action.ts` | Card action 回调响应辅助；生产 WS 路径用 `{ card: { type: "raw", data: newCard } }` 立即替换 JSON 卡片，避免 200672、裸卡片或提前 patch 导致模型/effort 面板闪退。 |
@@ -61,7 +61,7 @@
 | `version-cli.ts` | `lodestar version` 入口，输出 Lodestar 和 Codex CLI 版本。 |
 | `usage.ts` | 临时 app-server 请求 Codex/ChatGPT 使用额度；保留最新快照，只在收到新值时覆盖。 |
 | `glm-usage.ts` | GLM Coding Plan 用量快照（给 `hi` console 的 Claude/GLM 后端用）：直打 GLM 官方 `quota/limit` monitor API，凭据从 `~/.claude/settings.json` 的 env 读 `ANTHROPIC_AUTH_TOKEN`/`ANTHROPIC_BASE_URL` 判平台（open.bigmodel.cn / api.z.ai）；无凭据/非 GLM/限流/网络各自显式 MISS，绝不假数据，与 `usage.ts` 的 snapshot 模式对齐。 |
-| `claude-provider-usage.ts` | Claude 第三方 API 渠道额度（`hi` console 的 Grok 档）：CatCodex/NewAPI 走 `GET /api/usage/token`，无痕等 CCSwitch 兼容走 `GET /v1/usage`；凭据与 spawn 同源自 `[claude.models.*]`；不限/余额/累计消耗按接口原样展示，不把 NewAPI quota 单位换算成美元。 |
+| `claude-provider-usage.ts` | Claude 第三方 API 渠道额度（`hi` console 的 Grok 档）：CatCodex/NewAPI 走 `GET /api/usage/token`，其他 CCSwitch 兼容站点走 `GET /v1/usage`；凭据与 spawn 同源自 `[claude.models.*]`；不限/余额/累计消耗按接口原样展示，不把 NewAPI quota 单位换算成美元。 |
 | `sysinfo.ts` | 读取主机 CPU、内存、磁盘和 AI 相关 systemd service 状态，供控制台卡片展示。 |
 | `pid-guard.ts` | PID 文件和进程 cmdline marker 校验，防止误认复用 PID。 |
 | `context-window.ts` | 根据模型和 token usage 估算 context window 占用。 |
@@ -84,7 +84,7 @@
 - 修改 `src/` 代码时，**不得**为了验证卡片/交互效果而去停止、重启、切换或并行接管 live daemon；用户若只说“测试”“预览”“发一张看看”，一律视为**未授权**。只有用户明确点名对应 daemon/service 操作时才能执行。
 - `wt` 命令的 Git 操作集中在 `worktree.ts`；不要在 `session.ts` 里散写 `git` shell 命令。
 - `agy <prompt>` 的 CLI 参数、PATH 和 Git 快照集中在 `agy-task.ts`；session 侧进程生命周期、输出收集、状态刷新和卡片接线集中在 `session-agy.ts`。
-- `model` 命令为固定选项(codex 内建=gpt-5.6-sol/max、claude 第一方=Fable 5/Opus 5 均 max、glm=effort 随 config、Grok 无痕=官方最高 xhigh、CatCodex=网关兼容 xhigh),effort 锁死一键生效,不动态拉取 `model/list`；Grok 不得走 Codex。
+- `model` 命令为固定选项(codex 内建=gpt-5.6-sol/max、claude 第一方=Fable 5/Opus 5 均 max、glm=effort 随 config、CatCodex=网关兼容 xhigh),effort 锁死一键生效,不动态拉取 `model/list`；Grok 不得走 Codex。无痕 wuhen Grok 已下线，不再有 `claude:grok` 固定项。
 - 连续失败工具熔断在 `tool-failure-loop.ts` 保持纯检测，在 `Session` 统一执行第三次软中断/卡片终态/真人队列续投；Claude 的第二次纠错提示留在 SDK `PostToolUseFailure` hook。不要把它并入 Codex-only turn watchdog，也不要自动重放失败任务。
 - Claude/Codex spawn 凭据与 model 注入经 `token-source.ts` 单入口；新增档位仍写 `[claude.models.*]`/`[codex.models.*]` 与 `claude-models`/`codex-models` profile，不要平行再加一套 `[token_source.*]` 配置。委派 worker 同样只走 `resolveTokenSource*`。
 - `agent-*` 是主 Agent 委派任意普通任务的闭环：身份=本地固定档位，不是动态 Token Source 目录；一 prompt 多 `--identity` 同一 run。不要恢复 reviewers 命令、consult CLI 或 consult 卡。`agy` 三文件（`session-agy.ts` / `agy-task.ts` / `cards/agy.ts`）保持独立任务语义。

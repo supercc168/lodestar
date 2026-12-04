@@ -137,7 +137,7 @@ export function providerFromModel(model: string | null | undefined): AgentProvid
 /** Quota source for the actual runtime profile. Claude login models and
  * non-GLM relays do not share GLM Coding Plan quota, so they must not inherit
  * the daemon-wide GLM snapshot merely because they use the Claude backend.
- * Grok 无痕/CatCodex 等 `claude:grok*` 走 provider 渠道余额。
+ * CatCodex 等 `claude:grok*` 走 provider 渠道余额(CCSwitch 兼容站点同样走这里)。
  * TokenSource 适配层 resolveUsageSource 与此同规则(token-source.ts 委托本函数,
  * 避免 agent-process ↔ token-source 循环依赖)。 */
 export function usageSourceForAgent(

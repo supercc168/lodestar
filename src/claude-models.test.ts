@@ -279,7 +279,7 @@ describe('Claude Grok API profiles', () => {
     ;(config.claude as any).models = prevModels
   })
 
-  test('无痕与 CatCodex 都解析为 Claude API Grok 档位', () => {
+  test('自定义 grok 档位与 CatCodex 都解析为 Claude API Grok 档位', () => {
     for (const [name, baseUrl, effort] of [
       ['grok', 'https://api.wuhen-ai.com', 'xhigh'],
       ['grokcc', 'https://catcodexapi.com', 'xhigh'],
@@ -314,9 +314,13 @@ describe('Claude Grok API profiles', () => {
     expect(env.CLAUDE_CODE_ATTRIBUTION_HEADER).toBe('0')
   })
 
-  test('未配置时两个内建 Grok 档位保持 API route 且不可选择', () => {
+  test('未配置时内建 Grok 档位只保留 CatCodex，且不可选择', () => {
     ;(config.claude as any).models = {}
-    for (const model of ['claude:grok', 'claude:grokcc']) {
+    // 无痕档位已随 wuhen 移除:既不是内建档位，也不再解析出 API 路由。
+    expect(claudeModelIsApiRoute('claude:grok')).toBe(false)
+    expect(claudeModelConfigured('claude:grok')).toBe(true)
+    expect(claudeModelEnv('claude:grok')).toEqual({})
+    for (const model of ['claude:grokcc']) {
       expect(claudeModelIsApiRoute(model)).toBe(true)
       expect(claudeModelConfigured(model)).toBe(false)
       expect(claudeModelIsGrok(model)).toBe(false)

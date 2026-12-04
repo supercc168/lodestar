@@ -9267,11 +9267,10 @@ describe('normalizeFixedModelSelection ([codex.models.*] api 档位)', () => {
 })
 
 describe('Grok routes through Claude', () => {
-  test('旧 codex:grok/grokcc 持久选择迁到同名 Claude API 档位', () => {
+  test('旧 codex:grokcc 持久选择迁到同名 Claude API 档位；已下线的 codex:grok 回落 Fable', () => {
     const prevClaude = config.claude.models
     const prevCodex = config.codex.models
     ;(config.claude as any).models = {
-      grok: { model: 'grok-4.6', base_url: 'https://api.wuhen-ai.com', auth_token: 'w', effort: 'xhigh' },
       grokcc: { model: 'grok-4.6', base_url: 'https://catcodexapi.com', auth_token: 'c', effort: 'xhigh' },
     }
     ;(config.codex as any).models = {
@@ -9284,19 +9283,27 @@ describe('Grok routes through Claude', () => {
       },
     }
     try {
-      for (const name of ['grok', 'grokcc']) {
-        const effort = 'xhigh'
-        expect(normalizePersistedModelSelection('codex', `codex:${name}`, 'max')).toEqual({
-          provider: 'claude',
-          model: `claude:${name}`,
-          effort,
-        })
-        expect(normalizePersistedModelSelection('claude', `claude:${name}`, 'max')).toEqual({
-          provider: 'claude',
-          model: `claude:${name}`,
-          effort,
-        })
-      }
+      const effort = 'xhigh'
+      expect(normalizePersistedModelSelection('codex', 'codex:grokcc', 'max')).toEqual({
+        provider: 'claude',
+        model: 'claude:grokcc',
+        effort,
+      })
+      expect(normalizePersistedModelSelection('claude', 'claude:grokcc', 'max')).toEqual({
+        provider: 'claude',
+        model: 'claude:grokcc',
+        effort,
+      })
+      expect(normalizePersistedModelSelection('codex', 'codex:grok', 'max')).toEqual({
+        provider: 'claude',
+        model: 'claude:fable',
+        effort: 'max',
+      })
+      expect(normalizePersistedModelSelection('claude', 'claude:grok', 'max')).toEqual({
+        provider: 'claude',
+        model: 'claude:fable',
+        effort: 'max',
+      })
     } finally {
       ;(config.claude as any).models = prevClaude
       ;(config.codex as any).models = prevCodex
@@ -9351,12 +9358,11 @@ describe('configuredDefaultSelection ([codex] api 档位)', () => {
     }
   })
 
-  test('default_model=codex:grok 迁到 Claude，无前缀 grokcc 直接选 Claude', () => {
+  test('default_model=codex:grok 已下线回落默认；无前缀 grokcc 直接选 Claude', () => {
     const prevClaudeModels = config.claude.models
     const prevModels = config.codex.models
     const prevDefault = config.claude.defaultModel
     ;(config.claude as any).models = {
-      grok: { model: 'grok-4.6', base_url: 'https://api.wuhen-ai.com', auth_token: 'w', effort: 'xhigh' },
       grokcc: { model: 'grok-4.6', base_url: 'https://catcodexapi.com', auth_token: 'c', effort: 'xhigh' },
     }
     ;(config.codex as any).models = {
@@ -9370,11 +9376,7 @@ describe('configuredDefaultSelection ([codex] api 档位)', () => {
     }
     try {
       ;(config.claude as any).defaultModel = 'codex:grok'
-      expect(configuredDefaultSelection()).toEqual({
-        provider: 'claude',
-        model: 'claude:grok',
-        effort: 'xhigh',
-      })
+      expect(configuredDefaultSelection()).toBeNull()
       ;(config.claude as any).defaultModel = 'grokcc'
       expect(configuredDefaultSelection()).toEqual({
         provider: 'claude',
@@ -11827,10 +11829,11 @@ describe('Session provider switching', () => {
     }
   })
 
-  test('model 选择器只通过 Claude 展示无痕与 CatCodex Grok', () => {
+  test('model 选择器只在 Claude 展示 CatCodex Grok，无痕档位已下线', () => {
     const prevClaude = config.claude.models
     const prevCodex = config.codex.models
     ;(config.claude as any).models = {
+      // 旧 wuhen 档位即使仍有配置也不再出现在选择器里。
       grok: { model: 'grok-4.6', base_url: 'https://api.wuhen-ai.com', auth_token: 'w', effort: 'xhigh' },
       grokcc: { model: 'grok-4.6', base_url: 'https://catcodexapi.com', auth_token: 'c', effort: 'xhigh' },
     }
@@ -11853,7 +11856,7 @@ describe('Session provider switching', () => {
       expect(claudeModels).toContain('claude:opus')
       expect(claudeModels).toContain('claude:fable')
       expect(claudeModels).toContain('claude:glm')
-      expect(claudeModels).toContain('claude:grok')
+      expect(claudeModels).not.toContain('claude:grok')
       expect(claudeModels).toContain('claude:grokcc')
       for (const c of choices.filter((c: any) => c.provider === 'claude' && !c.model.includes('grok'))) {
         expect(c.efforts.map((e: any) => e.effort)).toEqual(['max'])
@@ -11861,10 +11864,6 @@ describe('Session provider switching', () => {
       const glm = choices.find((c: any) => c.model === 'claude:glm')
       expect(glm!.description).toContain('[claude.models.glm]')
       expect(choices.some((c: any) => c.provider === 'codex' && c.model.includes('grok'))).toBe(false)
-      expect(choices.find((c: any) => c.model === 'claude:grok')).toMatchObject({
-        provider: 'claude', displayName: 'Claude · Grok 4.6 · 无痕',
-        efforts: [{ effort: 'xhigh' }],
-      })
       expect(choices.find((c: any) => c.model === 'claude:grokcc')).toMatchObject({
         provider: 'claude', displayName: 'Claude · Grok 4.6 · CatCodex',
         efforts: [{ effort: 'xhigh' }],
@@ -11916,14 +11915,13 @@ describe('Session provider switching', () => {
     }
   })
 
-  test('飞书点击两个 Grok 档位都持久为 provider=claude', async () => {
+  test('飞书点击 CatCodex Grok 档位持久为 provider=claude', async () => {
     const prev = config.claude.models
     ;(config.claude as any).models = {
-      grok: { model: 'grok-4.6', base_url: 'https://api.wuhen-ai.com', auth_token: 'w', effort: 'xhigh' },
       grokcc: { model: 'grok-4.6', base_url: 'https://catcodexapi.com', auth_token: 'c', effort: 'xhigh' },
     }
     try {
-      for (const model of ['claude:grok', 'claude:grokcc']) {
+      for (const model of ['claude:grokcc']) {
         const effort = 'xhigh'
         const session = new Session('probe', 'chat_id') as any
         session.selectedProvider = 'claude'
@@ -11990,11 +11988,11 @@ describe('Session provider switching', () => {
     }
   })
 
-  test('未配置 Claude Grok token 时两个档位都被拦截', async () => {
+  test('未配置 Claude Grok token 时 CatCodex 档位被拦截，下线的无痕档位已不在选项中', async () => {
     const prev = config.claude.models
     ;(config.claude as any).models = {}
     try {
-      for (const model of ['claude:grok', 'claude:grokcc']) {
+      for (const model of ['claude:grokcc']) {
         const effort = 'xhigh'
         const session = new Session('probe', 'chat_id') as any
         const proc = new FakeAgentProc('claude', 'claude-session-1')
@@ -12007,6 +12005,15 @@ describe('Session provider switching', () => {
         expect(session.selectedModel).toBe('claude:fable')
         expect(proc.killCalls).toBe(0)
       }
+      const session = new Session('probe', 'chat_id') as any
+      const proc = new FakeAgentProc('claude', 'claude-session-1')
+      session.proc = proc
+      session.selectedProvider = 'claude'
+      session.selectedModel = 'claude:fable'
+      const removed = await session.onModelEffortSelect('claude:grok', 'xhigh', '', 'ou_user', 'claude')
+      expect(removed.ok).toBe(false)
+      expect(session.selectedModel).toBe('claude:fable')
+      expect(proc.killCalls).toBe(0)
     } finally {
       ;(config.claude as any).models = prev
     }
