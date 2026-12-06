@@ -34,7 +34,7 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
 ## 模块边界
 
 - 一个群只有一个 Session 和一个当前主进程。Codex 使用 app-server JSON-RPC，Claude Code 及其第三方来源使用 Agent SDK streaming input，DSH 使用独立 Node 子进程和 Cordis stdio 桥接，Antigravity CLI 使用本机 `agy acp` 子进程（官方 ACP 服务，stdin/stdout 换行分隔的 JSON-RPC 2.0，一次输入一个 `session/prompt`）；不引入 tmux、JSONL 队列或旁路进程控制。
-- 单聊（p2p）不对应项目：不建 Session、不写状态、不启动任何东西，任何消息只回只读面板（`p2p-panel.ts`），操作都留在群里；面板唯一的按钮是结尾的「刷新」，只按点击人重读这张面板，结果只用飞书 toast 提示、不写在卡上：约 2.5 秒内读完就随点击的回调应答换卡并弹「✅ 刷新完成」（卡片与提示一起出现），读得慢先弹「面板读取较慢，读完后自动更新」、读完后原地更新；原卡更新不了（消息太旧、已撤回等）就立即发一张新的；面板生成失败时原卡不动、原因弹错误提示（应答已发出时改发文字），整张超时原卡不动、另发文字说明（个别额度或主机读不到照常更新，该项为 MISS）。跨项目总览（读者看得到的全部活跃项目、全部账号额度、主机）只在单聊面板，群里的 `hi` 只显示本项目的状态、模型、实际账号及其额度。细节见 `src/AGENTS.md`。
+- 单聊（p2p）不对应项目：不建 Session、不写状态、不启动任何东西，任何消息只回只读面板（`p2p-panel.ts`），操作都留在群里；面板唯一的按钮是结尾的「刷新」，只按点击人重读这张面板，结果只用飞书 toast 提示、不写在卡上：约 2.5 秒内读完就随点击的回调应答换卡并弹「刷新完成」（卡片与提示一起出现），读得慢先弹「面板读取较慢，读完后自动更新」、读完后原地更新；原卡更新不了（消息太旧、已撤回等）就立即发一张新的；面板生成失败时原卡不动、原因弹错误提示（应答已发出时改发文字），整张超时原卡不动、另发文字说明（个别额度或主机读不到照常更新，该项为 MISS）。跨项目总览（读者看得到的全部活跃项目、全部账号额度、主机）只在单聊面板，群里的 `hi` 只显示本项目的状态、模型、实际账号及其额度。细节见 `src/AGENTS.md`。
 - 启动、重启与恢复类状态卡/通知（`🚀 启动`、`🔁 重启`、`🔁 恢复上一会话`、`✅ 已就绪 / 已恢复` 等）在模型行后标注本次账号分配结果：`· 账号 Claude·默认`、`· 账号 Codex·备注`、`· 账号 GLM`、`· 账号 <中转站名>`；订阅池尚未选出时写 `账号 Claude·选号中` / `账号 Codex·选号中`，显式 `hi 备注` 在启动前就写该账号。冷启动第 1 个 turn 从 `Waiting...(0s)` 起同样标注，且「📥 收到 (N) 🚀」标题在 🚀 后写同一个账号（开卡时写计划中的分配，进程就绪后用实际分配的账号原地重绘该面板）；开始回答后及后续 turn 的 footer 仍固定为 `agent · 模型名/effort`。
 - DSH 的 `deepseek-harness` 与 Claude 兼容的 `deepseek` 共用 DeepSeek 凭据和平台地址；`dsh-glm` 与 `glm` 共用 GLM Coding Plan 账号，前者通过原生 pi-ai 适配器接入。共享凭据只存一份，模型、effort 和可见性按 Agent 保留；旧配置冲突必须明确报错，任一 setup 入口均更新共享账号。运行时经更新器选择 latest，子进程需要 Node 22.19+（22.x）或 24+；`src/dsh-bridge.ts` 仅在该子进程加载。启动补丁按实际安装的 profile 判断是否已自带 ask-user 工具，避免重复注册；模型接入链需要的 credentials 服务保持启用，凭据仍只由环境变量注入。
 - Agent 运行时更新（`agent-updates.ts`）：
@@ -119,7 +119,7 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
 - 发布前通过 `bun test` 与 `bun run build`。未指定 minor/major 时只升 patch；同一版本发布 npm 和 GitHub Packages，推送 `main` 和 tag，创建 GitHub Release。发布只经 GitHub Actions 的 `发布版本` 工作流（本机无仓库令牌，不要本地 `npm publish`），完整步骤与常见坑见 `docs/release.md`。
 - `mathjax-full` 随包附带修复后的传递依赖。发布前实际安装 tarball 并运行 `npm audit --omit=dev`，不能只检查源码目录的 overrides 和 Bun 锁文件。Agent 运行目录审计只允许经用户同意、带到期日、上游确无修复版本的单条临时豁免（`scripts/agent-audit.ts`，规则见 `docs/release.md`），不得放宽为整类或整个 Agent 跳过审计。
 - Agent 包仅为开发和类型测试依赖，发布运行时由自动更新器安装。DSH 根据每次获取的 latest 递归解析同版本包族，安装快照中的精确版本用于避免包族混装，不构成兼容限制。普通安全依赖用 `bun scripts/sync-security-deps.ts` 同步，Agent 运行目录也应用这些安全修复。tarball 验收实际安装 Agent 并查询原生目录，不断言其版本等于 Lodestar 构建时版本。
-- 没有 `gh` 时使用 GitHub REST，临时认证文件用后删除。Release 标题、功能说明和验证结果使用中文，模型名与代码标识符可保留原文；发布前检查没有整段英文说明。
+- 没有 `gh` 时使用 GitHub REST，临时认证文件用后删除。GitHub Release 标题与正文使用中文（群命令、配置键与模型名保留原文），没有整段英文；正文保持早期简洁风格（普通版本 2～4 条、百余字即可），只面向用户写可感知的功能、修复与必要的升级注意（及安全审计临时豁免），正文首行不重复标题，不写内部函数名/源文件路径/常量/状态文件名，不写背景铺垫长句，不写验证结果、测试数量、单测列表、代码审查或 CI 流水。
 
 <!-- MANUAL: Add manually maintained notes below this line. -->
 

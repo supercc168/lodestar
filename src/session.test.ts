@@ -371,7 +371,6 @@ function turnState(
     openBatchI: null,
     taskCreateI: null,
     taskUpdateI: null,
-    taskBoardResetThisTurn: false,
     taskLiveInserted: false,
     planLiveInserted: false,
     assistantSegmentCount: 0,
@@ -15602,9 +15601,15 @@ describe('Session Claude task live panel (task_board_live)', () => {
       proc.handleMessage({ type: 'user', parent_tool_use_id: null,
         message: { content: [{ type: 'tool_result', tool_use_id: id, content }] } })
       await cardkit.flush('card_claude_tasks')
-      const writes = calls.filter(call => call.method === 'PUT'
-        && call.path === '/cards/card_claude_tasks/elements/task_board_live')
-      return JSON.parse(writes.at(-1)!.body.element)
+      // 首个 Task 工具会先 POST 建立实时总览，之后的更新才走 PUT；两者都取最新快照。
+      const writes = calls.filter(call =>
+        (call.method === 'PUT' && call.path === '/cards/card_claude_tasks/elements/task_board_live')
+        || (call.method === 'POST' && call.path === '/cards/card_claude_tasks/elements'
+          && String(call.body?.elements ?? '').includes('"task_board_live"')))
+      const write = writes.at(-1)!
+      return write.method === 'PUT'
+        ? JSON.parse(write.body.element)
+        : JSON.parse(JSON.stringify(write.body.elements))[0]
     }
     try {
       await task('TaskCreate', { subject: '验证任务创建' }, 'Task #1 created successfully: 验证任务创建')
@@ -15867,6 +15872,14 @@ describe('Session codex plan live panel (plan_live)', () => {
     const turn = turnState('card_rotate_live')
     turn.planLiveInserted = true
     turn.taskLiveInserted = true
+    // 实时任务总览按会话镜像重建：夹具里必须真有任务，否则换卡时清单为空、锚点回到 footer。
+    session.taskList = {
+      board: [{ id: '1', subject: '换卡时仍在的任务', status: 'in_progress' }],
+      listId: null,
+      clearedThrough: 0,
+      allCompletedSince: null,
+      cleared: [],
+    }
     turn.planSteps = [{ step: '重建后仍在', status: 'inProgress' }]
     turn.planExplanation = '换卡重建'
     session.currentTurn = turn

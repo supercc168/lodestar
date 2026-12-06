@@ -143,12 +143,23 @@ export {
 export {
   type TaskBoardEntry,
   type TaskBoardOp,
+  type TaskListMirror,
   type TaskToolName,
   asTaskToolName,
+  advanceTaskListTurn,
   applyTaskTool,
+  applyTaskToolToList,
+  bindTaskList,
+  newTaskListMirror,
+  retireCompletedTasks,
+  settleTaskList,
   summarizeTaskBoard,
+  TASK_LIST_STALE_TURNS,
+  TASK_LIVE_VISIBLE_LIMIT,
   taskBoardElement,
   taskBoardLiveElement,
+  taskListHasIncomplete,
+  taskListHasTasks,
 } from './cards/task-board'
 export {
   type BgArchiveEntry,

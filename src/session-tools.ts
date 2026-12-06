@@ -17,16 +17,140 @@ import * as feishu from './feishu'
 import { logError, logDiagnostic } from './log'
 import { announceAsk, askRenderState } from './session-ask'
 import { formatFeishuError } from './feishu-errors'
+import { loadClaudeTaskList, saveClaudeTaskList } from './claude-task-lists'
 
 /** 过程元素(tool/assistant/plan/goal/context_compact)的插入锚点:实时任务总览区
  * 建立后,新元素 insert_before 它(让实时区永远压在 footer 正前,过程记录堆在它
- * 上方、相对顺序不变);否则 insert_before footer(本 turn 没 Task 工具时,行为同
+ * 上方、相对顺序不变);否则 insert_before footer(本 turn 没有任务总览时,行为同
  * 改前)。plan_live 常驻更前(任务总览正上)—— codex plan 更新频繁,不该把任务
  * 总览挤离 footer。turn=null 兜底 footer —— 调用方都在 turn 生命周期内,turn 非
  * 空,仅类型安全。 */
 export function taskLiveAnchor(turn: TurnState | null | undefined): string {
   if (turn?.planLiveInserted) return cards.ELEMENTS.planLive
   return turn?.taskLiveInserted ? cards.ELEMENTS.taskBoardLive : cards.ELEMENTS.footer
+}
+
+/** 任务列表镜像和当前进程的原生会话对齐(换了会话就取该会话留存的清单,并清掉其中残留的往轮已完成项),
+ * 再补做到期的同轮 5 秒清空;镜像有变化就留存。 */
+function currentTaskList(s: Session, now: number): cards.TaskListMirror {
+  let hydratedChanged = false
+  const bound = cards.bindTaskList(s.taskList, s.taskListSessionId(), sessionId => {
+    const stored = loadClaudeTaskList(sessionId)
+    if (!stored) return null
+    const cleaned = cards.retireCompletedTasks(stored)
+    if (cleaned !== stored) hydratedChanged = true
+    return cleaned
+  })
+  const settled = cards.settleTaskList(bound, now)
+  if (hydratedChanged || settled !== bound) saveClaudeTaskList(settled)
+  return settled
+}
+
+/** 回合收尾时推进跨轮任务状态:本轮已完成任务归档隐藏(不再带进后续卡片),未推进的未完成任务计轮并在
+ * 满 TASK_LIST_STALE_TURNS 轮后自动过期清理。 */
+export function finishTurnTaskList(s: Session, provider?: TurnState['provider']): void {
+  s.taskTouchedBeforeCard = false
+  if (provider && provider !== 'claude') return
+  const sessionId = s.taskListSessionId()
+  const base = sessionId ? currentTaskList(s, Date.now()) : s.taskList
+  const next = cards.advanceTaskListTurn(base)
+  if (next !== base) saveClaudeTaskList(next)
+  s.taskList = next
+}
+
+/** 应用一次 Task 工具结果到会话的任务列表,有变化就留存。不画任何面板。 */
+function applyTaskResult(
+  s: Session,
+  call: { name: cards.TaskToolName; input: any; output: string; structured?: unknown; isError: boolean },
+): void {
+  const now = Date.now()
+  const base = currentTaskList(s, now)
+  const next = cards.applyTaskToolToList(base, call, now)
+  if (next !== base) saveClaudeTaskList(next)
+  s.taskList = next
+}
+
+/** 没进卡片面板的 Task 工具调用最多记几条(开卡窗口、无卡续写轮、子 Agent 里的调用)。 */
+const TASK_CALLS_OUTSIDE_CARD_LIMIT = 64
+
+/** 记下一次没进卡片面板的 Task 工具调用:原生任务列表是整个会话共用的(子 Agent 写的也在
+ * 同一份里),结果到了照样记进清单,只是不画过程面板。 */
+export function rememberTaskCallOutsideCard(s: Session, toolUseId: string, name: string, input: any): void {
+  const taskName = cards.asTaskToolName(name)
+  if (!taskName) return
+  const calls = s.taskCallsOutsideCard
+  calls.delete(toolUseId)
+  calls.set(toolUseId, { name: taskName, input })
+  while (calls.size > TASK_CALLS_OUTSIDE_CARD_LIMIT) {
+    const oldest = calls.keys().next().value
+    if (oldest === undefined) break
+    calls.delete(oldest)
+  }
+}
+
+/** 没进卡片面板的 Task 工具结果:记进任务列表;当前卡已有实时任务总览(或列表有了任务)就让它跟上。 */
+export function applyTaskResultOutsideCard(
+  s: Session,
+  toolUseId: string,
+  content: any,
+  isError: boolean,
+  structured?: unknown,
+): boolean {
+  const call = s.taskCallsOutsideCard.get(toolUseId)
+  if (!call) return false
+  s.taskCallsOutsideCard.delete(toolUseId)
+  const previousBoard = s.taskBoard
+  applyTaskResult(s, { name: call.name, input: call.input, output: toolResultText(content), structured, isError })
+  const turn = s.currentTurn
+  if (turn) showTaskLive(s, turn, previousBoard)
+  else if (!isError && (call.name === 'TaskCreate' || call.name === 'TaskUpdate') && cards.taskListHasTasks(s.taskBoard)) {
+    s.taskTouchedBeforeCard = true
+  }
+  return true
+}
+
+/** 换卡:在新卡上重建实时任务总览(必须先于其他过程元素的迁移,它们以它为插入锚点)。
+ * 补做到期的清空后列表已空就不建空总览,本 turn 的锚点回到 footer。 */
+export function rebuildTaskLiveOnNewCard(s: Session, turn: TurnState): void {
+  if (!turn.taskLiveInserted) return
+  s.taskList = currentTaskList(s, Date.now())
+  if (!cards.taskListHasTasks(s.taskBoard)) {
+    turn.taskLiveInserted = false
+    return
+  }
+  void cardkit.addElement(turn.cardId, cards.taskBoardLiveElement(s.taskBoard), {
+    type: 'insert_before', targetElementId: cards.ELEMENTS.footer,
+  })
+}
+
+/** 让本卡的实时任务总览跟上镜像:还没建立时,列表有任务才建立(紧贴 footer,原生清单
+ * 空列表不显示);已建立的在列表变了时 replace(清空后显示空态,留在卡上)。 */
+function showTaskLive(s: Session, turn: TurnState, previousBoard: cards.TaskBoardEntry[]): void {
+  if (!turn.taskLiveInserted) {
+    if (!cards.taskListHasTasks(s.taskBoard)) return
+    turn.taskLiveInserted = true
+    void cardkit.addElement(turn.cardId, cards.taskBoardLiveElement(s.taskBoard), {
+      type: 'insert_before', targetElementId: cards.ELEMENTS.footer,
+    })
+    return
+  }
+  if (s.taskBoard === previousBoard) return
+  // The timeline retains the task result; this existing overview is only a mirror.
+  void cardkit.replaceElementChecked(turn.cardId, cards.ELEMENTS.taskBoardLive,
+    cards.taskBoardLiveElement(s.taskBoard), { notifyCardFailure: false })
+}
+
+/** 开卡时同步当前会话的任务清单镜像,仅当本轮开卡窗口内已经执行过 TaskCreate/TaskUpdate 时才挂上
+ * 实时任务总览;平时未调用 Task 工具的普通对话卡不预先挂出上一轮遗留清单(对齐 Claude Code TUI
+ * 默认隐藏、仅在调用 TaskCreate/TaskUpdate 时展开)。只在开卡后、任何过程元素写入前调用。 */
+export function carryTaskListIntoTurn(s: Session, turn: TurnState): void {
+  const touchedBeforeCard = s.taskTouchedBeforeCard
+  s.taskTouchedBeforeCard = false
+  // 会话 id 未知(新建或 fork 的进程还没收到第一条输入)时不同步旧列表。
+  if (turn.taskLiveInserted || !s.taskListSessionId()) return
+  s.taskList = currentTaskList(s, Date.now())
+  if (!touchedBeforeCard || !cards.taskListHasTasks(s.taskBoard)) return
+  showTaskLive(s, turn, s.taskBoard)
 }
 
 function isImageGenerationTool(name: string): boolean {
@@ -58,7 +182,11 @@ function batchElement(kind: 'read' | 'edit', i: number, items: Array<{ input: an
 
 export function addTool(s: Session, source: AgentProcess, toolUseId: string, name: string, input: any): void {
   s.observeWatchdogToolStart(source, toolUseId, name, input)
-  if (!s.currentTurn) return
+  if (!s.currentTurn) {
+    // 卡片还没开(开卡窗口、无卡续写轮):过程面板画不了,Task 工具的结果仍要记进任务列表。
+    rememberTaskCallOutsideCard(s, toolUseId, name, input)
+    return
+  }
   const shownInput = input
   // 元素接近上限时 fire-and-forget kick off mid-turn rotation。check 是
   // O(1) 的(只查 cardkit 内部计数 Map),即使 in-batch 文件工具续走 replace
@@ -100,29 +228,16 @@ export function addTool(s: Session, source: AgentProcess, toolUseId: string, nam
   const taskName = cards.asTaskToolName(name)
   if (taskName) {
     const turn = s.currentTurn
-    // 2b 懒清空:本 turn 首次 TaskCreate → 清空 board(换主题重建整张清单,不再
-    // 和上轮任务堆叠);同 turn 后续 TaskCreate 累积(不清)。TaskUpdate/List/Get
-    // 不清空 —— 同任务跨 turn 延续时,它们要么按 id 改状态、要么 TaskList 全量
-    // 替换,都该基于现有 board。清空只认"重新建任务"这个换主题信号。
-    if (taskName === 'TaskCreate' && !turn.taskBoardResetThisTurn) {
-      s.taskBoard = []
-      turn.taskBoardResetThisTurn = true
-    }
-    // 实时任务总览区:本 turn 首个 Task 工具触发建立(insert_before footer,紧贴
-    // footer),之后每次 Task 工具都 replace 成最新 board。建立后它成为插入锚点,
-    // 后续过程元素 insert_before 它而非 footer(见 taskLiveAnchor),保证它永远
-    // 压在 footer 正前。与 timeline 上的 taskBoardElement(折叠、记每次操作快照)
-    // 并存 —— 那个是过程变更记录,这个是实时总览,对齐 claude cli 底部常驻 todo。
-    if (!turn.taskLiveInserted) {
-      turn.taskLiveInserted = true
-      void cardkit.addElement(turn.cardId, cards.taskBoardLiveElement(s.taskBoard), {
-        type: 'insert_before', targetElementId: cards.ELEMENTS.footer,
-      })
-    } else {
-      // The timeline retains the task result; this existing overview is only a mirror.
-      void cardkit.replaceElementChecked(turn.cardId, cards.ELEMENTS.taskBoardLive,
-        cards.taskBoardLiveElement(s.taskBoard), { notifyCardFailure: false })
-    }
+    // 原生任务列表属于会话、跨 turn 延续:新一轮的 TaskCreate 是往同一份列表里追加
+    // (编号接着涨),不清空重建。这里只对齐会话、补做到期的清空(全部完成满 5 秒)。
+    // 实时任务总览区:列表有任务就建立(insert_before footer,紧贴 footer),之后列表
+    // 变了就 replace 成最新 board。建立后它成为插入锚点,后续过程元素 insert_before
+    // 它而非 footer(见 taskLiveAnchor),保证它永远压在 footer 正前。与 timeline 上的
+    // taskBoardElement(折叠、记每次操作快照)并存 —— 那个是过程变更记录,这个是实时
+    // 总览,对齐 claude cli 底部常驻 todo。
+    const previousBoard = s.taskBoard
+    s.taskList = currentTaskList(s, Date.now())
+    showTaskLive(s, turn, previousBoard)
     // 连续同类合并:TaskCreate→创建面板,TaskUpdate/List/Get→进度快照面板。
     // 切到另一类则前一类面板定稿(不再更新);board 始终累积。timeline 效果:
     // 创建面板(全待办) → 进度快照(含进行中/完成)。
@@ -185,8 +300,6 @@ export function addTool(s: Session, source: AgentProcess, toolUseId: string, nam
       type: 'insert_before',
       targetElementId: taskLiveAnchor(s.currentTurn),
     })
-    // Phone push 已下沉到 session-ask.announceAsk —— 只在成为可答时推一次,
-    // 等待/排队期间不推(ae411a6 拆摘)。
     announceAsk(s, toolUseId)
     return
   }
@@ -215,15 +328,22 @@ export function toolSummaryToPreview(turn: TurnState | null, name: string, input
 }
 
 function toolResultText(content: any): string {
-  return typeof content === 'string' ? content : Array.isArray(content)
-    ? content.map((block: any) => block?.text ?? JSON.stringify(block)).join('\n') : JSON.stringify(content)
+  return typeof content === 'string'
+    ? content
+    : Array.isArray(content)
+      ? content.map((block: any) => block?.text ?? JSON.stringify(block)).join('\n')
+      : JSON.stringify(content)
 }
 
-export function completeTool(s: Session, source: AgentProcess, toolUseId: string, content: any, isError: boolean, finalInput?: any): void {
+/** `structured` 是 Claude SDK 随 tool_result 带来的原生 Output 对象(`tool_use_result`),
+ * 目前只有 Task 工具用它;其他后端不传。 */
+export function completeTool(s: Session, source: AgentProcess, toolUseId: string, content: any, isError: boolean, finalInput?: any, structured?: unknown): void {
   s.observeWatchdogToolResult(source, toolUseId, content, isError)
-  if (!s.currentTurn) return
-  const meta = s.currentTurn.toolByUseId.get(toolUseId)
-  if (!meta) return
+  const meta = s.currentTurn?.toolByUseId.get(toolUseId)
+  if (!s.currentTurn || !meta) {
+    applyTaskResultOutsideCard(s, toolUseId, content, isError, structured)
+    return
+  }
   if (finalInput && typeof finalInput === 'object') {
     meta.input = { ...meta.input, ...Object.fromEntries(Object.entries(finalInput).filter(([, value]) => value !== undefined)) }
   }
@@ -233,8 +353,6 @@ export function completeTool(s: Session, source: AgentProcess, toolUseId: string
   // panels after this result lands.
   meta.output = output
   meta.isError = isError
-  // 开新卡失败(上游 378f4a4)时本轮会停在旧卡上等重试 —— 工具结果落地是
-  // 最稠密的内容事件,借它把重试推进一格,别干等模型吐新正文。
   if (s.currentTurn.cardRotationFailed) s.maybeMidTurnRotate()
   const autoSendPath = autoSendPathFromToolResult(meta.name, output, isError)
   if (autoSendPath) {
@@ -266,11 +384,11 @@ export function completeTool(s: Session, source: AgentProcess, toolUseId: string
     startThinkingIfNoToolsRunning(s)
     return
   }
-  // Task 工具走累积 board 路径(见 cards/task-board.ts):用当次 input/output
-  // 累积进 session board,渲染整个任务板而非孤立单条。
+  // Task 工具走累积 board 路径(见 cards/task-board.ts):用当次 input/原生结果
+  // 累积进 session 的任务列表,渲染整个任务板而非孤立单条。
   const taskName = cards.asTaskToolName(meta.name)
   if (taskName) {
-    completeTaskTool(s, meta, taskName, output, isError)
+    completeTaskTool(s, meta, taskName, output, isError, structured)
     return
   }
   const el = cards.toolCallElement(meta.i, meta.name, meta.input, output, isError ? '❌' : '✅', meta.resolvedNote)
@@ -367,26 +485,27 @@ export async function waitForImageDeliveries(turn: TurnState, cardId?: string): 
   await Promise.allSettled(tasks)
 }
 
-/** Task 工具完成:用单次调用的 input/output 累积进 session board,再渲染整个
- * board(而非孤立的当次结果)。TaskCreate 抓 output 里的 id、TaskUpdate 按 id
- * 改 status、TaskList 全量替换、TaskGet 补全。出错时 ❌ 但不动 board(避免
- * 一次坏结果污染累积状态)。 */
-function completeTaskTool(s: Session, meta: TurnState['toolByUseId'] extends Map<string, infer M> ? M : never, taskName: cards.TaskToolName, output: string, isError: boolean): void {
-  if (!s.currentTurn) return
-  if (!isError) {
-    // Creation receipts provide machine IDs, including the native "Task #N"
-    // syntax. Translate the input's human fields without changing that receipt.
-    // List/Get presentation output retains its JSON schema and machine fields.
-    s.taskBoard = cards.applyTaskTool(s.taskBoard, taskName, meta.input, output)
-  }
+/** Task 工具完成:用单次调用的 input/原生结果累积进 session 的任务列表,再渲染整个
+ * board(而非孤立的当次结果)。TaskCreate 取原生 id、TaskUpdate 按 id 改 status、
+ * TaskList 全量替换、TaskGet 补全(都优先用 SDK 的 tool_use_result,缺失再读文本)。
+ * 出错时 ❌ 但不动 board(避免一次坏结果污染累积状态)。 */
+function completeTaskTool(
+  s: Session,
+  meta: TurnState['toolByUseId'] extends Map<string, infer M> ? M : never,
+  taskName: cards.TaskToolName,
+  output: string,
+  isError: boolean,
+  structured?: unknown,
+): void {
+  const turn = s.currentTurn
+  if (!turn) return
+  const previousBoard = s.taskBoard
+  applyTaskResult(s, { name: taskName, input: meta.input, output, structured, isError })
   const el = cards.taskBoardElement(meta.i, s.taskBoard, { name: taskName, status: isError ? '❌' : '✅' }, meta.resolvedNote)
-  void cardkit.replaceElement(s.currentTurn.cardId, cards.ELEMENTS.tool(meta.i), el)
-  // 实时任务总览区同步刷新:applyTaskTool 已把 board 更新到最新,这里 replace
-  // 让总览跟上(isError 不动 board,总览维持上次有效态,不显示坏结果)。
-  if (s.currentTurn.taskLiveInserted) {
-    void cardkit.replaceElementChecked(s.currentTurn.cardId, cards.ELEMENTS.taskBoardLive,
-      cards.taskBoardLiveElement(s.taskBoard), { notifyCardFailure: false })
-  }
+  void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el)
+  // 实时任务总览区同步:列表有了任务就建立,已建立的随最新 board 刷新(isError 不动
+  // board,总览维持上次有效态,不显示坏结果)。
+  showTaskLive(s, turn, previousBoard)
   startThinkingIfNoToolsRunning(s)
 }
 
@@ -483,8 +602,20 @@ export function rebuildToolsOnRotate(
     const ni = turn.toolCount++
     turn.toolByUseId.set(useId, { ...meta, i: ni })
     const status: '⏳' | '✅' | '❌' = !done ? '⏳' : (isError ? '❌' : '✅')
-    void cardkit.addElement(newCardId, cards.toolCallElement(ni, meta.name, input, output, status, meta.resolvedNote, meta.imageKey), {
+    const interactive = done ? null : pendingInteractionElement(s, useId, meta.name, input, ni)
+    void cardkit.addElement(newCardId, interactive ?? cards.toolCallElement(ni, meta.name, input, output, status, meta.resolvedNote, meta.imageKey), {
       type: 'insert_before', targetElementId: taskLiveAnchor(turn),
     })
   }
+}
+
+/** 换卡时还在等用户的提问与审批：新卡上照样重建按钮（回调只认 tool_use_id / request_id，新旧卡的按钮都有效）。
+ * 旧卡上这一项可能根本没写进去——换卡往往正是它撞上了容量上限——只搬一个普通工具面板，两张卡就都没有按钮可点。 */
+function pendingInteractionElement(s: Session, toolUseId: string, name: string, input: any, i: number): object | null {
+  const ask = name === 'AskUserQuestion' ? s.pendingAsks.get(toolUseId) : undefined
+  if (ask) return cards.askUserQuestionElement(i, toolUseId, ask.questions, ask.currentIdx === undefined ? '✅' : '🤔', askRenderState(s, toolUseId))
+  for (const [requestId, pending] of s.pendingPermissions) {
+    if (pending.toolUseId === toolUseId) return cards.toolCallPermissionElement(i, name, input, requestId)
+  }
+  return null
 }

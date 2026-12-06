@@ -23,6 +23,7 @@ import { config } from './config'
 import { scrubAgentHostEnv } from './agent-env'
 import { logError, logDiagnostic } from './log'
 import { agentBin } from './agent-updates'
+import { buildCodexSpawnPath } from './codex-spawn-path'
 import { prepareCodexInputPolicyCatalog, type CodexInputPolicyCatalog } from './codex-input-policy'
 import { assertCodexProviderIsolated, codexProjectTrustArgs } from './codex-config'
 import { terminateProcessTree } from './process-tree'
@@ -126,14 +127,7 @@ function whichCodex(): string | null {
  * 修的是「白名单里没有 node → 退出 127」,修不了这种「老 node 抢占 → 退出 1」。
  */
 export function buildSpawnPath(inherited: string = process.env.PATH ?? ''): string {
-  if (process.platform === 'win32') return inherited
-  const userBins = [
-    join(homedir(), '.local', 'npm-global', 'bin'),
-    join(homedir(), '.local', 'bin'),
-    join(homedir(), '.bun', 'bin'),
-  ]
-  const systemFallback = ['/usr/local/bin', '/usr/bin', '/bin']
-  return [...userBins, inherited, ...systemFallback].filter(Boolean).join(delimiter)
+  return buildCodexSpawnPath(inherited)
 }
 
 /** Environment passed to the Codex app-server. GSD Core resolves its runtime
@@ -630,7 +624,7 @@ export class CodexProcess extends EventEmitter {
     const baseEnv = buildCodexSpawnEnv(opts.providerEnv, opts.hostEnv)
     const routedEnv = opts.transformEnv ? opts.transformEnv(baseEnv) : baseEnv
     const spawnEnv = opts.apiProvider
-      ? { ...routedEnv, CODEX_HOME: codexAccounts.defaultHome }
+      ? { ...routedEnv, CODEX_HOME: codexAccounts.prepareHome(DEFAULT_CODEX_ACCOUNT) }
       : codexAccounts.env(opts.codexAccountId ?? DEFAULT_CODEX_ACCOUNT, routedEnv)
     const start = (catalog?: CodexInputPolicyCatalog) => {
       if (this.expectedExit) throw new Error('Codex startup cancelled')

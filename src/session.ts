@@ -886,9 +886,29 @@ export class Session {
    * 的 TodoWrite 一次就带完整列表,直接渲染即可;但 Claude Code 把它拆成 4
    * 个单点工具,只有 TaskList 才有完整快照。这里跨 turn / rotate 累积一份
    * 以 task id 为 key 的 board(官方 todo-tracking 文档推荐的做法),每次 Task
-   * 工具完成时由 session-tools.ts 调 applyTaskTool 更新,渲染整个 board 而非
-   * 孤立的单条 —— 见 cards/task-board.ts。 */
-  taskBoard: cards.TaskBoardEntry[] = []
+   * 工具完成时由 session-tools.ts 应用原生结果,渲染整个 board 而非孤立的单条。
+   * 未完成任务跨 turn 延续,往轮已完成项在回合结束时归档隐藏,连续多轮未推进的遗留项自动过期,
+   * 且仅在本轮实际调用 Task 工具时在卡上展示总览 —— 见 cards/task-board.ts。 */
+  taskList: cards.TaskListMirror = cards.newTaskListMirror()
+  /** 没进卡片面板的 Task 工具调用(开卡窗口、无卡续写轮、子 Agent 里的调用):原生任务列表
+   * 整个会话共用,结果到了照样记进 taskList。tool_use_id → 工具名与输入,有上限。 */
+  taskCallsOutsideCard = new Map<string, { name: cards.TaskToolName; input: any }>()
+  /** 开卡窗口内是否已有 TaskCreate/TaskUpdate 更新了任务列表(开卡落地时补建实时任务总览)。 */
+  taskTouchedBeforeCard = false
+
+  /** 当前任务板(镜像里的列表)。 */
+  get taskBoard(): cards.TaskBoardEntry[] {
+    return this.taskList.board
+  }
+
+  /** 当前进程的原生任务列表归属(Claude Code 按会话 id 存放任务列表)。只有活着的 Claude
+   * 进程才有;会话 id 在第一条输入后才到,之前只有原地续接能确定(续接目标),新建与 fork
+   * 的新会话 id 未知时返回 null。 */
+  taskListSessionId(): string | null {
+    const proc = this.proc
+    if (!proc || proc.provider !== 'claude' || !proc.isAlive()) return null
+    return proc.sessionId ?? proc.resumedSessionId ?? null
+  }
   readonly watchdog: TurnWatchdog
   readonly watchdogSettings: WatchdogSettings
   readonly toolFailureLoop = new ToolFailureLoopGuard()
@@ -3158,6 +3178,9 @@ export class Session {
     this.currentTurnUsageBaselineKnown = false
     this.lastTurnUsage = null
     this.usageTotalsSeedUnknown = false
+    this.taskList = cards.newTaskListMirror()
+    this.taskCallsOutsideCard.clear()
+    this.taskTouchedBeforeCard = false
   }
 
   async start(opts: LifecycleProgressOpts = {}): Promise<boolean> {
@@ -5457,7 +5480,7 @@ export class Session {
     if (blocked) {
       const message = `❌ ${blocked}。消息未送给 Agent，请启用后重发或通过 md 切换来源。`
       this.pendingTurnInputs = []
-      if (this.currentTurn) await this.closeTurnCard(message)
+      if (this.currentTurn) await this.closeTurnCard(message, { unsubmitted: true })
       else await feishu.sendText(this.chatId, message)
       this.status = 'idle'
       return false
@@ -5497,6 +5520,7 @@ export class Session {
       const closing = this.closeTurnCard('⚠️ 消息未被后端接受，已保留待重试', {
         forcePush: true,
         preservePendingReactions: true,
+        unsubmitted: true,
       })
       if (ownsProcess && this.proc === context.proc) this.status = 'idle'
       await closing
@@ -5530,7 +5554,7 @@ export class Session {
         if (reactionId) void feishu.deleteReaction(msgId, reactionId)
       }
       context.reactions.clear()
-      if (this.currentTurn) await this.closeTurnCard(message)
+      if (this.currentTurn) await this.closeTurnCard(message, { unsubmitted: true })
       else await feishu.sendText(this.chatId, message)
       this.status = 'idle'
       return this.humanDeliveryOutcome(context)
@@ -5741,7 +5765,7 @@ export class Session {
       if (stoppedOpening) {
         // 卡片还没落地就被 stop：落地后以「🛑 打断」收尾，这条消息不送入后端；
         // 进程照常启动留给下一条消息。
-        if (this.currentTurn === turn) await this.closeTurnCard('🛑 打断')
+        if (this.currentTurn === turn) await this.closeTurnCard('🛑 打断', { unsubmitted: true })
         await this.start({
           announce: false,
           freshConversationStateAlreadyReset: true,
@@ -6856,7 +6880,7 @@ export class Session {
         if (this.proc !== p || opened.stale) return
         if ((openingToken as TurnOpenTerminalStash).userStopped) {
           if (opened.ok && opened.turn && this.currentTurn === opened.turn) {
-            await this.closeTurnCard('🛑 打断')
+            await this.closeTurnCard('🛑 打断', { unsubmitted: true })
           }
           this.userInterrupted = false
           this.status = 'idle'
@@ -7092,7 +7116,7 @@ export class Session {
             return
           } else if ((openingToken as TurnOpenTerminalStash).userStopped) {
             // 开卡窗口里用户 stop：卡片落地即以「🛑 打断」收尾，这一轮不进 working。
-            await this.closeTurnCard('🛑 打断')
+            await this.closeTurnCard('🛑 打断', { unsubmitted: true })
             this.userInterrupted = false
             this.status = 'idle'
             return
@@ -7510,6 +7534,7 @@ export class Session {
             forcePush: true,
             hasFreshResult: true,
             preservePendingReactions: true,
+            unsubmitted: true,
           },
         )
         this.status = 'idle'
@@ -7567,6 +7592,7 @@ export class Session {
       // 无卡续写的这一轮到此结束：复位续窗，欠下的推送这时才开始计时，不会早于这轮回复结束。
       if (this.bgResumeCardless && !this.currentTurn && !this.openingTurn) {
         this.bgResumeCardless = false
+        sessionTools.finishTurnTaskList(this, p.provider)
         this.armCompletionNotice()
       }
       const hasMidTurn = this.pendingMidTurnMsgs.length > 0
@@ -8316,7 +8342,7 @@ export class Session {
       if ((openingToken as TurnOpenTerminalStash).userStopped) {
         // 开卡窗口里用户 stop：这批消息不再送入后端，卡片落地即以「🛑 打断」收尾，
         // 等待表情换成取消标记，进程保持就绪留给下一条消息。
-        if (this.currentTurn === opened.turn) await this.closeTurnCard('🛑 打断')
+        if (this.currentTurn === opened.turn) await this.closeTurnCard('🛑 打断', { unsubmitted: true })
         for (const [msgId, rid] of delivery.reactions) {
           if (rid) void feishu.deleteReaction(msgId, rid)
         }
@@ -9292,7 +9318,6 @@ export class Session {
       openBatchI: null,
       taskCreateI: null,
       taskUpdateI: null,
-      taskBoardResetThisTurn: false,
       taskLiveInserted: false,
       planLiveInserted: false,
       assistantSegmentCount: 0,
@@ -9326,6 +9351,8 @@ export class Session {
       () => this.onCardWriteSuccess(cardId),
     )
     this.currentTurn = turnState
+    // 同步当前会话的任务清单镜像；仅在开卡窗口内已收到 Task 工具更新时才建实时任务总览。
+    sessionTools.carryTaskListIntoTurn(this, turnState)
     if (this.proc) this.beginWatchdogTurn(turnState, this.proc)
     this.finishWatchdogOpening(watchdogOpeningTurnCounter, false, watchdogOpeningProc, openingToken)
     if (opts.startThinking !== false) this.startThinkingFooter(turnState)
@@ -9790,11 +9817,7 @@ export class Session {
         // 之前 —— 后者 insert_before taskLiveAnchor(turn),live 区没建就会指向
         // 不存在的 target 而写入失败。taskLiveInserted 是 turn 级 flag,swap 不重置,
         // 新卡照搬本 turn 是否建过实时区,保证换卡后任务总览不丢。
-        if (turn.taskLiveInserted) {
-          void cardkit.addElement(turn.cardId, cards.taskBoardLiveElement(this.taskBoard), {
-            type: 'insert_before', targetElementId: cards.ELEMENTS.footer,
-          })
-        }
+        sessionTools.rebuildTaskLiveOnNewCard(this, turn)
         // 实时计划区同样重建(任务总览正上、顺序与首建一致)。planLiveInserted
         // 同为 turn 级 flag,swap 不重置。
         if (turn.planLiveInserted) {
@@ -10979,6 +11002,7 @@ export class Session {
       forcePush?: boolean
       hasFreshResult?: boolean
       preservePendingReactions?: boolean
+      unsubmitted?: boolean
     } = {},
   ): Promise<void> {
     // CRITICAL: capture-and-null in a single synchronous block at entry
@@ -10997,6 +11021,8 @@ export class Session {
     // 插在 null-out 之前的同步块里 —— 后面 `await turn.rotating` 会等它落定。
     if (!suffix && turn.cardRotationFailed) this.maybeMidTurnRotate()
     this.currentTurn = null
+    if (!opts.unsubmitted) sessionTools.finishTurnTaskList(this, turn.provider)
+    else this.taskTouchedBeforeCard = false
     // turn 已摘除:作废续卡退避计时器,避免迟到的重试去碰已关闭的卡。
     this.clearRotateRetry(turn)
     this.clearToolFailureLoop(turn)
