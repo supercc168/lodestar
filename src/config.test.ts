@@ -561,4 +561,39 @@ describe('TOML scalar parsing', () => {
     expect(result.exitCode).not.toBe(0)
     expect(result.stderr).toContain('[notify].port must be an integer')
   })
+
+  test('parses [bili] defaults, opt-out, and validates loopback origin', () => {
+    const defaults = loadFreshConfig('')
+    expect(defaults.exitCode, defaults.stderr).toBe(0)
+    expect(JSON.parse(defaults.stdout).bili).toEqual({
+      enabled: true,
+      origin: 'http://127.0.0.1:8787',
+    })
+
+    const custom = loadFreshConfig(`
+      [bili]
+      enabled = false
+      origin = "http://localhost:18787/"
+    `)
+    expect(custom.exitCode, custom.stderr).toBe(0)
+    expect(JSON.parse(custom.stdout).bili).toEqual({
+      enabled: false,
+      origin: 'http://localhost:18787',
+    })
+
+    const badEnabled = loadFreshConfig('[bili]\nenabled = "yes"')
+    expect(badEnabled.exitCode).not.toBe(0)
+    expect(badEnabled.stderr).toContain('[bili].enabled must be true or false')
+
+    for (const badOrigin of [
+      'https://user:pass@127.0.0.1:8787',
+      'http://192.168.1.10:8787',
+      'http://127.0.0.1:8787/bili',
+      'ftp://127.0.0.1:8787',
+    ]) {
+      const bad = loadFreshConfig(`[bili]\norigin = "${badOrigin}"`)
+      expect(bad.exitCode, badOrigin).not.toBe(0)
+      expect(bad.stderr).toContain('[bili].origin must be a loopback http(s) origin')
+    }
+  })
 })

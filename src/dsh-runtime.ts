@@ -15,6 +15,7 @@ import { DSH_PROTOCOL_VERSION, type DshNotification } from './dsh-protocol'
 import { agentRuntimeRoot } from './agent-updates'
 import { log, logError } from './log'
 import { terminateProcessTree } from './process-tree'
+import { applyBiliToDshLaunch, currentBiliRoute } from './bili-routing'
 
 /** 测试可在慢机器上放宽原生请求时限；生产默认保持 30 秒。 */
 function dshRequestTimeoutMs(): number {
@@ -30,6 +31,8 @@ export interface DshRuntimeOptions {
   managedSkillDir?: string
   /** Explicit overlays used by isolated runtime integration tests as well as deployments. */
   patches?: string[]
+  /** Route traffic through local billion-context proxy when available. */
+  enableBili?: boolean
 }
 
 export interface DshProviderPatchOptions {
@@ -145,17 +148,27 @@ export class DshRuntime extends EventEmitter {
     const require = createRequire(join(runtimeRoot, 'package.json'))
     const manifestPath = require.resolve('@deepseek-ai/dsh/package.json')
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    const biliApplied = opts.enableBili
+      ? applyBiliToDshLaunch(opts.env, currentBiliRoute())
+      : { env: opts.env, extraPatchRows: [] as object[], routed: false }
+    const runtimeOpts: DshRuntimeOptions = {
+      ...opts,
+      env: biliApplied.env,
+    }
     // 0.2.2-rc.1 起官方连接链是启动必需；pi-ai 档位下它永远激活不了，
     // 只在实际安装的运行时带该链时禁用，0.2.0/0.2.1 保持默认。
-    const providerPatches = dshProviderPatches(opts.env, {
-      disableDeepseekChain: dshGatesOnConnectionChain(runtimeRoot),
-    })
-    const home = opts.home ?? DSH_HOME_DIR
+    const providerPatches = [
+      ...dshProviderPatches(runtimeOpts.env, {
+        disableDeepseekChain: dshGatesOnConnectionChain(runtimeRoot),
+      }),
+      ...biliApplied.extraPatchRows,
+    ]
+    const home = runtimeOpts.home ?? DSH_HOME_DIR
     mkdirSync(home, { recursive: true, mode: 0o700 })
-    const mcp = projectMcpRows(opts.cwd, opts.profile)
+    const mcp = projectMcpRows(runtimeOpts.cwd, runtimeOpts.profile)
     this.launchDir = mkdtempSync(join(tmpdir(), 'lodestar-dsh-'))
     try {
-      this.child = this.spawnChild(opts, runtimeRoot, manifestPath, manifest, providerPatches, home, mcp)
+      this.child = this.spawnChild(runtimeOpts, runtimeRoot, manifestPath, manifest, providerPatches, home, mcp)
     } catch (error) {
       // Only the child's close removes the directory; a launch that never produced one must remove it here.
       try { this.removeLaunchDir() }

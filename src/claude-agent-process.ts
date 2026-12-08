@@ -64,6 +64,7 @@ import { observeContextWindow } from './context-window-observe'
 import { acquireClaudeSessionLease, type ClaudeSessionLease } from './claude-session-lease'
 import { LauncherDiagnostics, spawnThroughLauncher, type ClaudeLauncher } from './claude-launcher'
 import { claudeTranscriptPath, type ClaudeTranscriptOptions } from './claude-transcript'
+import { applyBiliToClaudeLaunch, ensureBiliRouteFresh } from './bili-routing'
 
 type QueueWaiter<T> = (value: IteratorResult<T>) => void
 
@@ -1148,9 +1149,24 @@ export class ClaudeAgentProcess extends EventEmitter {
     try {
       const isApiRoute = claudeModelIsApiRoute(this.opts.model)
       const executable = resolveClaudeExecutableConfig({ apiRoute: isApiRoute })
-      const env = this.buildSpawnEnv(routeDegraded)
+      const baseSpawnEnv = this.buildSpawnEnv(routeDegraded)
       const reasoningOptions = claudeSdkReasoningOptions(this.opts.model, this.opts.effort)
       if (isApiRoute) warnClaudeSettingsAliasConflict(settingSources, this.opts.workDir)
+      const biliRoute = (this.opts.enableBili && !this.opts.controlOnly && !this.opts.launcher)
+        ? await ensureBiliRouteFresh()
+        : null
+      if (!this.alive || this.abortController.signal.aborted) return
+      const biliApplied = applyBiliToClaudeLaunch({
+        env: baseSpawnEnv,
+        settings: this.opts.settings,
+        mcpServers,
+        strictMcpConfig,
+        controlOnly: this.opts.controlOnly,
+        hasLauncher: Boolean(this.opts.launcher),
+      }, biliRoute)
+      const env = biliApplied.env
+      const settings = biliApplied.settings
+      const finalMcpServers = biliApplied.mcpServers
       this.transcriptOptions = {
         configDir: env.CLAUDE_CONFIG_DIR ?? '',
         projectDirName: env.CLAUDE_CODE_PROJECT_DIR_NAME ?? '',
@@ -1198,14 +1214,14 @@ export class ClaudeAgentProcess extends EventEmitter {
           permissionMode: CLAUDE_PERMISSION_MODE,
           env,
           settingSources: [...settingSources] as SettingSource[],
-          ...(this.opts.settings ? { settings: this.opts.settings } : {}),
+          ...(settings ? { settings } : {}),
           ...managedSkillOptions,
           tools: toolsOption,
           ...(disallowedTools.length || this.opts.allowDelegation === false
             ? { disallowedTools: [...disallowedTools, ...(this.opts.allowDelegation === false ? ['Agent', 'Task'] : [])] }
             : {}),
           ...(strictMcpConfig ? { strictMcpConfig: true } : {}),
-          ...(mcpServers ? { mcpServers } : {}),
+          ...(finalMcpServers ? { mcpServers: finalMcpServers } : {}),
           toolConfig: {
             askUserQuestion: { previewFormat: 'markdown' },
           },

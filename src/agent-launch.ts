@@ -171,6 +171,7 @@ export function createAgentProcess(opts: AgentLaunchOptions): CreatedAgentProces
     return { process: new DshProcess({
       ...opts, model, effort: opts.effort,
       tokenSourceId: source.id,
+      enableBili: true,
       // 凭据单入口(D-08 双轨隔离的本地点):transformEnv 走本档 spawnEnv,
       // 先 scrub ANTHROPIC_* 与旧 DSH_*/DEEPSEEK_*,再注入本档 DEEPSEEK_*。
       transformEnv,
@@ -207,6 +208,7 @@ export function createAgentProcess(opts: AgentLaunchOptions): CreatedAgentProces
       ...(opts.profile ? { profile: opts.profile } : {}),
       hostEnv: opts.hostEnv,
       transformEnv,
+      enableBili: true,
     }), sourceRevision }
   }
 
@@ -244,6 +246,7 @@ export function createAgentProcess(opts: AgentLaunchOptions): CreatedAgentProces
         tokenSourceId: source?.id ?? null,
         transformEnv,
         hostEnv: opts.hostEnv,
+        enableBili: true,
       })
     } catch (error) {
       releaseAccount?.()
@@ -270,6 +273,7 @@ export function createAgentProcess(opts: AgentLaunchOptions): CreatedAgentProces
     hostEnv: opts.hostEnv,
     serviceName: opts.serviceName,
     codexAccountId: accountId,
+    enableBili: true,
     ...(source?.codexApiProvider ? { apiProvider: source.codexApiProvider } : {}),
   })
   if (!source?.codexApiProvider) bindProcessCodexAccount(process, accountId)

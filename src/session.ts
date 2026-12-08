@@ -2431,6 +2431,7 @@ export class Session {
         profile: feishu.projectProfileForDirectory(this.workDir),
         ...(process.env.LODESTAR_DISABLE_SKILL_SYNC === '1' ? {} : { managedSkillPluginPath: MANAGED_CLAUDE_PLUGIN_DIR }),
         hostEnv,
+        enableBili: true,
         // 凭据单入口:先 scrub ANTHROPIC_*/DSH_* 再注入本档 DEEPSEEK_*(D-08 双轨),
         // 与注册表 readUsage/spawnEnv 同一 factory 实现。
         transformEnv: base => source.spawnEnv(base),

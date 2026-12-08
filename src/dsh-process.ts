@@ -48,6 +48,8 @@ export interface DshSpawnOptions {
   transformEnv?: (env: Record<string, string | undefined>) => Record<string, string | undefined>
   /** Isolated native-runtime checks supply a private home and a local model overlay. */
   runtimeOptions?: Partial<Pick<DshRuntimeOptions, 'home' | 'patches'>>
+  /** Route traffic through local billion-context proxy when available. */
+  enableBili?: boolean
 }
 
 const emptyResult = (): CodexResultMeta => ({ cost_usd: null, cost_delta_usd: null, duration_ms: null,
@@ -141,6 +143,7 @@ export class DshProcess extends EventEmitter implements AgentProcess {
       env: opts.transformEnv ? opts.transformEnv(base) : base,
       profile: opts.profile,
       ...(opts.managedSkillPluginPath ? { managedSkillDir: join(opts.managedSkillPluginPath, 'skills') } : {}),
+      ...(opts.enableBili ? { enableBili: true } : {}),
       ...opts.runtimeOptions })
     this.runtime.on('notification', (notification: DshNotification) => {
       if (!this.sessionId && notification.method !== 'failure') { this.earlyNotifications.push(notification); return }

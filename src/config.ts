@@ -44,6 +44,13 @@ import { normalizeDomain } from './feishu-endpoint'
 /** 活跃 footer / 后台卡 header 耗时展示模式(config `[runtime].live_elapsed`)。 */
 export type LiveElapsedMode = 'bucket' | 'second'
 
+export interface BiliConfig {
+  /** Master switch for routing backend Agent sessions through local billion-context proxy (default true). */
+  enabled: boolean
+  /** Loopback HTTP(S) origin of the local bili proxy (default "http://127.0.0.1:8787"). */
+  origin: string
+}
+
 export interface LodestarConfig {
   feishu: {
     app_id: string
@@ -124,6 +131,8 @@ export interface LodestarConfig {
   token_sources: Record<string, TokenSourceConfig>
   /** Optional `[agent]` table: Lodestar Agent admission limits (code defaults apply when absent). */
   agent?: AgentAdmissionConfig
+  /** Optional `[bili]` table: local billion-context proxy routing (default enabled on 127.0.0.1:8787). */
+  bili: BiliConfig
   /** 通用中转站端点；每个条目由 API Key、地址和协议类型定义。 */
   relays: Record<string, RelayConfig>
 }
@@ -591,7 +600,33 @@ export function loadConfig(): LodestarConfig {
     const value = Number(raw.trim())
     if (!Number.isSafeInteger(value) || value < 1) throw new Error(`lodestar: [agent].${field} must be a positive integer`)
     agentAdmission[field] = value
-  }  return {
+  }
+  const biliEnabledRaw = t.bili?.enabled?.trim()
+  if (biliEnabledRaw !== undefined && biliEnabledRaw !== '' && biliEnabledRaw !== 'true' && biliEnabledRaw !== 'false') {
+    throw new ConfigError(`lodestar: [bili].enabled must be true or false, got "${t.bili?.enabled}"`)
+  }
+  const biliEnabled = biliEnabledRaw === 'false' ? false : true
+  const biliOriginRaw = (t.bili?.origin ?? 'http://127.0.0.1:8787').trim()
+  let biliOrigin: string
+  try {
+    const parsed = new URL(biliOriginRaw)
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+      || parsed.username || parsed.password
+      || (parsed.pathname !== '/' && parsed.pathname !== '')
+      || parsed.search || parsed.hash
+      || !isLoopbackBind(parsed.hostname)
+    ) {
+      throw new Error('invalid bili origin')
+    }
+    biliOrigin = parsed.origin
+  } catch (error) {
+    throw new ConfigError(
+      'lodestar: [bili].origin must be a loopback http(s) origin such as "http://127.0.0.1:8787"',
+      { cause: error },
+    )
+  }
+  return {
     feishu: { app_id: appId, app_secret: appSecret, ...(feishuDomain ? { domain: feishuDomain } : {}) },
     runtime: { projects_root: projectsRoot, live_elapsed: liveElapsed, agent_auto_update: agentAutoUpdate },
     notify: { bind: notifyBind, port: notifyPort },
@@ -615,6 +650,7 @@ export function loadConfig(): LodestarConfig {
     deepseek_harness: deepseekHarnessSection(),
     token_sources: tokenSourceSections(),
     relays: relaySections(),
+    bili: { enabled: biliEnabled, origin: biliOrigin },
     ...(Object.keys(agentAdmission).length ? { agent: agentAdmission } : {}),
   }
 }

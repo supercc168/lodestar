@@ -21,6 +21,7 @@ import { finishStartupLogging, reportBootFailure } from './src/daemon-startup-lo
 import * as lark from '@larksuiteoapi/node-sdk'
 import { startBackgroundRefresh, stopBackgroundRefresh } from './src/background-refresh'
 import { startCodexLiveUsageRefresh, stopCodexLiveUsageRefresh } from './src/codex-live-usage'
+import { primeBiliRouting, startBiliHealthMonitor, stopBiliHealthMonitor } from './src/bili-routing'
 import { codexActivation } from './src/codex-activation'
 import { refreshTokenSourceUsage } from './src/token-source-cache'
 import { cancelCompactionOnArrival, pendingSourceCommands } from './src/session-commands'
@@ -179,6 +180,7 @@ function requestShutdown(reason: string, exitCode: number): Promise<void> {
   }
   step(stopBackgroundRefresh)
   step(stopCodexLiveUsageRefresh)
+  step(stopBiliHealthMonitor)
   const activationStopped = (step(() => codexActivation.stop()) ?? Promise.resolve(undefined)).then(
     value => ({ status: 'fulfilled' as const, value }), reason => ({ status: 'rejected' as const, reason }),
   )
@@ -2016,6 +2018,9 @@ async function boot(): Promise<void> {
   // install the bare `fpd` helper command under DATA_DIR/bin (imageread-skill
   // pattern: vendored from the repo .agents tree, registry installs skip).
   ensureFpdSkill()
+
+  await primeBiliRouting()
+  startBiliHealthMonitor()
 
   // Reserve recovery ahead of both messages and card actions in each chat's
   // FIFO before ingress opens. Feishu REST status cards do not require WS.

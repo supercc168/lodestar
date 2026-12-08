@@ -56,6 +56,7 @@ import { isAgentSession } from './agent-session-registry'
 import { subagentStepBrief } from './cards/background'
 import { bindProcessCodexAccount, codexAccounts, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
 import { isCodexQuotaError } from './codex-quota'
+import { applyBiliToCodexLaunch, currentBiliRoute } from './bili-routing'
 
 /** 拼 `codex app-server` 命令行:把 provider 覆盖 `-c` 对插在 `--listen` 之前。
  *  `allowDelegation === false` 时额外插 `--disable multi_agent`(等价
@@ -285,6 +286,8 @@ export interface SpawnOpts {
    *  multi_agent`,threadParams 关 `features.multi_agent` —— 与 claude 的
    *  disallowedTools 同为「不靠提示词自觉」的硬约束。缺省 = 不限制。 */
   allowDelegation?: boolean
+  /** Route traffic through local billion-context proxy when available. */
+  enableBili?: boolean
 }
 
 export interface CodexApiProvider {
@@ -615,17 +618,22 @@ export class CodexProcess extends EventEmitter {
     this.tokenSourceId = opts.tokenSourceId ?? null
     this.launchKind = (opts.launch ?? { kind: 'fresh' }).kind
     const codexBin = resolveCodexBin()
-    const providerArgs = opts.apiProvider ? codexApiProviderArgs(opts.apiProvider)
-      : [...(opts.tokenSourceId === 'codex-sub' ? ['-c', 'model_provider="openai"'] : []),
-        ...codexAccounts.cliArgs(opts.codexAccountId ?? DEFAULT_CODEX_ACCOUNT)]
     // Project trust is scoped to this launch; never write it to the shared
     // ~/.codex/config.toml (the backend Agent reads that file).
     const projectTrustArgs = codexProjectTrustArgs(opts.workDir)
     const baseEnv = buildCodexSpawnEnv(opts.providerEnv, opts.hostEnv)
     const routedEnv = opts.transformEnv ? opts.transformEnv(baseEnv) : baseEnv
-    const spawnEnv = opts.apiProvider
+    const rawSpawnEnv = opts.apiProvider
       ? { ...routedEnv, CODEX_HOME: codexAccounts.prepareHome(DEFAULT_CODEX_ACCOUNT) }
       : codexAccounts.env(opts.codexAccountId ?? DEFAULT_CODEX_ACCOUNT, routedEnv)
+    const biliApplied = opts.enableBili
+      ? applyBiliToCodexLaunch({ env: rawSpawnEnv, apiProvider: opts.apiProvider }, currentBiliRoute())
+      : { env: rawSpawnEnv, apiProvider: opts.apiProvider, extraArgs: [] as string[], routed: false }
+    const effectiveApiProvider = biliApplied.apiProvider
+    const spawnEnv = biliApplied.env
+    const providerArgs = effectiveApiProvider ? codexApiProviderArgs(effectiveApiProvider)
+      : [...(opts.tokenSourceId === 'codex-sub' ? ['-c', 'model_provider="openai"'] : []),
+        ...codexAccounts.cliArgs(opts.codexAccountId ?? DEFAULT_CODEX_ACCOUNT)]
     const start = (catalog?: CodexInputPolicyCatalog) => {
       if (this.expectedExit) throw new Error('Codex startup cancelled')
       this.inputPolicyCatalog = catalog ?? null
@@ -634,6 +642,7 @@ export class CodexProcess extends EventEmitter {
       const args = buildCodexAppServerArgs(opts.configArgs, opts.allowDelegation)
       const listenAt = args.indexOf('--listen')
       this.spawnNative(codexBin, [...args.slice(0, listenAt), ...providerArgs, ...projectTrustArgs,
+        ...biliApplied.extraArgs,
         ...(catalog ? ['-c', `model_catalog_json=${JSON.stringify(catalog.path)}`,
           ...catalog.disabledFeatures.flatMap(feature => ['--disable', feature])] : []),
         ...args.slice(listenAt)], spawnEnv)
@@ -641,7 +650,7 @@ export class CodexProcess extends EventEmitter {
     if (opts.allowUserInput === false) {
       this.startupPromise = prepareCodexInputPolicyCatalog({ binary: codexBin, configArgs: providerArgs,
         env: spawnEnv, workDir: opts.workDir, signal: this.inputPolicyAbort.signal,
-        ...(opts.apiProvider ? { apiProvider: opts.apiProvider } : {}),
+        ...(effectiveApiProvider ? { apiProvider: effectiveApiProvider } : {}),
       }).then(async catalog => {
         if (this.expectedExit) { await catalog.dispose(); throw new Error('Codex startup cancelled') }
         start(catalog)
@@ -653,7 +662,7 @@ export class CodexProcess extends EventEmitter {
       })
       void this.startupPromise.catch(() => {}) // initialization observes the original failure
     } else start()
-    if (!opts.apiProvider) bindProcessCodexAccount(this, opts.codexAccountId ?? DEFAULT_CODEX_ACCOUNT)
+    if (!effectiveApiProvider) bindProcessCodexAccount(this, opts.codexAccountId ?? DEFAULT_CODEX_ACCOUNT)
   }
 
   private spawnNative(binary: string, args: string[], env: Record<string, string | undefined>): void {

@@ -34,6 +34,7 @@ import type { ConversationLaunch } from './conversation'
 import { validateConversationLaunch } from './conversation'
 import { ensureDataDir, logDiagnostic, logError } from './log'
 import { DATA_DIR } from './paths'
+import { applyBiliToAgyLaunch, currentBiliRoute } from './bili-routing'
 
 /**
  * agy 本身没有分叉或回退：实测 1.5.20 无头模式（`-p`）以退出码 2 拒绝 `/fork`、`/branch`、`/rewind`、`/undo`
@@ -92,6 +93,8 @@ export interface AgySpawnOptions {
   hostEnv?: Record<string, string | undefined>
   transformEnv?: (env: Record<string, string | undefined>) => Record<string, string | undefined>
   timing?: Partial<typeof TIMING>
+  /** Route traffic through local billion-context proxy when available. */
+  enableBili?: boolean
 }
 
 interface AgyChild {
@@ -1160,7 +1163,8 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
 
   private spawnEnvironment(): Record<string, string | undefined> {
     const base = scrubAgentHostEnv({ ...process.env, ...this.opts.hostEnv })
-    return this.opts.transformEnv ? this.opts.transformEnv(base) : base
+    const transformed = this.opts.transformEnv ? this.opts.transformEnv(base) : base
+    return this.opts.enableBili ? applyBiliToAgyLaunch(transformed, currentBiliRoute()).env : transformed
   }
 
   private spawnChild(resumeId: string | null): AgyChild {
