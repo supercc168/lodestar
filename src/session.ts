@@ -227,6 +227,7 @@ interface TurnOpenOwner {
 /** 关卡快照(重置/轮换期间跨 await 的 turn 冻结视图)。 */
 interface TurnCloseSnapshot {
   turn: TurnState
+  lastUserOpenId: string
   proc: AgentProcess | null
   procEpoch: number
   contextTokens: number | null
@@ -757,7 +758,7 @@ export class Session {
    * opening over it must not be able to drop the notification silently.
    * `taskEndGeneration` marks a push owed because that background generation
    * settled after its turn had closed. */
-  private completionPushPending: { messageId: string; userOpenId: string; taskEndGeneration?: number } | null = null
+  private completionPushPending: { messageId: string; userOpenId: string; taskEndGeneration?: number; turnNo?: number } | null = null
   private completionNoticeTimer: ReturnType<typeof setTimeout> | null = null
   /** Feishu message_ids of user messages that arrived while the daemon
    * was busy (turn in flight or mid-open), mapped to the `reaction_id`
@@ -5480,7 +5481,7 @@ export class Session {
     if (blocked) {
       const message = `❌ ${blocked}。消息未送给 Agent，请启用后重发或通过 md 切换来源。`
       this.pendingTurnInputs = []
-      if (this.currentTurn) await this.closeTurnCard(message, { unsubmitted: true })
+      if (this.currentTurn) await this.closeTurnCard(message, { unsubmitted: true, forcePush: !this.stoppingProc })
       else await feishu.sendText(this.chatId, message)
       this.status = 'idle'
       return false
@@ -5824,6 +5825,7 @@ export class Session {
       }
       this.beginWatchdogTurn(turn, startedProc)
       this.startThinkingFooter(turn)
+      this.notifyQuotaWaitIfNeeded(turn, startedProc.turnRetry)
       const delivery = this.beginHumanDelivery(startedProc, batch, turn)
       batchTransferred = true
       if (delivery) await this.dispatchHumanBatch(delivery)
@@ -6550,12 +6552,26 @@ export class Session {
    *  bg_task_* 事件与子 agent tool_use/tool_result 累积的统一落点。 */
   private applyBgStore(next: cards.BgStore): void {
     const running = new Set(this.backgroundTasks.filter(task => !cards.isBgTerminal(task)).map(task => task.id))
+    const wasTerminal = new Set(this.backgroundTasks.filter(task => cards.isBgTerminal(task)).map(task => task.id))
+    const currentTurnNo = this.currentTurn?.turnNo ?? (this.turnCounter > 0 ? this.turnCounter : undefined)
+    if (currentTurnNo !== undefined) {
+      for (const task of next.active) {
+        if (!cards.isBgTerminal(task) && (wasTerminal.has(task.id) || task.originTurnNo === undefined)) {
+          task.originTurnNo = currentTurnNo
+        }
+      }
+      for (const task of next.pending) {
+        if (!cards.isBgTerminal(task) && task.originTurnNo === undefined) {
+          task.originTurnNo = currentTurnNo
+        }
+      }
+    }
     this.backgroundTasks = next.active
     this.pendingBgTasks = next.pending
     // A restarted task (same id, terminal -> running) is new work again. New
     // work supersedes any owed completion push: a turn is launching it, so its
     // own close (or the new work's settle) owns the notification.
-    if (next.active.some(task => !cards.isBgTerminal(task) && !running.has(task.id))) {
+    if (next.active.some(task => cards.isNoticeBlockingBgTask(task) && !running.has(task.id))) {
       this.backgroundWorkGeneration++
       this.clearCompletionNotice()
     }
@@ -6637,8 +6653,16 @@ export class Session {
     }, 1500)
   }
 
-  private hasActiveBackgroundWork(): boolean {
+  hasActiveBackgroundWork(): boolean {
     return this.backgroundTasks.some(task => !cards.isBgTerminal(task))
+  }
+
+  private hasNoticeBlockingBackgroundWork(turnNo?: number): boolean {
+    return this.backgroundTasks.some(task => cards.isNoticeBlockingBgTask(task, turnNo))
+  }
+
+  async resolveNotificationRecipient(userOpenId = '', fallbackOpenId = this.lastUserOpenId): Promise<string> {
+    return userOpenId || fallbackOpenId || this.lastUserOpenId || await this.lastMessageSender()
   }
 
   /** Who the phone push belongs to when this process never saw the request:
@@ -6658,7 +6682,7 @@ export class Session {
   /** Last subagent/background shell ended after its turn closed: this
    * generation still owes the user a “task really finished” push. */
   private noteBackgroundWorkSettled(): void {
-    if (this.hasActiveBackgroundWork()) return
+    if (this.hasNoticeBlockingBackgroundWork(this.completionPushPending?.turnNo)) return
     if (this.notifiedBackgroundWorkGeneration === this.backgroundWorkGeneration) return
     const atStop = this.tasksRunningAtStop
     this.tasksRunningAtStop = null
@@ -6678,7 +6702,7 @@ export class Session {
    * started on its own cannot swallow the notification. With no sender in
    * memory (daemon restart, after a stop) an already owed push keeps the
    * recipient it recorded and is still timed. */
-  private markCompletionPending(messageId?: string, userOpenId?: string, taskEndGeneration?: number): void {
+  private markCompletionPending(messageId?: string, userOpenId?: string, taskEndGeneration?: number, turnNo?: number): void {
     const owed = this.completionPushPending
     const card = messageId || this.lastClosedTurnMessageId
     const recipient = userOpenId || this.lastUserOpenId || owed?.userOpenId
@@ -6687,9 +6711,13 @@ export class Session {
       return
     }
     const generation = taskEndGeneration ?? owed?.taskEndGeneration
-    this.completionPushPending = generation === undefined
-      ? { messageId: card, userOpenId: recipient }
-      : { messageId: card, userOpenId: recipient, taskEndGeneration: generation }
+    const resolvedTurnNo = turnNo ?? owed?.turnNo
+    this.completionPushPending = {
+      messageId: card,
+      userOpenId: recipient,
+      ...(generation !== undefined ? { taskEndGeneration: generation } : {}),
+      ...(resolvedTurnNo !== undefined ? { turnNo: resolvedTurnNo } : {}),
+    }
     this.armCompletionNotice()
   }
 
@@ -6698,7 +6726,7 @@ export class Session {
    * every background settle call this again after their own decision. */
   private armCompletionNotice(): void {
     if (!this.completionPushPending) return
-    if (this.hasActiveBackgroundWork()) return
+    if (this.hasNoticeBlockingBackgroundWork(this.completionPushPending.turnNo)) return
     // 无卡续写的恢复轮/⏰ 轮（`bgResumeCardless`）同样算这一轮还在跑：等它的 result 到达再计时。
     if (this.currentTurn || this.openingTurn || this.bgResumeCardless || this.turnCloseInflight.size > 0) return
     if (this.completionNoticeTimer) return
@@ -6717,14 +6745,16 @@ export class Session {
   private async deliverCompletionNotice(): Promise<void> {
     const pending = this.completionPushPending
     if (!pending) return
-    if (this.hasActiveBackgroundWork()) return
+    if (this.hasNoticeBlockingBackgroundWork(pending.turnNo)) return
     if (this.currentTurn || this.openingTurn || this.bgResumeCardless || this.turnCloseInflight.size > 0) return
     // 进程正在停止（kill/restart/clear）：被停止的工作不补发，欠账随这次停止清掉。
     if (this.stoppingProc || this.blockedProc) return
     if (pending.taskEndGeneration === this.backgroundWorkGeneration) {
       this.taskEndNoticeGeneration = pending.taskEndGeneration
     }
-    this.notifiedBackgroundWorkGeneration = this.backgroundWorkGeneration
+    if (!this.hasNoticeBlockingBackgroundWork()) {
+      this.notifiedBackgroundWorkGeneration = this.backgroundWorkGeneration
+    }
     this.completionPushPending = null
     await feishu.urgentApp(pending.messageId, [pending.userOpenId])
   }
@@ -6748,7 +6778,7 @@ export class Session {
    * 据此保留内存里的发送者；同时记下这时在跑的行，它们之后若全以 killed/failed 结束，仍按主动停止
    * 处理、不补发。 */
   dropCompletionNoticeForStop(): boolean {
-    const running = this.backgroundTasks.filter(task => !cards.isBgTerminal(task))
+    const running = this.backgroundTasks.filter(task => cards.isNoticeBlockingBgTask(task))
     // 子 Agent 行（local_agent）属于被打断的这一轮：随 stop 一起结束，不算“继续跑的后台工作”。
     // 只有真正后台化的 shell/workflow 等行才在 stop 之后继续消耗并把补发留到它们结算。
     if (running.some(task => task.isBackgrounded === true && task.type !== 'subagent')) {
@@ -6875,7 +6905,9 @@ export class Session {
     logDiagnostic("session: scheduled wakeup prompt")
     void (async () => {
       try {
-        const openResult = await this.openTurnCard(openingToken, '', trigger, { expectedProc: p })
+        // A backend-started turn has no sender of its own. It still finishes
+        // work the last user asked for, so that user is its phone-push target.
+        const openResult = await this.openTurnCard(openingToken, this.lastUserOpenId, trigger, { expectedProc: p })
         const opened = this.openedTurnOf(openResult)
         if (this.proc !== p || opened.stale) return
         if ((openingToken as TurnOpenTerminalStash).userStopped) {
@@ -6891,12 +6923,20 @@ export class Session {
           // its report via the same cardless buffer used by background resume
           // turns; result/exit will send an explicit raw-text fallback.
           this.bgResumeCardless = true
+          // 开卡失败：攒下的正文进孤儿缓冲（随 result 纯文本兜底），没有卡可写的工具事件照常无处显示。
+          if (agyOwner) this.replayOpenWindowEvents(agyOwner)
           if (this.sawResultWhileOpening) {
             this.sawResultWhileOpening = false
             logDiagnostic("session: scheduled open failed, result already arrived — flushing orphan now")
-            this.flushOrphanAssistantToChat('scheduled open failed, result already arrived')
+            const fallbackMsgId = await this.flushOrphanAssistantToChat('scheduled open failed, result already arrived')
             // 这一轮已经结束，没有续窗；释放开卡时重新计时欠下的推送。
             this.bgResumeCardless = false
+            await this.notifyCardlessTurnClose(
+              openingToken.terminalSuffix,
+              openingToken.terminalForcePush ?? false,
+              fallbackMsgId,
+              true,
+            )
           } else {
             logDiagnostic('session: scheduled open failed')
           }
@@ -6906,7 +6946,10 @@ export class Session {
           const openedTurn = opened.turn
           this.sawResultWhileOpening = false
           logDiagnostic("session: scheduled result raced card-open — closing freshly-opened")
-          await this.closeTurnCard(undefined, { hasFreshResult: true })
+          await this.closeTurnCard(openingToken.terminalSuffix, {
+            hasFreshResult: true,
+            forcePush: openingToken.terminalForcePush ?? false,
+          })
           if (this.proc !== p || (this.currentTurn !== null && this.currentTurn !== openedTurn)) return
           this.status = 'idle'
         } else {
@@ -7105,9 +7148,16 @@ export class Session {
               if (this.sawResultWhileOpening) {
                 this.sawResultWhileOpening = false
                 logDiagnostic("session: bg-resume openTurnCard failed, result already arrived — flushing orphan now")
-                this.flushOrphanAssistantToChat('bg-resume open failed, result already arrived')
+                const fallbackMsgId = await this.flushOrphanAssistantToChat('bg-resume open failed, result already arrived')
                 // 这一轮已经结束，没有续窗；释放开卡时重新计时欠下的推送。
                 this.bgResumeCardless = false
+                await this.notifyCardlessTurnClose(
+                  openingToken.terminalSuffix,
+                  openingToken.terminalForcePush ?? false,
+                  fallbackMsgId,
+                  true,
+                  userOpenId,
+                )
               } else {
                 logDiagnostic('session: bg-resume openTurnCard failed')
               }
@@ -7182,7 +7232,10 @@ export class Session {
       // 模型满载退避(上游 2e6e1e0):同一逻辑任务保持未终结,footer 换成
       // ⏳ 进度文案(actual 文案由 startFooterStatus 读 proc.turnRetry 覆盖)。
       // 调度权在进程层:schema 见 noteCapacityRetry(D-07)。
-      if (this.currentTurn) this.startThinkingFooter(this.currentTurn)
+      if (this.currentTurn) {
+        this.startThinkingFooter(this.currentTurn)
+        this.notifyQuotaWaitIfNeeded(this.currentTurn, retry)
+      }
       this.noteCapacityRetry(retry)
     })
     on('codex_account_changed', () => {
@@ -7273,10 +7326,15 @@ export class Session {
     })
     on('user_input_consumed', ({ inputId }) => this.onSteeringInputConsumed(p, epoch, inputId))
     on('input_batch_end', () => {})
-    on('thinking_progress', () => {})
+    on('thinking_progress', () => {
+      if (this.currentTurn?.quotaWaitNotified) this.currentTurn.quotaWaitNotified = false
+    })
     on('token_usage', ({ totalUsage }: TokenUsageUpdated) => {
       this.persistResumableSessionId(false, p)
-      if (totalUsage) this.usageTotalsSeedUnknown = false
+      if (totalUsage) {
+        this.usageTotalsSeedUnknown = false
+        if (this.currentTurn?.quotaWaitNotified) this.currentTurn.quotaWaitNotified = false
+      }
     })
     on('turn_plan_updated', (plan: TurnPlanUpdated) => {
       this.handleTurnPlanUpdated(p, plan)
@@ -7301,6 +7359,7 @@ export class Session {
       // 终稿由 task_progress/task_notification 权威事件承载。
       if (parentToolUseId) return
       if (text.trim()) this.observeWatchdogMeaningful(p, 'assistant_text')
+      if (this.currentTurn?.quotaWaitNotified) this.currentTurn.quotaWaitNotified = false
       this.appendAssistant(text)
     })
     on('assistant_block_stop', ({ parentToolUseId }: { parentToolUseId: string | null }) => {
@@ -7314,6 +7373,7 @@ export class Session {
       this.onMainThreadAdvance()
     })
     on('tool_use', ({ id, name, input, parentToolUseId }) => {
+      if (!parentToolUseId && this.currentTurn?.quotaWaitNotified) this.currentTurn.quotaWaitNotified = false
       const shownInput = input
       // 子 agent 内的工具调用(parentToolUseId 非空)不上主卡 —— 只累积进对应后台
       // task 的 steps[](后台卡展开可见)。与 codex 侧 isSubagentThread 分流同构:
@@ -7348,6 +7408,7 @@ export class Session {
             task_id: id, tool_use_id: id, task_type: 'subagent',
             description: shownInput?.description || shownInput?.name || '子 Agent',
             prompt: shownInput?.prompt, subagent_type: input?.subagent_type,
+            ...(input?.run_in_background === true ? { is_backgrounded: true } : {}),
           }))
           this.onBackgroundTaskChanged(true)
         }
@@ -7585,12 +7646,14 @@ export class Session {
       // 它落地后据此立即收尾(否则卡片悬挂、session 卡在 working)。
       if (this.openingTurn) this.sawResultWhileOpening = true
       if (this.openingTurnOwner && 'sawResult' in this.openingTurnOwner) this.openingTurnOwner.sawResult = true
-      // 整轮无卡且不在开卡中(恢复轮开卡失败):孤儿正文纯文本兜底。开卡
-      // 窗口内(openingTurn)不 flush —— 让 openTurnCard 把缓冲并入卡片,
-      // 避免又推一遍。有卡的轮次已在开卡时并入,这里 flush 为 no-op。
-      if (!this.currentTurn && !this.openingTurn) this.flushOrphanAssistantToChat('result with no turn card')
+      this.settleForegroundTurnSubagents(p.provider, snapshot.result.is_error === true)
+      // 整轮无卡且不在开卡中(恢复轮开卡失败 / 首轮未发 init 即报错):孤儿正文纯文本兜底。
+      // 开卡窗口内(openingTurn)不 flush —— 让 openTurnCard 把缓冲并入卡片,避免又推一遍。
+      const noCard = !this.currentTurn && !this.openingTurn
+      const wasCardless = noCard && this.bgResumeCardless
+      const orphanFlush = noCard ? this.flushOrphanAssistantToChat('result with no turn card') : null
       // 无卡续写的这一轮到此结束：复位续窗，欠下的推送这时才开始计时，不会早于这轮回复结束。
-      if (this.bgResumeCardless && !this.currentTurn && !this.openingTurn) {
+      if (wasCardless) {
         this.bgResumeCardless = false
         sessionTools.finishTurnTaskList(this, p.provider)
         this.armCompletionNotice()
@@ -7644,8 +7707,29 @@ export class Session {
         this.openingTurnOwner.terminalForcePush = forcePush
       }
 
-      if (stateError && !this.currentTurn && !this.openingTurn) {
-        void feishu.sendTextRaw(this.chatId, `⚠️ ${stateError}`)
+      const closedErrorTurn = isError && hasMidTurn && this.currentTurn?.messageId
+        ? { messageId: this.currentTurn.messageId, userOpenId: this.currentTurn.userOpenId || this.lastUserOpenId }
+        : null
+      let cardlessMidTurnError: Promise<{ messageId: string; userOpenId: string } | null> | null = null
+      if (noCard) {
+        const sender = this.lastUserOpenId
+        if (suffix && hasMidTurn && isError) {
+          cardlessMidTurnError = (async () => {
+            await orphanFlush
+            const msgId = await feishu.sendTextRaw(this.chatId, suffix)
+            return msgId ? { messageId: msgId, userOpenId: sender } : null
+          })()
+        } else if (suffix) {
+          void (async () => {
+            await orphanFlush
+            await this.notifyCardlessTurnClose(suffix, forcePush, null, false, sender)
+          })().catch(e => logError('session: cardless terminal notice failed', e))
+        } else if (wasCardless && !hasMidTurn && !this.completionPushPending) {
+          void (async () => {
+            const fallbackMsgId = await orphanFlush
+            await this.notifyCardlessTurnClose(undefined, false, fallbackMsgId, true, sender)
+          })().catch(e => logError('session: cardless completion notice failed', e))
+        }
       }
 
       if (isError) logError('session: Agent turn failed', failureDetail)
@@ -7663,7 +7747,11 @@ export class Session {
       if (hasMidTurn && !hostAskFlowActive) {
         // 用户已介入:真人消息优先;重试节奏归进程层(D-07),这里不再排任何计时器。
         if (capacityError) this.clearCapacityRetryState('user_midturn_priority')
-        void this.drainMidTurnAndOpen().catch(e => {
+        // 开卡失败的无卡报错轮:排队消息若也开不出卡,这张纯文本错误消息要补发加急(上游 v0.25.22)。
+        void (async () => {
+          const fallbackNotice = cardlessMidTurnError ? await cardlessMidTurnError : closedErrorTurn
+          await this.drainMidTurnAndOpen(undefined, fallbackNotice)
+        })().catch(e => {
           logError('session: mid-turn drain failed', e)
         })
       }
@@ -7724,6 +7812,30 @@ export class Session {
       // 主 turn 内的 wait 收编,app-server 不会自发开轮 —— 不置位(cf41941 #11)。
       if (p.provider === 'claude' && !this.currentTurn && !this.openingTurn && this.initCount >= 1) {
         this.bgResumePending = true
+      }
+    })
+    p.on('bg_tasks_level', ({ activeTaskIds }) => {
+      // SDK 电平快照:漏掉 task_notification 的僵尸后台项按已完成结算,否则永久挡住完成加急。
+      if (this.proc !== p || p.provider !== 'claude') return
+      const liveIds = new Set(activeTaskIds)
+      let store = this.bgStore()
+      let changed = false
+      for (const task of this.backgroundTasks) {
+        if (cards.isBgTerminal(task)) continue
+        // 子 Agent 在本地一律展示为后台行:只有真后台化过的才由电平兜底结算,
+        // 前台子 Agent 归本回合 result 结算,不能被电平提前判完成。
+        if (task.type === 'subagent' ? task.explicitBackground !== true : task.isBackgrounded !== true) continue
+        if (liveIds.has(task.id)) continue
+        if (task.toolUseId && (task.id === task.toolUseId || this.nativeAgentTools.get(task.toolUseId)?.confirmed === false)) {
+          continue
+        }
+        store = cards.applyBgTaskSettled(store, { task_id: task.id, status: 'completed' })
+        if (task.toolUseId) this.nativeAgentTools.delete(task.toolUseId)
+        changed = true
+      }
+      if (changed) {
+        this.applyBgStore(store)
+        this.onBackgroundTaskChanged(true)
       }
     })
     p.on('subagent_step', (e: { thread_id: string; item_id: string; tool: string; phase: 'started' | 'completed'; brief: string }) => {
@@ -7925,12 +8037,17 @@ export class Session {
       // 合并调和(取舍):本地旧路径只 stopFooterStatus + 摘 currentTurn,
       // 依赖上游用例 'unexpected exit terminalizes the main card…(code=0
       // SIGTERM)' 要求 footer/settings 落地,此处吸收上游收口。
+      // 进程在等活（开卡中 / 无卡续写 / 仍有阻塞的后台任务）时异常退出:崩溃提示另发一条消息,
+      // 接收人在摘 currentTurn 之前记下(daemon 重启后内存里可能已没有发送者)。
+      const hadOpenTurn = !!this.currentTurn
+      const wasWaitingForWork = !hadOpenTurn && !expected
+        && (this.openingTurn || this.bgResumeCardless || this.hasNoticeBlockingBackgroundWork())
+      const exitRecipient = this.lastUserOpenId
       if (this.currentTurn) {
         const terminalSuffix = expected
           ? `🛑 ${this.backendLabel(p.provider)} 已退出`
           : `⚠️ ${this.backendLabel(p.provider)} 异常退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})`
-        void this.closeTurnCard(terminalSuffix).catch(e => {
-          logError('session: process-exit current main-card close failed', e)
+        void this.closeTurnCard(terminalSuffix, { forcePush: !expected }).catch(e => {          logError('session: process-exit current main-card close failed', e)
         })
       }
       // 在途 turn close 先等落地再走终态清理(上游 4075 同位);失败只记日志,
@@ -7943,7 +8060,7 @@ export class Session {
       // 进程死了,残留的孤儿正文再不兜底就永远丢了(非用户主动停止的崩溃
       // 路径;stop/restart 已在 kill 前 null 掉 this.proc,走上面的 stale
       // 早退不到这里)。
-      this.flushOrphanAssistantToChat('process exit')
+      void this.flushOrphanAssistantToChat('process exit')
       this.bgResumePending = false
       this.bgResumeCardless = false
       this.sawResultWhileOpening = false
@@ -7998,15 +8115,103 @@ export class Session {
         // it marks unexpected is user-visible, including code=0 or SIGTERM;
         // filtering those values hid real upstream shutdowns in the past.
         if (!expected) {
-          await feishu.sendText(
+          const crashMsgId = await feishu.sendText(
             this.chatId,
             `⚠️ ${backend} 异常退出 (${exitDetail})${exitReason}。回复任意消息将重新启动。`,
           )
+          if (wasWaitingForWork && crashMsgId) {
+            const recipient = await this.resolveNotificationRecipient(exitRecipient)
+            if (recipient) {
+              this.clearCompletionNotice()
+              await feishu.urgentApp(crashMsgId, [recipient])
+            }
+          }
         }
       }).catch(e => {
         logError('session: process-exit cleanup rejected', e)
       })
     })
+  }
+
+  /** Claude 前台子 Agent 在 tool_use 时即提前加入 backgroundTasks；若回合因撞限额/报错中止，
+   * 或未收到 task_notification 就到达回合 result，不能把已结束的前台子 Agent 留在活跃池里永久挡住完成加急。 */
+  private settleForegroundTurnSubagents(provider: AgentProvider, isError: boolean): void {
+    if (provider !== 'claude') return
+    let store = this.bgStore()
+    let changed = false
+    for (const task of this.backgroundTasks) {
+      // 本地把子 Agent 一律标 isBackgrounded(前台也单独建卡),所以按真后台信号排除,
+      // 不能照搬上游的 isBackgrounded 判断(那会连前台子 Agent 一起跳过)。
+      if (cards.isBgTerminal(task) || task.type !== 'subagent' || task.explicitBackground === true) continue
+      const nativeTool = task.toolUseId ? this.nativeAgentTools.get(task.toolUseId) : undefined
+      if (nativeTool?.input?.run_in_background === true) continue
+      store = cards.applyBgTaskSettled(store, {
+        task_id: task.id,
+        status: isError ? 'failed' : 'completed',
+      })
+      if (task.toolUseId) {
+        this.nativeAgentTools.delete(task.toolUseId)
+        if (this.lastMainTaskToolUseId === task.toolUseId) this.lastMainTaskToolUseId = null
+      }
+      changed = true
+    }
+    if (changed) {
+      this.applyBgStore(store)
+      this.onBackgroundTaskChanged(true)
+    }
+  }
+
+  /** Codex 订阅池全部无可用额度、进入「暂无可用账号 · 自动等待恢复」时，同一等待周期对当前对话卡推一次加急通知。 */
+  private notifyQuotaWaitIfNeeded(turn: TurnState | null, retry = this.proc?.turnRetry ?? null): void {
+    if (!turn || turn.provider !== 'codex' || !turn.messageId || turn.quotaWaitNotified) return
+    if (retry?.reason !== 'quota' || retry.phase !== 'waiting') return
+    turn.quotaWaitNotified = true
+    const summary = `⏳ ${this.backendLabel('codex')} ${retry.message}`
+    void (async () => {
+      const recipient = await this.resolveNotificationRecipient(turn.userOpenId)
+      if (this.currentTurn !== turn || !turn.quotaWaitNotified) return
+      cardkit.cancelSummary(turn.cardId)
+      await cardkit.patchSettings(turn.cardId, { config: { summary: { content: summary } } })
+      if (!recipient || this.currentTurn !== turn || !turn.quotaWaitNotified) return
+      await feishu.urgentApp(turn.messageId, [recipient])
+    })().catch(error => logError('session: quota wait notification failed', error))
+  }
+
+  /** 无卡回合（开卡失败的恢复轮/⏰ 轮，或尚未发 init 即返回错误的首轮）收尾时的纯文本与加急兜底。 */
+  private async notifyCardlessTurnClose(
+    terminalSuffix: string | undefined,
+    forcePush: boolean,
+    fallbackMessageId: string | null,
+    allowCleanCompletion: boolean,
+    senderHint = this.lastUserOpenId,
+  ): Promise<void> {
+    if (terminalSuffix) {
+      const msgId = await feishu.sendTextRaw(this.chatId, terminalSuffix)
+      if (!forcePush || !msgId) return
+      const recipient = await this.resolveNotificationRecipient('', senderHint)
+      if (!recipient) {
+        logDiagnostic('session: urgent push has no recipient')
+        return
+      }
+      this.clearCompletionNotice()
+      await feishu.urgentApp(msgId, [recipient])
+      return
+    }
+    if (!allowCleanCompletion || this.completionPushPending) return
+    const targetMsgId = fallbackMessageId || this.lastClosedTurnMessageId
+    if (!targetMsgId) return
+    const recipient = await this.resolveNotificationRecipient('', senderHint)
+    if (!recipient) {
+      logDiagnostic('session: completion push has no recipient')
+      return
+    }
+    if (!this.hasNoticeBlockingBackgroundWork()) {
+      this.notifiedBackgroundWorkGeneration = this.backgroundWorkGeneration
+      this.clearCompletionNotice()
+      await feishu.urgentApp(targetMsgId, [recipient])
+    } else {
+      this.markCompletionPending(targetMsgId, recipient)
+    }
   }
 
   /** Pull per-turn numbers off `proc.lastResult` (set by CodexProcess when
@@ -8252,11 +8457,22 @@ export class Session {
    * pendingCount 一次 ++(对应一次 sendUserText)。因为 SDK 不再拆 turn,
    * commit 2258af4 当年用累加保护 spurious 第二 turn 的逻辑不再需要 —
    * SDK 不会自发开 user_batch 子 turn。 */
-  private async drainMidTurnAndOpen(ownership?: {
-    proc: AgentProcess
-    lease: LifecycleLease
-    recovery: PreservedWatchdogRecovery
-  }): Promise<MidTurnDrainOutcome> {
+  private async drainMidTurnAndOpen(
+    ownership?: {
+      proc: AgentProcess
+      lease: LifecycleLease
+      recovery: PreservedWatchdogRecovery
+    },
+    fallbackErrorNotice: { messageId: string; userOpenId: string } | null = null,
+  ): Promise<MidTurnDrainOutcome> {
+    // 无卡报错轮(开卡失败的首轮/恢复轮)的纯文本错误消息:排队批次也开不出卡时补发一次加急,
+    // 否则撞限额这类错误只在群里躺着(上游 v0.25.22)。
+    const pushFallbackError = async (): Promise<void> => {
+      if (!fallbackErrorNotice?.messageId || this.stoppingProc || this.blockedProc) return
+      const recipient = await this.resolveNotificationRecipient(fallbackErrorNotice.userOpenId)
+      if (!recipient || this.stoppingProc || this.blockedProc) return
+      await feishu.urgentApp(fallbackErrorNotice.messageId, [recipient])
+    }
     if (this.steeringSend) await this.steeringSend
     const validOwnership = (): boolean =>
       !ownership || (
@@ -8266,20 +8482,34 @@ export class Session {
         ownership.proc.sessionId === ownership.recovery.threadId
       )
     if (!validOwnership()) return 'preserved'
-    if (this.pendingMidTurnMsgs.length === 0) return 'no_batch'
-    if (this.modelSettingsBlockReason()) return 'preserved'
+    if (this.pendingMidTurnMsgs.length === 0) {
+      if (!this.currentTurn && !this.openingTurn && !this.userInterrupted) await pushFallbackError()
+      return 'no_batch'
+    }
+    if (this.modelSettingsBlockReason()) {
+      await pushFallbackError()
+      return 'preserved'
+    }
     const proc = this.proc
     const epoch = this.procEpoch
-    if (!proc?.isAlive()) return 'preserved'
+    if (!proc?.isAlive()) {
+      await pushFallbackError()
+      return 'preserved'
+    }
     // A result may arrive while a bg-resume/scheduled card is still opening
     // and ask us to drain a user message buffered mid-window. Never replace
     // that owner: wait until it has attached+closed its own orphan output,
     // then open the user batch as a distinct turn.(上游 7c14677 单飞)
-    if (!await this.waitForTurnOpenSlot(proc, epoch)) return 'preserved'
+    if (!await this.waitForTurnOpenSlot(proc, epoch)) {
+      await pushFallbackError()
+      return 'preserved'
+    }
     if (!validOwnership()) return 'preserved'
     if (this.currentTurn || this.openingTurn) return 'preserved'
-    if (this.pendingMidTurnMsgs.length === 0) return 'no_batch'
-    const batch = this.pendingMidTurnMsgs
+    if (this.pendingMidTurnMsgs.length === 0) {
+      if (!this.currentTurn && !this.openingTurn && !this.userInterrupted) await pushFallbackError()
+      return 'no_batch'
+    }    const batch = this.pendingMidTurnMsgs
     this.pendingMidTurnMsgs = []
     const delivery = this.beginHumanDelivery(proc, batch, null)
     if (!delivery) return 'preserved'
@@ -8291,6 +8521,7 @@ export class Session {
       // violation must never silently delete user input.
       logDiagnostic("session: mid-turn open ownership conflict")
       this.restoreHumanDelivery(delivery)
+      await pushFallbackError()
       return 'preserved'
     }
     delivery.openingOwner = openingToken
@@ -8334,9 +8565,12 @@ export class Session {
           this.status = 'idle'
           // 排队批次的卡没落地：开卡时暂停的欠账计时在这里恢复，空闲后照常补发。
           this.armCompletionNotice()
+          await pushFallbackError()
           return 'preserved'
         }
         this.restoreHumanDelivery(delivery)
+        // 本批留待重试，但刚关闭的那张错误卡不能让用户错过(上游 v0.25.22)。
+        await pushFallbackError()
         return 'preserved'
       }
       if ((openingToken as TurnOpenTerminalStash).userStopped) {
@@ -10535,12 +10769,15 @@ export class Session {
   }
 
   /** 无卡兜底:孤儿正文以纯文本消息推进聊天 —— 宁可丢排版,不可丢内容。 */
-  private flushOrphanAssistantToChat(_reason: string): void {
+  private flushOrphanAssistantToChat(_reason: string): Promise<string | null> {
     const text = this.takeOrphanAssistantText()
-    if (!text) return
+    if (!text) return Promise.resolve(null)
+    for (const path of new Set(extractSendMarkerPaths(text))) {
+      this.sendOutboundPath(path, 'send marker')
+    }
     const display = this.cleanAssistantTextForDisplay(text).trim()
-    if (!display) return
-    void feishu.sendText(this.chatId, `📄 后台轮输出(未能建卡,纯文本兜底):\n\n${display}`)
+    if (!display) return Promise.resolve(null)
+    return feishu.sendText(this.chatId, `📄 后台轮输出(未能建卡,纯文本兜底):\n\n${display}`)
   }
 
   /** 渲染路径准入的唯一真相源(开放问题 1 落锁):含公式且清洗后长度不超
@@ -11033,6 +11270,7 @@ export class Session {
     const proc = this.proc
     const snapshot: TurnCloseSnapshot = {
       turn,
+      lastUserOpenId: this.lastUserOpenId,
       proc,
       procEpoch: this.procEpoch,
       contextTokens: this.currentContextTokens(proc),
@@ -11265,52 +11503,72 @@ export class Session {
     }
 
     // Phone push when the task really ends. A turn that closes while subagents
-    // or background shells still run leaves the push to the task-end notice,
-    // and the SDK resume turn reporting the round that idle notice already
-    // announced does not push a second time. `opts.forcePush` still overrides
-    // the suffix-gate.
+    // or background shells started in this turn still run leaves the push to
+    // the task-end notice, and the SDK resume turn reporting the round that
+    // idle notice already announced does not push a second time.
+    // `opts.forcePush` (turn errors / rate limits / crashes) always pushes
+    // immediately regardless of background work or rotation state.
     // Fire-and-forget; urgent_app failures are non-fatal and already
     // logged in feishu.ts.
-    // log-only 的 turn 已发过"仅日志可见"告警,用户知晓 —— 不再为
-    // 一张写死的卡响手机推送(2026-07-04 review follow-up)。续卡仍失败时
-    // 也已有失败提示,不推送旧卡的完成通知(上游 378f4a4)。
-    // 上游 v0.21.26:回合关闭但子 Agent/后台进程仍在跑时把加急让给任务结束
-    // 通知;bg_task_resume 且该代次已被任务结束通知播报过的不重复推送。
-    const announcedByTaskEnd = turn.trigger === 'bg_task_resume'
+    // 回合关闭但本轮新起的子 Agent/后台进程仍在跑时把加急让给任务结束通知;
+    // bg_task_resume 且该代次已被任务结束通知播报过的不重复推送。
+    // 撞限额/回合错误/崩溃这类强制推送不受后台工作或续卡状态拦截(上游 v0.25.22)。
+    // A backend-started turn (resume, ⏰ wake-up, DSH “继续执行”) opens with no
+    // sender of its own; the user who asked for the work is still the one to
+    // ping, otherwise the turn that actually finishes the task stays silent.
+    // A daemon restart also clears the in-memory sender, so fall back to the
+    // last person who actually wrote in this chat (read live, never persisted).
+    const announcedByTaskEnd = !opts.forcePush && turn.trigger === 'bg_task_resume'
       && this.taskEndNoticeGeneration === this.backgroundWorkGeneration
-    if (announcedByTaskEnd) this.taskEndNoticeGeneration = -1
+    if (turn.trigger === 'bg_task_resume' && this.taskEndNoticeGeneration === this.backgroundWorkGeneration) {
+      this.taskEndNoticeGeneration = -1
+    }
+    const blockingBg = this.hasNoticeBlockingBackgroundWork(turn.turnNo)
     // Only a push or an owed push needs a person. Interrupted, killed, failed
     // and already-announced closes never read the chat tail — stop and kill
     // wait for this close.
-    const mayPush = (opts.forcePush || !suffix) && !!turn.messageId
-      && !turn.cardRotationFailed && !announcedByTaskEnd
-    const mayOwe = !!opts.hasFreshResult && !turn.cardRotationFailed && !announcedByTaskEnd
+    const mayPush = (opts.forcePush || !suffix) && !!turn.messageId && !announcedByTaskEnd
+    const mayOwe = !!opts.hasFreshResult && !opts.forcePush && !announcedByTaskEnd
       && (suffix === undefined || suffix === MID_TURN_HANDOFF_SUFFIX)
-    const recipient = turn.userOpenId || this.lastUserOpenId
+    const recipient = turn.userOpenId || snapshot.lastUserOpenId || this.lastUserOpenId
       || (mayPush || mayOwe ? await this.lastMessageSender() : '')
-    const pushNow = mayPush && !!recipient && !this.hasActiveBackgroundWork()
+    const pushNow = mayPush && !!recipient && (!!opts.forcePush || !blockingBg)
     if (pushNow) {
-      // Record the generation so a late settle of this same round cannot push
-      // the same completion twice.
-      this.notifiedBackgroundWorkGeneration = this.backgroundWorkGeneration
-      this.completionPushPending = null
+      // Record the generation when no non-daemon background work remains so a
+      // late duplicate settle of this same round cannot push twice; cross-turn
+      // older background tasks still running keep their own task-end push.
+      if (!this.hasNoticeBlockingBackgroundWork()) {
+        this.notifiedBackgroundWorkGeneration = this.backgroundWorkGeneration
+      }
+      this.clearCompletionNotice()
       void feishu.urgentApp(turn.messageId, [recipient])
+    } else if (opts.forcePush) {
+      if (!turn.messageId) {
+        logDiagnostic('session: urgent push skipped without card message id')
+      } else {
+        logDiagnostic('session: urgent push has no recipient')
+      }
     } else if (opts.hasFreshResult) {
-      if (turn.cardRotationFailed) {
-        logDiagnostic('session: completion push skipped after a failed card handoff')
-      } else if (announcedByTaskEnd) {
+      // The work finished but the push could not go out now: subagents or
+      // background shells started in this turn are still running, the batch
+      // continues in a new card, or this continuation turn has nobody of its
+      // own to ping. Keep it owed instead of dropping it — whoever closes or
+      // settles next re-arms it, and an idle session delivers it after the
+      // grace. Interruptions and already-announced rounds owe nothing, and log
+      // why so a missing push is never a mystery again.
+      if (announcedByTaskEnd) {
         logDiagnostic('session: completion push skipped for an announced round')
       } else if (suffix !== undefined && suffix !== MID_TURN_HANDOFF_SUFFIX) {
         logDiagnostic('session: completion push skipped for a terminal turn')
-      } else if (this.hasActiveBackgroundWork()) {
+      } else if (blockingBg) {
         logDiagnostic('session: completion push deferred for active background work')
-        this.markCompletionPending(turn.messageId, recipient)
+        this.markCompletionPending(turn.messageId, recipient, undefined, turn.turnNo)
       } else if (suffix === MID_TURN_HANDOFF_SUFFIX) {
         logDiagnostic('session: completion push deferred to the next card')
-        this.markCompletionPending(turn.messageId, recipient)
+        this.markCompletionPending(turn.messageId, recipient, undefined, turn.turnNo)
       } else {
-        logDiagnostic('session: completion push skipped without a recipient')
-        this.markCompletionPending(turn.messageId, recipient)
+        logDiagnostic('session: completion push has no recipient')
+        this.markCompletionPending(turn.messageId, recipient, undefined, turn.turnNo)
       }
     }
 

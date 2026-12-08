@@ -250,6 +250,8 @@ export interface TurnState {
   /** 本轮最近一次正文写失败的飞书错误码。只用于用户兜底文案的可诊断性
    * (例如「code=2200」),不参与任何身份信息。 */
   lastCardWriteCode?: number
+  /** Codex 订阅进入「暂无可用账号 · 自动等待恢复」后本轮已发过一次加急通知；选出可用账号恢复后清零。 */
+  quotaWaitNotified?: boolean
   /** 本 turn 已处理过的出站路径请求。包括合法绝对路径和被拒绝的非绝对路径,
    * 用来避免增量文本反复扫到同一个 [[send: ...]] 时重复上传或刷日志。 */
   outboundSeenPaths: Set<string>

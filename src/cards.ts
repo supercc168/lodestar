@@ -185,6 +185,7 @@ export {
   resurrectSettled,
   isBgTerminal,
   hasActiveBgTask,
+  isNoticeBlockingBgTask,
   splitTerminal,
   summarizeBackground,
   backgroundLiveSummary,
