@@ -6,10 +6,14 @@ import {
   applyBiliToClaudeLaunch,
   applyBiliToCodexLaunch,
   applyBiliToDshLaunch,
+  biliRoutingRuntime,
+  currentBiliAgyRoute,
   probeBiliHealth,
+  resetBiliRoutingStateForTest,
   wrapBiliUpstream,
   type BiliRoute,
 } from './bili-routing'
+import { config } from './config'
 import { dshProviderPatches } from './dsh-runtime'
 
 const SAMPLE_ROUTE: BiliRoute = {
@@ -217,5 +221,26 @@ describe('applyBiliToAgyLaunch', () => {
     expect(custom.env.CLOUD_CODE_URL).toBe('http://127.0.0.1:8787/bili/https://custom-agy.example.com')
 
     expect(applyBiliToAgyLaunch({ PATH: '/usr/bin' }, null).routed).toBe(false)
+  })
+
+  test('currentBiliAgyRoute defaults to disabled and respects [bili].agy opt-in', () => {
+    const prevAgy = config.bili.agy
+    const prevEnabled = config.bili.enabled
+    try {
+      biliRoutingRuntime.testRoute = SAMPLE_ROUTE
+      config.bili.enabled = true
+      config.bili.agy = false
+      expect(currentBiliAgyRoute()).toBeNull()
+
+      config.bili.agy = true
+      expect(currentBiliAgyRoute()).toEqual(SAMPLE_ROUTE)
+
+      config.bili.enabled = false
+      expect(currentBiliAgyRoute()).toBeNull()
+    } finally {
+      config.bili.agy = prevAgy
+      config.bili.enabled = prevEnabled
+      resetBiliRoutingStateForTest()
+    }
   })
 })

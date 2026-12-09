@@ -147,6 +147,11 @@ export function currentBiliRoute(): BiliRoute | null {
   return activeRoute
 }
 
+export function currentBiliAgyRoute(): BiliRoute | null {
+  if (config.bili?.agy !== true) return null
+  return currentBiliRoute()
+}
+
 export async function primeBiliRouting(): Promise<BiliRoute | null> {
   if (config.bili?.enabled === false) {
     activeRoute = null

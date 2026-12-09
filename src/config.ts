@@ -49,6 +49,10 @@ export interface BiliConfig {
   enabled: boolean
   /** Loopback HTTP(S) origin of the local bili proxy (default "http://127.0.0.1:8787"). */
   origin: string
+  /** Opt-in switch for routing Antigravity CLI (`agy`) through bili (default false:
+   *  bili's Google wire-mode streaming / fold-reconcile can drop `thoughtSignature`
+   *  on parallel `functionCall` parts and trigger 400 INVALID_ARGUMENT). */
+  agy: boolean
 }
 
 export interface LodestarConfig {
@@ -606,6 +610,11 @@ export function loadConfig(): LodestarConfig {
     throw new ConfigError(`lodestar: [bili].enabled must be true or false, got "${t.bili?.enabled}"`)
   }
   const biliEnabled = biliEnabledRaw === 'false' ? false : true
+  const biliAgyRaw = t.bili?.agy?.trim()
+  if (biliAgyRaw !== undefined && biliAgyRaw !== '' && biliAgyRaw !== 'true' && biliAgyRaw !== 'false') {
+    throw new ConfigError(`lodestar: [bili].agy must be true or false, got "${t.bili?.agy}"`)
+  }
+  const biliAgy = biliAgyRaw === 'true'
   const biliOriginRaw = (t.bili?.origin ?? 'http://127.0.0.1:8787').trim()
   let biliOrigin: string
   try {
@@ -650,7 +659,7 @@ export function loadConfig(): LodestarConfig {
     deepseek_harness: deepseekHarnessSection(),
     token_sources: tokenSourceSections(),
     relays: relaySections(),
-    bili: { enabled: biliEnabled, origin: biliOrigin },
+    bili: { enabled: biliEnabled, origin: biliOrigin, agy: biliAgy },
     ...(Object.keys(agentAdmission).length ? { agent: agentAdmission } : {}),
   }
 }
