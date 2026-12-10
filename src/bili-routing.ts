@@ -50,7 +50,10 @@ export interface BiliDshLaunchResult {
 
 const LOOPBACK_NO_PROXY_HOSTS = ['127.0.0.1', 'localhost', '::1'] as const
 const DEFAULT_ANTHROPIC_UPSTREAM = 'https://api.anthropic.com'
-const DEFAULT_DEEPSEEK_UPSTREAM = 'https://api.deepseek.com'
+// dsh-llm-deepseek 的原生默认 base 是官方 Anthropic 兼容端点。这里必须带上
+// `/anthropic`：否则 DSH 会把 `/v1/messages` 拼到 API 根路径上，上游返回 404
+// （2026-12-11 实测：deepseek-official 会话经 bili 全量失败）。
+const DEFAULT_DEEPSEEK_UPSTREAM = 'https://api.deepseek.com/anthropic'
 const DEFAULT_AGY_UPSTREAM = 'https://daily-cloudcode-pa.googleapis.com'
 const DSH_PI_AI_PROVIDERS = new Set(['zai-coding-cn', 'zai', 'openai-relay'])
 

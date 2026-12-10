@@ -187,11 +187,21 @@ describe('applyBiliToDshLaunch', () => {
     }, SAMPLE_ROUTE)
 
     expect(applied.routed).toBe(true)
-    expect(applied.env.DEEPSEEK_BASE_URL).toBe('http://127.0.0.1:8787/bili/https://api.deepseek.com')
+    // 必须保留 DSH 原生默认端点里的 /anthropic：只包 API 根会 404。
+    expect(applied.env.DEEPSEEK_BASE_URL).toBe('http://127.0.0.1:8787/bili/https://api.deepseek.com/anthropic')
     expect(applied.extraPatchRows).toEqual([
       { id: 'compaction-basic', config: { auto: false } },
       { id: 'command-compact', disabled: true },
     ])
+  })
+
+  test('keeps an explicit deepseek-official base URL instead of the native default', () => {
+    const applied = applyBiliToDshLaunch({
+      LODESTAR_DSH_PROVIDER: 'deepseek-official',
+      DEEPSEEK_BASE_URL: 'https://api.deepseek.com/anthropic',
+    }, SAMPLE_ROUTE)
+
+    expect(applied.env.DEEPSEEK_BASE_URL).toBe('http://127.0.0.1:8787/bili/https://api.deepseek.com/anthropic')
   })
 
   test('routes zai-coding-cn and openai-relay via dshProviderPatches', () => {
