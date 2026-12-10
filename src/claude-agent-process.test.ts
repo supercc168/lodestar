@@ -903,6 +903,7 @@ describe('Claude configured executable ([claude] bin)', () => {
     expect(executable.pathToClaudeCodeExecutable).toBeUndefined()
     expect(typeof executable.spawnClaudeCodeProcess).toBe('function')
     expect(executable.description).toBe(`config-reclaude-sdk-native:${bin}`)
+    expect(executable.diagnosticPrefix).toBe('reclaude:')
   })
 
   test('reclaude custom spawn resolves claude from PATH to the SDK command', async () => {
@@ -957,6 +958,7 @@ describe('Claude configured executable ([claude] bin)', () => {
     expect(executable.pathToClaudeCodeExecutable).toBe(bin)
     expect(typeof executable.spawnClaudeCodeProcess).toBe('function')
     expect(executable.description).toBe(`windows-shell-shim:${bin}`)
+    expect(executable.diagnosticPrefix).toBeUndefined()
   })
 
   test('explicit null configuredBin falls back to auto discovery', () => {
@@ -2716,6 +2718,7 @@ describe('Claude executable: third-party API routes bypass the wrapper bin', () 
     expect(executable.pathToClaudeCodeExecutable).toBeUndefined()
     expect(typeof executable.spawnClaudeCodeProcess).toBe('function')
     expect(executable.description).toBe(`config-reclaude-sdk-native:${wrapper}`)
+    expect(executable.diagnosticPrefix).toBe('reclaude:')
   })
 })
 
@@ -3486,6 +3489,91 @@ describe.skipIf(process.platform === 'win32')('Claude launcher', () => {
     } finally {
       await proc.kill()
       spy.mockRestore()
+    }
+  })
+})
+
+describe.skipIf(process.platform === 'win32')('Claude configured wrapper ([claude] bin = reclaude)', () => {
+  // Like reclaude when its bound account is refused: a progress line, the explanation, a
+  // detail line with a request id, exit 1. Only the prefixed line may be reported.
+  const explained = 'Claude Code process exited with code 1：reclaude: 账号暂不可用，请稍后再试'
+
+  function fixture(extra: (exit: () => Promise<void>) => Record<string, unknown>) {
+    const root = mkdtempSync(join(tmpdir(), 'claude-process-wrapper-'))
+    mkdirSync(join(root, 'sdk'))
+    const native = join(root, 'sdk', 'claude')
+    writeFileSync(native, '#!/bin/sh\necho "native:$*"\n', { mode: 0o755 })
+    writeFileSync(join(root, 'reclaude'), [
+      '#!/bin/sh',
+      'echo "同步配置…" >&2',
+      'echo "reclaude: 账号暂不可用，请稍后再试" >&2',
+      'echo "当前绑定账号暂不可用，请稍后重试（请求 ID: req_test）" >&2',
+      'exit 1',
+    ].join('\n'), { mode: 0o755 })
+    // The SDK with a custom spawner: it never reads stderr and reports only the exit code.
+    const spy = spyOn(agentUpdates, 'loadClaudeSdk').mockResolvedValue({
+      query({ options }: any) {
+        let started: Promise<void> | undefined
+        const exit = (): Promise<void> => started ??= (async () => {
+          const child = options.spawnClaudeCodeProcess({ command: native, args: ['--verbose'], cwd: root, env: options.env,
+            signal: options.abortController.signal })
+          const code = await new Promise<number | null>(resolve => child.once('exit', resolve))
+          if (code !== 0) throw new Error(`Claude Code process exited with code ${code}`)
+        })()
+        return { close() {}, async *[Symbol.asyncIterator]() { await exit() }, ...extra(exit) }
+      },
+    } as any)
+    const previousBin = config.claude.bin
+    config.claude.bin = join(root, 'reclaude')
+    return {
+      root,
+      cleanup: () => {
+        spy.mockRestore()
+        if (previousBin === undefined) delete (config.claude as any).bin
+        else config.claude.bin = previousBin
+        rmSync(root, { recursive: true, force: true })
+      },
+    }
+  }
+
+  test('the subscription catalog path reports the wrapper explanation instead of a bare exit code', async () => {
+    const f = fixture(exit => ({ accountInfo: async () => { await exit() } }))
+    const logged = spyOn(logModule, 'logError').mockImplementation(() => {})
+    const proc = new ClaudeAgentProcess({ workDir: f.root, effort: 'max', controlOnly: true,
+      validateAccount: () => { throw new Error('account check must not run') } })
+    const errors: string[] = []
+    proc.on('error', (error: Error) => errors.push(error.message))
+    const exited = new Promise(resolve => proc.once('exit', resolve))
+    try {
+      await expect(proc.initializationPromise()).rejects.toThrow(explained)
+      await exited
+      // The read loop and the account check both see the exit; neither may report the bare code.
+      expect(errors.length).toBeGreaterThan(0)
+      expect(new Set(errors)).toEqual(new Set([explained]))
+      expect(proc.isAlive()).toBe(false)
+    } finally {
+      logged.mockRestore()
+      await proc.kill().catch(() => {})
+      f.cleanup()
+    }
+  })
+
+  test('the usage read rejects with the wrapper explanation as well', async () => {
+    const f = fixture(exit => ({ usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => { await exit() } }))
+    const logged = spyOn(logModule, 'logError').mockImplementation(() => {})
+    const proc = new ClaudeAgentProcess({ workDir: f.root, effort: 'max', controlOnly: true })
+    const errors: string[] = []
+    proc.on('error', (error: Error) => errors.push(error.message))
+    const exited = new Promise(resolve => proc.once('exit', resolve))
+    try {
+      await expect(proc.readSubscriptionUsage()).rejects.toThrow(explained)
+      await exited
+      expect(errors).toEqual([explained])
+      expect(proc.isAlive()).toBe(false)
+    } finally {
+      logged.mockRestore()
+      await proc.kill().catch(() => {})
+      f.cleanup()
     }
   })
 })

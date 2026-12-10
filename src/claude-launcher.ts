@@ -1,6 +1,7 @@
 /** Starts Claude Code through a wrapper executable (for example reclaude) instead of directly. */
 import { spawn as crossSpawn } from 'cross-spawn'
 import { basename, posix, win32 } from 'node:path'
+import type { Readable } from 'node:stream'
 import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk'
 
 export interface ClaudeLauncher {
@@ -55,6 +56,30 @@ export class LauncherDiagnostics {
   }
 }
 
+/** Keep only the launcher's prefixed stderr lines, newest last. Once the launcher has
+ * handed over, the stream is the native stderr, which can hold prompts, paths and
+ * account details: everything else is dropped without being retained. Resolves when the
+ * stream has ended or failed. */
+export function keepLauncherStderr(stderr: Readable, diagnosticPrefix: string, diagnostics: LauncherDiagnostics): Promise<void> {
+  let pending = ''
+  const keep = (line: string) => {
+    const text = line.trim()
+    if (!text.startsWith(diagnosticPrefix)) return
+    diagnostics.lines.push(text.slice(0, DIAGNOSTIC_LINE_CHARS))
+    if (diagnostics.lines.length > DIAGNOSTIC_LINES) diagnostics.lines.splice(0, diagnostics.lines.length - DIAGNOSTIC_LINES)
+  }
+  stderr.setEncoding('utf8')
+  stderr.on('data', (chunk: string) => {
+    const lines = (pending + chunk).split(/\r?\n/)
+    pending = lines.pop()!.slice(-PENDING_CHARS)
+    for (const line of lines) keep(line)
+  })
+  return new Promise(resolve => {
+    stderr.on('end', () => { keep(pending); pending = ''; resolve() })
+    stderr.on('error', () => resolve())
+  })
+}
+
 export function spawnThroughLauncher(launcher: ClaudeLauncher, diagnostics: LauncherDiagnostics): (options: SpawnOptions) => SpawnedProcess {
   return options => {
     const { command, args, env } = launcherCommand(launcher, options)
@@ -70,26 +95,9 @@ export function spawnThroughLauncher(launcher: ClaudeLauncher, diagnostics: Laun
       child.kill()
       throw new Error(`failed to open stdio for ${basename(launcher.command)}`)
     }
-    // Once the launcher has handed over, this stream is the native stderr, which can hold
-    // prompts, paths and account details. Only the launcher's prefixed lines are kept.
-    let pending = ''
-    const keep = (line: string) => {
-      const text = line.trim()
-      if (!text.startsWith(launcher.diagnosticPrefix)) return
-      diagnostics.lines.push(text.slice(0, DIAGNOSTIC_LINE_CHARS))
-      if (diagnostics.lines.length > DIAGNOSTIC_LINES) diagnostics.lines.splice(0, diagnostics.lines.length - DIAGNOSTIC_LINES)
-    }
-    child.stderr.setEncoding('utf8')
-    child.stderr.on('data', (chunk: string) => {
-      const lines = (pending + chunk).split(/\r?\n/)
-      pending = lines.pop()!.slice(-PENDING_CHARS)
-      for (const line of lines) keep(line)
-    })
-    diagnostics.watch(new Promise(resolve => {
-      child.stderr!.on('end', () => { keep(pending); pending = ''; resolve() })
-      child.stderr!.on('error', () => resolve())
-      child.on('error', () => resolve())
-    }))
+    // A spawn error can come without any stderr: the watcher must not wait for a stream that never ends.
+    const stderrDone = keepLauncherStderr(child.stderr, launcher.diagnosticPrefix, diagnostics)
+    diagnostics.watch(Promise.race([stderrDone, new Promise<void>(resolve => { child.on('error', () => resolve()) })]))
     return child as unknown as SpawnedProcess
   }
 }

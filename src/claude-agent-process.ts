@@ -5,6 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import { spawn } from 'node:child_process'
 import { spawn as crossSpawn } from 'cross-spawn'
 import { delimiter, join, posix, win32 } from 'node:path'
+import type { Readable } from 'node:stream'
 import { buildClaudeSpawnPath } from './claude-spawn-path'
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
@@ -62,7 +63,8 @@ import { ToolFailureLoopGuard } from './tool-failure-loop'
 import { bgTaskTypeOf } from './cards/background'
 import { observeContextWindow } from './context-window-observe'
 import { acquireClaudeSessionLease, type ClaudeSessionLease } from './claude-session-lease'
-import { LauncherDiagnostics, spawnThroughLauncher, type ClaudeLauncher } from './claude-launcher'
+import { keepLauncherStderr, LauncherDiagnostics, spawnThroughLauncher, type ClaudeLauncher } from './claude-launcher'
+import { RECLAUDE_DIAGNOSTIC_PREFIX } from './reclaude'
 import { claudeTranscriptPath, type ClaudeTranscriptOptions } from './claude-transcript'
 import { applyBiliToClaudeLaunch, ensureBiliRouteFresh } from './bili-routing'
 
@@ -214,6 +216,8 @@ type ClaudeExecutableConfig = {
   pathToClaudeCodeExecutable?: string
   spawnClaudeCodeProcess?: (options: ClaudeSdkSpawnOptions) => SpawnedProcess
   description: string
+  /** spawnClaudeCodeProcess 是包装器时，包装器自己的 stderr 诊断行以此为前缀；其余 stderr 丢弃。 */
+  diagnosticPrefix?: string
 }
 
 function windowsShellShim(path: string): boolean {
@@ -293,6 +297,21 @@ function spawnReclaudeWithSdkNative(wrapper: string): (options: ClaudeSdkSpawnOp
   }
 }
 
+/** A wrapper that fails before handing over reports only its exit code, like a launcher.
+ * Keep its prefixed stderr lines so the error shown says why; the native stderr after the
+ * handover is still dropped. With a custom spawner the SDK itself never reads stderr. */
+function withWrapperDiagnostics(
+  spawn: (options: ClaudeSdkSpawnOptions) => SpawnedProcess, diagnosticPrefix: string | undefined, diagnostics: LauncherDiagnostics,
+): (options: ClaudeSdkSpawnOptions) => SpawnedProcess {
+  if (!diagnosticPrefix) return spawn
+  return options => {
+    const child = spawn(options)
+    const { stderr } = child as { stderr?: Readable | null }
+    if (stderr) diagnostics.watch(keepLauncherStderr(stderr, diagnosticPrefix, diagnostics))
+    return child
+  }
+}
+
 export function resolveClaudeBin(): string {
   const found = findClaudeBin()
   if (found) return found
@@ -359,6 +378,7 @@ export function resolveClaudeExecutableConfig(lookup: ClaudePathLookup = {}): Cl
       return {
         spawnClaudeCodeProcess: spawnReclaudeWithSdkNative(configured),
         description: `config-reclaude-sdk-native:${configured}`,
+        diagnosticPrefix: RECLAUDE_DIAGNOSTIC_PREFIX,
       }
     }
     if (platform === 'win32' && windowsShellShim(configured)) {
@@ -1228,7 +1248,7 @@ export class ClaudeAgentProcess extends EventEmitter {
           ...(this.opts.launcher
             ? { spawnClaudeCodeProcess: spawnThroughLauncher(this.opts.launcher, this.launcherDiagnostics) }
             : executable.spawnClaudeCodeProcess
-              ? { spawnClaudeCodeProcess: executable.spawnClaudeCodeProcess }
+              ? { spawnClaudeCodeProcess: withWrapperDiagnostics(executable.spawnClaudeCodeProcess, executable.diagnosticPrefix, this.launcherDiagnostics) }
               : {}),
           permissionMode: CLAUDE_PERMISSION_MODE,
           env,
@@ -1270,7 +1290,9 @@ export class ClaudeAgentProcess extends EventEmitter {
       try {
         await this.opts.validateAccount(await this.query.accountInfo())
       } catch (error) {
-        this.initializationError = error instanceof Error ? error : new Error(String(error))
+        // The SDK reports a wrapper or launcher that failed before handing over as a bare
+        // exit code: wait briefly for its diagnostic lines so they are part of the failure.
+        this.initializationError = await this.launcherDiagnostics.describe(error)
         this.emit('error', this.initializationError)
         // The validation failure stays authoritative; kill() has already logged its own failure.
         await this.kill().catch(() => {})
@@ -1449,7 +1471,8 @@ export class ClaudeAgentProcess extends EventEmitter {
     await this.queryStart
     if (this.initializationError) throw this.initializationError
     if (!this.query || !this.alive) throw new Error('Claude 账号查询连接未就绪或已退出')
-    return this.query.accountInfo()
+    try { return await this.query.accountInfo() }
+    catch (error) { throw await this.launcherDiagnostics.describe(error) }
   }
 
   /** 原生 /usage 控制查询；不发送对话，也不扫描本机历史用量。 */
@@ -1467,7 +1490,8 @@ export class ClaudeAgentProcess extends EventEmitter {
     // 本仓 anchor 的 SDK(0.3.222)d.ts 仍标注 0 参数,运行时按 options 读取
     // (上游 latest 同形调用);窄化 cast 只是让类型面与运行时调用对齐。
     const readUsageWithOptions = readUsage as (options?: { skipBehaviors?: boolean }) => Promise<SDKControlGetUsageResponse>
-    return readUsageWithOptions.call(this.query, { skipBehaviors: true })
+    try { return await readUsageWithOptions.call(this.query, { skipBehaviors: true }) }
+    catch (error) { throw await this.launcherDiagnostics.describe(error) }
   }
 
   async setModelSettings(model: string, effort: AgentReasoningEffort): Promise<void> {

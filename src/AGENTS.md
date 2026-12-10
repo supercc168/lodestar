@@ -195,7 +195,7 @@
   - 启动：来源提供 `claudeLauncher`，`claude-launcher.ts` 把 SDK 原本要启动的命令改写为 `reclaude --org <组织 ID> cli <Claude Code 参数>`，并把 SDK 选定的 Claude Code 可执行文件所在目录放在 PATH 最前，保证 reclaude 启动受管运行时而非本机其他安装；SDK 给出的不是名为 `claude` 的可执行文件（如 `[claude].bin` 指向脚本入口）时拒绝启动。清除其他来源的 `ANTHROPIC_*`，`CLAUDE_CONFIG_DIR` 设为该绑定在 reclaude 数据目录下的配置目录，使会话记录、resume、租约和上下文用量读取进程实际写入的位置。主会话、委派和目录查询共用该启动器。
   - settings 与第三方来源相同（`project`、`local`），加载 Lodestar 受管 Skill 插件。
   - 目录与额度：每次目录刷新（每 5 分钟及手动刷新模型列表）经 reclaude 起一个控制进程，同时读取原生模型目录和原生 `/usage` 额度，因此额度按 5 分钟随目录更新，不按 60 秒；窗口格式与 Claude 订阅相同（5h/周，footer 用模型专属周窗口）。额度失败不影响目录，按 MISS 显示原因。
-  - 失败：reclaude 在交给 Claude Code 之前失败时，向用户的错误附带其以 `reclaude:` 开头的诊断行（最多保留最近 4 行）；其余原生 stderr 一律丢弃。
+  - 失败：reclaude 在交给 Claude Code 之前失败时，向用户的错误附带其以 `reclaude:` 开头的诊断行（最多保留最近 4 行）；其余原生 stderr 一律丢弃。`[claude].bin` 指向 reclaude 的包装模式同样处理：SDK 自定义 spawner 不读 stderr，`keepLauncherStderr` 代为收集，包装器退出时订阅目录、账号与额度读取的错误同样附带诊断行，而不是只剩退出码。
   - 会话记录：reclaude 的会话保存在绑定目录下（来源的 `claudeHistoryDir`），不在其他 Claude 来源共用的原生目录。`Session.claudeHistoryOptions()` 按当前来源取目录，`rs` 只列该目录；`agent-launch.ts` 在 resume/fork 前核对会话记录是否在目标来源能读到的目录，跨目录续接明确报错并提示 `hi` 开新会话或用 `md` 切回原来源，不交给原生报「找不到会话」；记录在同一 reclaude 并列的另一个组织绑定目录（`<data>/claude/accounts/<device>/config`）时来源没变、`md` 切不回，改为提示 `reclaude org use <原组织 ID>` 或配置 `[token_source.reclaude].org`；会话已在别的来源时同样识别，提示先用 `md` 切回 reclaude 再选回原组织（需 reclaude 来源已有当前绑定目录）。具体的原组织 ID 写不出来：来源只保留当前绑定。
   - 重建：一次成功刷新得到的绑定与额度按命令和 `org` 配置记在模块内，两次目录刷新之间重建来源实例（如 `md` 改显隐）时沿用，否则新实例沿用缓存的就绪目录却没有绑定。目录刷新失败时额度同样缺失，按失败原因显示（认证类为 `no_credentials`），不停留在「尚未就绪」。
   - 测试环境（`NODE_ENV=test`）不探测本机真实 reclaude。
