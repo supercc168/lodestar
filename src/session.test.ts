@@ -7706,6 +7706,34 @@ describe('generated image delivery', () => {
     }
   })
 
+  test('a generated image between 10 MiB and 30 MiB skips the 10 MiB image API and sends via uploadAndSend file channel', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lodestar-medium-image-test-'))
+    const image = join(dir, 'medium-image.png')
+    const fd = openSync(image, 'w')
+    try { ftruncateSync(fd, feishu.MAX_IMAGE_UPLOAD_BYTES + 1024) } finally { closeSync(fd) }
+    const session = new Session('medium-image', 'chat_id') as any
+    const turn = turnState('card_medium_image')
+    session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
+    try {
+      sessionTools.addTool(session, session.proc, 'medium-image-call', 'ImageGeneration', { revisedPrompt: '12 MB sheet' })
+      sessionTools.completeTool(session, session.proc, 'medium-image-call', image, false)
+      await sessionTools.waitForImageDeliveries(turn)
+      await cardkit.flush(turn.cardId)
+      expect(uploadedImages).toEqual([])
+      expect(sentImages).toEqual([])
+      expect(sentLocalFiles).toEqual([['chat_id', image]])
+      expect(turn.outboundSentPaths.has(image)).toBe(true)
+      const update = calls.filter(call => call.method === 'PUT' && call.path.endsWith('/elements/tool_0')).at(-1)!
+      expect(JSON.parse(update.body.element).elements[0].content).toContain('图片超过 10 MB，已改用文件消息发送。')
+    } finally {
+      session.stopFooterStatus(turn)
+      await cardkit.dispose(turn.cardId)
+      session.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test('card rotation waits for the generated image on the old tool card', async () => {
     const session = new Session('image-rotation', 'chat_id') as any
     const oldCardId = 'card_image_rotation_old'
@@ -22271,6 +22299,130 @@ describe('Session task-end notifications', () => {
       }
     }
   })
+
+  test('Claude parallel foreground Bash + Monitor tool (local_bash) never block urgent completion push, while custom async subagents defer until their final report card', async () => {
+    urgentPushes.length = 0
+    const session = new Session('probe-claude-real-bg', 'chat_id') as any
+    const proc = new FakeAgentProc('claude', 'claude-session-1') as any
+    session.proc = proc
+    session.selectedProvider = 'claude'
+    session.wireProc(proc)
+    proc.emit('init', { session_id: 'claude-session-1' })
+    try {
+      // Turn 1: Parallel foreground Bash (is_backgrounded: false) + Monitor tool (task_type: local_bash)
+      await session.onUserMessage('启动监控并检查状态', [], 'ou_user', 'om_u1')
+      await waitUntil(() => session.currentTurn !== null)
+      proc.emit('init', { session_id: 'claude-session-1' })
+      const turn1MsgId = session.currentTurn.messageId
+
+      proc.emit('tool_use', { id: 'tu_bash_1', name: 'Bash', input: { command: '# desc: 检查\ngit status' }, parentToolUseId: null })
+      proc.emit('bg_task_started', {
+        task_id: 'b_fg_1', tool_use_id: 'tu_bash_1', task_type: 'local_bash',
+        description: '检查', is_backgrounded: false,
+      })
+      // Parallel second tool advances main thread while first foreground Bash is still running
+      proc.emit('tool_use', { id: 'tu_mon_1', name: 'Monitor', input: { command: 'watch_logs', timeout_ms: 1_800_000 }, parentToolUseId: null })
+      proc.emit('bg_task_started', {
+        task_id: 'b_mon_1', tool_use_id: 'tu_mon_1', task_type: 'local_bash',
+        description: '监控渲染进度', is_backgrounded: true,
+      })
+      proc.emit('bg_task_settled', { task_id: 'b_fg_1', tool_use_id: 'tu_bash_1', status: 'completed' })
+      proc.emit('tool_result', { tool_use_id: 'tu_bash_1', content: 'clean', is_error: false, parentToolUseId: null })
+      proc.emit('tool_result', { tool_use_id: 'tu_mon_1', content: 'Monitor started', is_error: false, parentToolUseId: null })
+      proc.emit('assistant_text', { text: '监控已启动。', parentToolUseId: null })
+      proc.emit('assistant_block_stop', { parentToolUseId: null })
+      proc.emit('result', {})
+      await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
+      // Monitor is recognized as daemon monitor despite local_bash task_type, so Turn 1 pushes immediately!
+      expect(urgentPushes).toEqual([[turn1MsgId, ['ou_user']]])
+
+      // Turn 2: Custom background Agent (no run_in_background in input, SDK reports is_backgrounded: true)
+      urgentPushes.length = 0
+      await session.onUserMessage('派异步工人制作角色', [], 'ou_user', 'om_u2')
+      await waitUntil(() => session.currentTurn !== null)
+      proc.emit('init', { session_id: 'claude-session-1' })
+      proc.emit('tool_use', {
+        id: 'tu_agent_1', name: 'Agent',
+        input: { subagent_type: 'monster-worker', description: '制作野猪怪', prompt: 'build boar' },
+        parentToolUseId: null,
+      })
+      proc.emit('bg_task_started', {
+        task_id: 'a_worker_1', tool_use_id: 'tu_agent_1', task_type: 'local_agent',
+        subagent_type: 'monster-worker', description: '制作野猪怪', is_backgrounded: true,
+      })
+      proc.emit('tool_result', { tool_use_id: 'tu_agent_1', content: 'Async agent launched', is_error: false, parentToolUseId: null })
+      proc.emit('result', {})
+      await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
+      // Custom async subagent must NOT be falsely settled at parent turn end; push is deferred!
+      expect(urgentPushes).toEqual([])
+      expect(session.backgroundTasks.find((t: any) => t.id === 'a_worker_1')?.status).toBe('running')
+
+      // Custom async subagent finishes -> SDK starts bg_task_resume turn -> final report card pushes!
+      proc.emit('bg_task_settled', { task_id: 'a_worker_1', tool_use_id: 'tu_agent_1', status: 'completed', summary: '野猪怪完成' })
+      expect(session.bgResumePending).toBe(true)
+      proc.emit('init', { session_id: 'claude-session-1' })
+      await waitUntil(() => session.currentTurn !== null)
+      const resumeMsgId = session.currentTurn.messageId
+      expect(session.currentTurn.trigger).toBe('bg_task_resume')
+      proc.emit('assistant_text', { text: '角色已验收完毕。', parentToolUseId: null })
+      proc.emit('assistant_block_stop', { parentToolUseId: null })
+      proc.emit('result', {})
+      await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
+      expect(urgentPushes).toEqual([[resumeMsgId, ['ou_user']]])
+    } finally {
+      session.dispose()
+    }
+  })
+
+  test('autonomous Claude turns (<agent-message>, <cross-session-message>, Monitor event) without bg_task_settled open a resume card, deliver >30 MiB files and push urgentApp', async () => {
+    urgentPushes.length = 0
+    const dir = mkdtempSync(join(tmpdir(), 'lodestar-autonomous-claude-'))
+    const bigZip = join(dir, 'bundle.zip')
+    const fd = openSync(bigZip, 'w')
+    try { ftruncateSync(fd, feishu.MAX_UPLOAD_BYTES + 4096) } finally { closeSync(fd) }
+
+    const session = new Session('probe-claude-autonomous', 'chat_id') as any
+    const proc = new FakeAgentProc('claude', 'claude-session-auto') as any
+    session.proc = proc
+    session.selectedProvider = 'claude'
+    session.lastUserOpenId = 'ou_user'
+    const deliveredToDrive: string[] = []
+    session.createFileDeliveryForTurn = () => ({
+      add: (path: string) => deliveredToDrive.push(path),
+      finish: async () => [...deliveredToDrive],
+      cancel: () => false,
+    })
+    session.wireProc(proc)
+    try {
+      // Bare boot init with no activity opens NO card
+      proc.emit('init', { session_id: 'claude-session-auto' })
+      expect(session.currentTurn).toBeNull()
+      expect(session.openingTurn).toBe(false)
+
+      // Later autonomous <agent-message> / <cross-session-message> turn starts without bg_task_settled:
+      // init -> thinking_progress -> tool_use -> assistant_text with [[send: bigZip]] -> result
+      proc.emit('init', { session_id: 'claude-session-auto' })
+      expect(session.currentTurn).toBeNull()
+      proc.emit('thinking_progress', { estimatedTokens: 120 })
+      expect(session.openingTurn).toBe(true)
+      proc.emit('tool_use', { id: 'tu_auto_1', name: 'Bash', input: { command: '# desc: 打包\nls' }, parentToolUseId: null })
+      proc.emit('tool_result', { tool_use_id: 'tu_auto_1', content: 'ok', is_error: false, parentToolUseId: null })
+      proc.emit('assistant_text', { text: `打包完成，立即交付：\n[[send: ${bigZip}]]`, parentToolUseId: null })
+      proc.emit('assistant_block_stop', { parentToolUseId: null })
+      await waitUntil(() => session.currentTurn !== null)
+      const autoCardMsgId = session.currentTurn.messageId
+      expect(session.currentTurn.trigger).toBe('bg_task_resume')
+      expect(deliveredToDrive).toEqual([bigZip])
+
+      proc.emit('result', {})
+      await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
+      expect(urgentPushes).toEqual([[autoCardMsgId, ['ou_user']]])
+      expect(sentTexts.some(text => text.includes('当前没有可关联的交付轮次'))).toBe(false)
+    } finally {
+      session.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('Claude safety refusal notices', () => {
@@ -23079,6 +23231,48 @@ describe('Session with Antigravity CLI', () => {
       expect(sentTexts.some(text => text.includes('后台轮输出'))).toBe(false)
     } finally { await session.stop('测试收尾', { announce: false }) }
   }, 60_000)
+
+  test('an Antigravity interim reply after launching a non-daemon background command lands on the Feishu card immediately without waiting for stop or command exit', async () => {
+    const watch = {
+      CommandLine: '# desc: 后台静默监听审核状态直至出结果\ninterest-card-cli review status --watch',
+      WaitMsBeforeAsync: 500,
+      toolSummary: 'Watch review status in background',
+    }
+    const { session, prompts, idle } = await realAgySession('agy-bg-interim-msg', () => ({ acp: { prompts: [{
+      events: [
+        { sessionUpdate: 'usage_update', used: 14_916, size: 1_048_576 },
+        acpTool('call_watch', 'run_command', watch),
+        { delayMs: 650 },
+        acpText('我已在后台挂好 12 小时静默监听，'),
+        acpText('过审后第一时间通知你！'),
+        { sessionUpdate: 'usage_update', used: 15_145, size: 1_048_576 },
+        { waitForCancel: true },
+      ],
+    }] } }), { detachGraceMs: 40 })
+    try {
+      await session.onUserMessage('现在啥状态？', [], 'ou_user', 'om_agy_bg_interim')
+      await waitUntil(() => {
+        const cardId = session.currentTurn?.cardId
+        return !!cardId && insertedInto(cardId).some(el => el.includes('我已在后台挂好 12 小时静默监听，过审后第一时间通知你！'))
+      }, 10_000)
+      const cardId = session.currentTurn.cardId as string
+      // 此时后台监听命令仍在运行、本轮并未结束，但过渡回复已经先插入飞书卡片（排在命令面板之后）。
+      expect(idle()).toBe(false)
+      expect(prompts()).toEqual(['现在啥状态？'])
+      const beforeStop = insertedInto(cardId)
+      const toolIdx = beforeStop.findIndex(el => el.includes('"element_id":"tool_0"'))
+      const msgIdx = beforeStop.findIndex(el => el.includes('"element_id":"assistant_0"'))
+      expect(toolIdx).toBeGreaterThanOrEqual(0)
+      expect(toolIdx).toBeLessThan(msgIdx)
+
+      // 之后用户发送 stop 打断本轮：卡片正常以「🛑 打断」收尾，不会重复插入同一段回复。
+      expect(await session.runCommand('stop', 'ou_user')).toBe(true)
+      await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0, 10_000)
+      await cardkit.flush(cardId)
+      expect(insertedInto(cardId).filter(el => el.includes('"element_id":"assistant_0"'))).toHaveLength(1)
+      expect(insertedInto(cardId).filter(el => el.includes('"element_id":"assistant_1"'))).toHaveLength(0)
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
 
   test('a message sent while an Antigravity wake-up card is open joins that wake-up: the reply lands on a 📥 追加 card and nothing closes early or is dropped', async () => {
     // 实测 agy 收到新 prompt 后先写完正在进行的这次唤醒（WAKE-TAIL），再回答（REPLY 稍后才到）。
