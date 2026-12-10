@@ -1,6 +1,6 @@
 {
   "name": "@supercc168/lodestar",
-  "version": "0.25.23",
+  "version": "0.25.24",
   "publishConfig": {
     "access": "public"
   },
@@ -78,7 +78,7 @@
     "ip-address": "10.7.4",
     "mathjax-full": "^3.2.2",
     "node-fetch": "^3.3.2",
-    "protobufjs": "7.6.5",
+    "protobufjs": "7.6.6",
     "proxy-addr": "2.0.8",
     "qs": "6.16.1",
     "ws": "8.23.1",
@@ -100,7 +100,7 @@
     "fflate": "0.8.3",
     "hono": "4.13.18",
     "ip-address": "10.7.4",
-    "protobufjs": "7.6.5",
+    "protobufjs": "7.6.6",
     "proxy-addr": "2.0.8",
     "qs": "6.16.1",
     "ws": "8.23.1",
