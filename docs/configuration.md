@@ -220,7 +220,7 @@ agy = false                      # 是否对 Antigravity CLI 启用 bili 路由�
 
 Codex 订阅（`codex-sub`）通过改写子进程 `HTTPS_PROXY` / `HTTP_PROXY` 并注入 `combined-ca.pem` 走 `bili` 的 MITM 隧道，而 `billion-context` 自身默认 `upstreamProxyMode = "direct"`（不跟随宿主 `HTTPS_PROXY`）。若网络无法直连 `chatgpt.com`：
 
-- 需在本机 `~/.config/billion-context/billion-context.json` 中设置 `"upstreamProxyMode": "auto"`，或在 `providers` 下为 `"https://chatgpt.com"` 指定 `"proxy"`（例如 `"http://127.0.0.1:7890"`）。
+- 需在本机 `~/.config/billion-context/billion-context.json` 中设置 `"upstreamProxyMode": "auto"`，或在 `providers` 下为 `"mitm://chatgpt.com"` 指定 `"proxy"`（例如 `"http://127.0.0.1:7890"`；`billion-context` 对 CONNECT MITM 流量按 `mitm://<host>` 匹配 `providers`，`"https://chatgpt.com"` 仅作用于 `/bili/` 路径改写请求）。
 - 若 `[codex.env]` 已配置外部出站代理（如 `HTTPS_PROXY = "http://127.0.0.1:7890"`）而 `bili` 仍处于无上游代理的 `direct` 模式，Lodestar 会自动跳过对 Codex 订阅的 `bili` 代理改写，保留原出海代理通道（日志记固定诊断 `bili.proxy.codex_direct_conflict_passthrough`）。
 - 当 `bili` 返回 `upstreamProxyMode is unset` 或 `circuit open` 等本地代理配置/熔断错误时，Codex 会话会立即收卡报错，不再按瞬态波动自动重试。
 

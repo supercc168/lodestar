@@ -74,7 +74,7 @@ export async function probeBiliHealth(origin: string, timeoutMs = 400): Promise<
 }
 
 /** Detect whether the local bili proxy is running in unproxied `direct` mode
- *  without a per-provider proxy for `https://chatgpt.com`. */
+ *  without a per-provider MITM proxy for `mitm://chatgpt.com`. */
 export async function probeBiliCodexDirectOnly(origin: string, timeoutMs = 400): Promise<boolean> {
   const cleanOrigin = origin.trim().replace(/\/+$/, '')
   if (!cleanOrigin) return false
@@ -108,7 +108,7 @@ export async function probeBiliCodexDirectOnly(origin: string, timeoutMs = 400):
     }
     if (cfgPayload?.providers && typeof cfgPayload.providers === 'object' && !Array.isArray(cfgPayload.providers)) {
       for (const [key, val] of Object.entries(cfgPayload.providers)) {
-        if (key.trim().replace(/\/+$/, '').toLowerCase() !== 'https://chatgpt.com') continue
+        if (key.trim().replace(/\/+$/, '').toLowerCase() !== 'mitm://chatgpt.com') continue
         if (val && typeof val === 'object' && typeof (val as { proxy?: unknown }).proxy === 'string'
           && (val as { proxy: string }).proxy.trim().length > 0) {
           return false

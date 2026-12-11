@@ -85,27 +85,32 @@ describe('probeBiliHealth', () => {
 })
 
 describe('probeBiliCodexDirectOnly', () => {
-  test('detects unproxied direct bili mode without chatgpt.com provider proxy and fails open on errors', async () => {
-    await withHttpServer((req, res) => {
-      if (req.url === '/__bili/upstream') {
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ mode: 'direct', proxy: null }))
-        return
-      }
-      if (req.url === '/__bili/config') {
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({
-          upstreamProxyMode: 'direct',
-          upstreamProxy: null,
-          providers: { 'https://open.bigmodel.cn': { proxy: '' } },
-        }))
-        return
-      }
-      res.writeHead(404)
-      res.end()
-    }, async origin => {
-      expect(await probeBiliCodexDirectOnly(origin, 1000)).toBe(true)
-    })
+  test('detects unproxied direct bili mode without mitm://chatgpt.com provider proxy and fails open on errors', async () => {
+    const directWithProviders = (providers: Record<string, { proxy: string }>, expected: boolean) =>
+      withHttpServer((req, res) => {
+        if (req.url === '/__bili/upstream') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ mode: 'direct', proxy: null }))
+          return
+        }
+        if (req.url === '/__bili/config') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({
+            upstreamProxyMode: 'direct',
+            upstreamProxy: null,
+            providers,
+          }))
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      }, async origin => {
+        expect(await probeBiliCodexDirectOnly(origin, 1000)).toBe(expected)
+      })
+
+    await directWithProviders({ 'https://open.bigmodel.cn': { proxy: '' } }, true)
+    // `https://chatgpt.com` is inert for CONNECT MITM traffic used by codex-sub.
+    await directWithProviders({ 'https://chatgpt.com': { proxy: 'http://127.0.0.1:7890' } }, true)
 
     await withHttpServer((req, res) => {
       if (req.url === '/__bili/upstream') {
@@ -119,26 +124,8 @@ describe('probeBiliCodexDirectOnly', () => {
       expect(await probeBiliCodexDirectOnly(origin, 1000)).toBe(false)
     })
 
-    await withHttpServer((req, res) => {
-      if (req.url === '/__bili/upstream') {
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ mode: 'direct', proxy: null }))
-        return
-      }
-      if (req.url === '/__bili/config') {
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({
-          upstreamProxyMode: 'direct',
-          upstreamProxy: null,
-          providers: { 'https://chatgpt.com': { proxy: 'http://127.0.0.1:7890' } },
-        }))
-        return
-      }
-      res.writeHead(404)
-      res.end()
-    }, async origin => {
-      expect(await probeBiliCodexDirectOnly(origin, 1000)).toBe(false)
-    })
+    await directWithProviders({ 'mitm://chatgpt.com': { proxy: 'http://127.0.0.1:7890' } }, false)
+    await directWithProviders({ 'mitm://chatgpt.com/': { proxy: 'http://127.0.0.1:7890' } }, false)
 
     await withHttpServer((_req, res) => {
       res.writeHead(404)
