@@ -568,6 +568,7 @@ describe('TOML scalar parsing', () => {
     expect(JSON.parse(defaults.stdout).bili).toEqual({
       enabled: true,
       origin: 'http://127.0.0.1:8787',
+      codex: true,
       agy: false,
     })
 
@@ -575,18 +576,24 @@ describe('TOML scalar parsing', () => {
       [bili]
       enabled = false
       origin = "http://localhost:18787/"
+      codex = false
       agy = true
     `)
     expect(custom.exitCode, custom.stderr).toBe(0)
     expect(JSON.parse(custom.stdout).bili).toEqual({
       enabled: false,
       origin: 'http://localhost:18787',
+      codex: false,
       agy: true,
     })
 
     const badEnabled = loadFreshConfig('[bili]\nenabled = "yes"')
     expect(badEnabled.exitCode).not.toBe(0)
     expect(badEnabled.stderr).toContain('[bili].enabled must be true or false')
+
+    const badCodex = loadFreshConfig('[bili]\ncodex = "yes"')
+    expect(badCodex.exitCode).not.toBe(0)
+    expect(badCodex.stderr).toContain('[bili].codex must be true or false')
 
     const badAgy = loadFreshConfig('[bili]\nagy = "yes"')
     expect(badAgy.exitCode).not.toBe(0)

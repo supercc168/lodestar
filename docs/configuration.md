@@ -206,6 +206,24 @@ NO_PROXY    = "127.0.0.1,localhost,<自家中转站域名>"
 
 用同一代理解析 `https://chatgpt.com/backend-api/wham/usage` 应返回 `401`（说明可达但未授权），而不是连接超时或 TLS 重置。代理已通却仍报 `模型目录 MISS：{"code":-32603,"message":"failed to load workspace requirements"}`、同时额度报 `failed to fetch codex rate limits`，说明 Codex 运行时的 workspace routing 与后端不兼容，用 `lodestar update --agents-only` 升到 latest 即可；`model/list` 本身不依赖该远程接口，所以这类 `MISS` 不代表本机没有可用模型。重启后日志不再出现 `codex quota read failed` 即表示恢复。
 
+### billion-context（bili）长上下文代理
+
+Lodestar 启动时及运行期间每 15 秒探测本地 `http://127.0.0.1:8787/__bili/health`；探测健康时，Claude（不含 `reclaude` 等启动器来源）、Codex 与 DSH 会默认接入 `bili`（不可用时自动退回直连）。Antigravity CLI（`agy`）因 Google wire 模式兼容问题默认关闭，需要时显式开启 `[bili].agy = true`。
+
+```toml
+[bili]
+enabled = true                   # 总开关，设为 false 完全停用 bili 路由
+origin = "http://127.0.0.1:8787" # 只允许回环 HTTP(S) 源站
+codex = true                     # 是否对 Codex 启用 bili 路由（默认 true）
+agy = false                      # 是否对 Antigravity CLI 启用 bili 路由（默认 false）
+```
+
+Codex 订阅（`codex-sub`）通过改写子进程 `HTTPS_PROXY` / `HTTP_PROXY` 并注入 `combined-ca.pem` 走 `bili` 的 MITM 隧道，而 `billion-context` 自身默认 `upstreamProxyMode = "direct"`（不跟随宿主 `HTTPS_PROXY`）。若网络无法直连 `chatgpt.com`：
+
+- 需在本机 `~/.config/billion-context/billion-context.json` 中设置 `"upstreamProxyMode": "auto"`，或在 `providers` 下为 `"https://chatgpt.com"` 指定 `"proxy"`（例如 `"http://127.0.0.1:7890"`）。
+- 若 `[codex.env]` 已配置外部出站代理（如 `HTTPS_PROXY = "http://127.0.0.1:7890"`）而 `bili` 仍处于无上游代理的 `direct` 模式，Lodestar 会自动跳过对 Codex 订阅的 `bili` 代理改写，保留原出海代理通道（日志记固定诊断 `bili.proxy.codex_direct_conflict_passthrough`）。
+- 当 `bili` 返回 `upstreamProxyMode is unset` 或 `circuit open` 等本地代理配置/熔断错误时，Codex 会话会立即收卡报错，不再按瞬态波动自动重试。
+
 ## 源码开发
 
 安装 Bun，在仓库根目录运行：

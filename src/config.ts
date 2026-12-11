@@ -49,6 +49,8 @@ export interface BiliConfig {
   enabled: boolean
   /** Loopback HTTP(S) origin of the local bili proxy (default "http://127.0.0.1:8787"). */
   origin: string
+  /** Switch for routing Codex sessions through bili (default true). */
+  codex: boolean
   /** Opt-in switch for routing Antigravity CLI (`agy`) through bili (default false:
    *  bili's Google wire-mode streaming / fold-reconcile can drop `thoughtSignature`
    *  on parallel `functionCall` parts and trigger 400 INVALID_ARGUMENT). */
@@ -610,6 +612,11 @@ export function loadConfig(): LodestarConfig {
     throw new ConfigError(`lodestar: [bili].enabled must be true or false, got "${t.bili?.enabled}"`)
   }
   const biliEnabled = biliEnabledRaw === 'false' ? false : true
+  const biliCodexRaw = t.bili?.codex?.trim()
+  if (biliCodexRaw !== undefined && biliCodexRaw !== '' && biliCodexRaw !== 'true' && biliCodexRaw !== 'false') {
+    throw new ConfigError(`lodestar: [bili].codex must be true or false, got "${t.bili?.codex}"`)
+  }
+  const biliCodex = biliCodexRaw === 'false' ? false : true
   const biliAgyRaw = t.bili?.agy?.trim()
   if (biliAgyRaw !== undefined && biliAgyRaw !== '' && biliAgyRaw !== 'true' && biliAgyRaw !== 'false') {
     throw new ConfigError(`lodestar: [bili].agy must be true or false, got "${t.bili?.agy}"`)
@@ -659,7 +666,7 @@ export function loadConfig(): LodestarConfig {
     deepseek_harness: deepseekHarnessSection(),
     token_sources: tokenSourceSections(),
     relays: relaySections(),
-    bili: { enabled: biliEnabled, origin: biliOrigin, agy: biliAgy },
+    bili: { enabled: biliEnabled, origin: biliOrigin, codex: biliCodex, agy: biliAgy },
     ...(Object.keys(agentAdmission).length ? { agent: agentAdmission } : {}),
   }
 }

@@ -8,6 +8,8 @@ import {
   applyBiliToDshLaunch,
   biliRoutingRuntime,
   currentBiliAgyRoute,
+  currentBiliCodexRoute,
+  probeBiliCodexDirectOnly,
   probeBiliHealth,
   resetBiliRoutingStateForTest,
   wrapBiliUpstream,
@@ -79,6 +81,71 @@ describe('probeBiliHealth', () => {
     const deadPort = (deadServer.address() as AddressInfo).port
     await new Promise<void>(resolve => deadServer.close(() => resolve()))
     expect(await probeBiliHealth(`http://127.0.0.1:${deadPort}`, 300)).toBe(false)
+  })
+})
+
+describe('probeBiliCodexDirectOnly', () => {
+  test('detects unproxied direct bili mode without chatgpt.com provider proxy and fails open on errors', async () => {
+    await withHttpServer((req, res) => {
+      if (req.url === '/__bili/upstream') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ mode: 'direct', proxy: null }))
+        return
+      }
+      if (req.url === '/__bili/config') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          upstreamProxyMode: 'direct',
+          upstreamProxy: null,
+          providers: { 'https://open.bigmodel.cn': { proxy: '' } },
+        }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    }, async origin => {
+      expect(await probeBiliCodexDirectOnly(origin, 1000)).toBe(true)
+    })
+
+    await withHttpServer((req, res) => {
+      if (req.url === '/__bili/upstream') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ mode: 'auto', proxy: 'http://127.0.0.1:7890/' }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    }, async origin => {
+      expect(await probeBiliCodexDirectOnly(origin, 1000)).toBe(false)
+    })
+
+    await withHttpServer((req, res) => {
+      if (req.url === '/__bili/upstream') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ mode: 'direct', proxy: null }))
+        return
+      }
+      if (req.url === '/__bili/config') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          upstreamProxyMode: 'direct',
+          upstreamProxy: null,
+          providers: { 'https://chatgpt.com': { proxy: 'http://127.0.0.1:7890' } },
+        }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    }, async origin => {
+      expect(await probeBiliCodexDirectOnly(origin, 1000)).toBe(false)
+    })
+
+    await withHttpServer((_req, res) => {
+      res.writeHead(404)
+      res.end()
+    }, async origin => {
+      expect(await probeBiliCodexDirectOnly(origin, 1000)).toBe(false)
+    })
   })
 })
 
@@ -176,6 +243,67 @@ describe('applyBiliToCodexLaunch', () => {
     expect(result.apiProvider?.baseUrl).toBe('http://127.0.0.1:8787/bili/https://relay.example.com/v1')
     expect(result.env.HTTPS_PROXY).toBeUndefined()
     expect(result.extraArgs).toEqual([])
+  })
+
+  test('preserves codex-sub outbound proxy when bili is direct-only and avoids clobbering it', () => {
+    const directOnlyRoute: BiliRoute = { ...SAMPLE_ROUTE, codexDirectOnly: true }
+    const skipped = applyBiliToCodexLaunch({
+      env: { PATH: '/usr/bin', HTTPS_PROXY: 'http://127.0.0.1:7890' },
+    }, directOnlyRoute)
+    expect(skipped.routed).toBe(false)
+    expect(skipped.env.HTTPS_PROXY).toBe('http://127.0.0.1:7890')
+    expect(skipped.extraArgs).toEqual([])
+
+    const noOutboundProxy = applyBiliToCodexLaunch({ env: { PATH: '/usr/bin' } }, directOnlyRoute)
+    expect(noOutboundProxy.routed).toBe(true)
+    expect(noOutboundProxy.env.HTTPS_PROXY).toBe('http://127.0.0.1:8787')
+
+    const bypassedViaNoProxy = applyBiliToCodexLaunch({
+      env: { PATH: '/usr/bin', HTTPS_PROXY: 'http://127.0.0.1:7890', NO_PROXY: 'localhost,chatgpt.com' },
+    }, directOnlyRoute)
+    expect(bypassedViaNoProxy.routed).toBe(true)
+    expect(bypassedViaNoProxy.env.HTTPS_PROXY).toBe('http://127.0.0.1:8787')
+
+    const upstreamEnabledRoute: BiliRoute = { ...SAMPLE_ROUTE, codexDirectOnly: false }
+    const routed = applyBiliToCodexLaunch({
+      env: { PATH: '/usr/bin', HTTPS_PROXY: 'http://127.0.0.1:7890' },
+    }, upstreamEnabledRoute)
+    expect(routed.routed).toBe(true)
+    expect(routed.env.HTTPS_PROXY).toBe('http://127.0.0.1:8787')
+
+    const relay = applyBiliToCodexLaunch({
+      env: { LODESTAR_CODEX_RELAY_KEY: 'sk-test', HTTPS_PROXY: 'http://127.0.0.1:7890' },
+      apiProvider: {
+        id: 'lodestar_relay',
+        name: 'Relay',
+        baseUrl: 'https://relay.example.com/v1',
+        envKey: 'LODESTAR_CODEX_RELAY_KEY',
+      },
+    }, directOnlyRoute)
+    expect(relay.routed).toBe(true)
+    expect(relay.apiProvider?.baseUrl).toBe('http://127.0.0.1:8787/bili/https://relay.example.com/v1')
+  })
+
+  test('currentBiliCodexRoute defaults to enabled and respects [bili].codex and [bili].enabled', () => {
+    const prevCodex = config.bili.codex
+    const prevEnabled = config.bili.enabled
+    try {
+      biliRoutingRuntime.testRoute = SAMPLE_ROUTE
+      config.bili.enabled = true
+      config.bili.codex = true
+      expect(currentBiliCodexRoute()).toEqual(SAMPLE_ROUTE)
+
+      config.bili.codex = false
+      expect(currentBiliCodexRoute()).toBeNull()
+
+      config.bili.codex = true
+      config.bili.enabled = false
+      expect(currentBiliCodexRoute()).toBeNull()
+    } finally {
+      config.bili.codex = prevCodex
+      config.bili.enabled = prevEnabled
+      resetBiliRoutingStateForTest()
+    }
   })
 })
 

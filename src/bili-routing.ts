@@ -10,6 +10,7 @@ export interface BiliRoute {
   nodeCommand: string
   mcpScriptPath: string | null
   combinedCaPath: string | null
+  codexDirectOnly?: boolean
 }
 
 export interface BiliClaudeLaunchInput {
@@ -72,6 +73,54 @@ export async function probeBiliHealth(origin: string, timeoutMs = 400): Promise<
   }
 }
 
+/** Detect whether the local bili proxy is running in unproxied `direct` mode
+ *  without a per-provider proxy for `https://chatgpt.com`. */
+export async function probeBiliCodexDirectOnly(origin: string, timeoutMs = 400): Promise<boolean> {
+  const cleanOrigin = origin.trim().replace(/\/+$/, '')
+  if (!cleanOrigin) return false
+  try {
+    const upstreamRes = await fetch(`${cleanOrigin}/__bili/upstream`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!upstreamRes.ok) return false
+    const upstreamPayload = await upstreamRes.json() as { mode?: unknown; proxy?: unknown } | null
+    if (
+      upstreamPayload?.mode !== 'direct'
+      || (typeof upstreamPayload?.proxy === 'string' && upstreamPayload.proxy.trim().length > 0)
+    ) {
+      return false
+    }
+
+    const cfgRes = await fetch(`${cleanOrigin}/__bili/config`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!cfgRes.ok) return false
+    const cfgPayload = await cfgRes.json() as {
+      upstreamProxy?: unknown
+      upstreamProxyMode?: unknown
+      providers?: unknown
+    } | null
+    if (
+      (typeof cfgPayload?.upstreamProxy === 'string' && cfgPayload.upstreamProxy.trim().length > 0)
+      || (typeof cfgPayload?.upstreamProxyMode === 'string' && cfgPayload.upstreamProxyMode !== 'direct')
+    ) {
+      return false
+    }
+    if (cfgPayload?.providers && typeof cfgPayload.providers === 'object' && !Array.isArray(cfgPayload.providers)) {
+      for (const [key, val] of Object.entries(cfgPayload.providers)) {
+        if (key.trim().replace(/\/+$/, '').toLowerCase() !== 'https://chatgpt.com') continue
+        if (val && typeof val === 'object' && typeof (val as { proxy?: unknown }).proxy === 'string'
+          && (val as { proxy: string }).proxy.trim().length > 0) {
+          return false
+        }
+      }
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 function findNodeCommand(): string {
   if (!('bun' in process.versions)) return process.execPath
   const exeName = process.platform === 'win32' ? 'node.exe' : 'node'
@@ -123,6 +172,7 @@ export function discoverBiliAssets(): Omit<BiliRoute, 'origin'> {
 export const biliRoutingRuntime = {
   testRoute: undefined as BiliRoute | null | undefined,
   probeHealth: probeBiliHealth,
+  probeCodexDirectOnly: probeBiliCodexDirectOnly,
   discoverAssets: discoverBiliAssets,
 }
 
@@ -136,6 +186,7 @@ export function resetBiliRoutingStateForTest(): void {
   stopBiliHealthMonitor()
   biliRoutingRuntime.testRoute = undefined
   biliRoutingRuntime.probeHealth = probeBiliHealth
+  biliRoutingRuntime.probeCodexDirectOnly = probeBiliCodexDirectOnly
   biliRoutingRuntime.discoverAssets = discoverBiliAssets
   activeRoute = null
   lastCheckedAt = 0
@@ -148,6 +199,11 @@ export function currentBiliRoute(): BiliRoute | null {
   if (biliRoutingRuntime.testRoute !== undefined) return biliRoutingRuntime.testRoute
   if (process.env.NODE_ENV === 'test') return null
   return activeRoute
+}
+
+export function currentBiliCodexRoute(): BiliRoute | null {
+  if (config.bili?.codex === false) return null
+  return currentBiliRoute()
 }
 
 export function currentBiliAgyRoute(): BiliRoute | null {
@@ -169,7 +225,8 @@ export async function primeBiliRouting(): Promise<BiliRoute | null> {
     const healthy = await biliRoutingRuntime.probeHealth(origin)
     lastCheckedAt = Date.now()
     if (healthy) {
-      activeRoute = { origin, ...biliRoutingRuntime.discoverAssets() }
+      const codexDirectOnly = await biliRoutingRuntime.probeCodexDirectOnly(origin)
+      activeRoute = { origin, ...biliRoutingRuntime.discoverAssets(), codexDirectOnly }
       if (lastHealthState !== true) {
         lastHealthState = true
         log('bili.proxy.connected')
@@ -304,6 +361,40 @@ export function applyBiliToClaudeLaunch(
   }
 }
 
+function hasConflictingOutboundProxyForChatgpt(
+  env: Record<string, string | undefined>,
+  biliOrigin: string,
+): boolean {
+  const rawProxy = [
+    env.https_proxy,
+    env.HTTPS_PROXY,
+    env.http_proxy,
+    env.HTTP_PROXY,
+    env.all_proxy,
+    env.ALL_PROXY,
+  ].find(value => typeof value === 'string' && value.trim().length > 0)?.trim()
+  if (!rawProxy) return false
+
+  const cleanBili = biliOrigin.trim().replace(/\/+$/, '').toLowerCase()
+  let proxyOrigin: string
+  try {
+    proxyOrigin = new URL(rawProxy).origin.toLowerCase()
+  } catch {
+    proxyOrigin = rawProxy.replace(/\/+$/, '').toLowerCase()
+  }
+  if (proxyOrigin === cleanBili) return false
+
+  const noProxy = (env.no_proxy ?? env.NO_PROXY ?? '').trim()
+  if (noProxy) {
+    for (const rawToken of noProxy.split(/[,;\s]+/)) {
+      const token = rawToken.trim().replace(/:443$/i, '').toLowerCase()
+      if (!token) continue
+      if (token === '*' || token === 'chatgpt.com' || token === '.chatgpt.com') return false
+    }
+  }
+  return true
+}
+
 export function applyBiliToCodexLaunch<T extends BiliCodexApiProviderLike>(
   input: { env: Record<string, string | undefined>; apiProvider?: T },
   route: BiliRoute | null,
@@ -327,6 +418,15 @@ export function applyBiliToCodexLaunch<T extends BiliCodexApiProviderLike>(
       },
       extraArgs: [],
       routed: true,
+    }
+  }
+  if (route.codexDirectOnly && hasConflictingOutboundProxyForChatgpt(input.env, route.origin)) {
+    logDiagnostic('bili.proxy.codex_direct_conflict_passthrough')
+    return {
+      env: input.env,
+      apiProvider: undefined,
+      extraArgs: [],
+      routed: false,
     }
   }
   if (!route.combinedCaPath) {

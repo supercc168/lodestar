@@ -753,6 +753,19 @@ describe('codex transient failure recovery', () => {
         // failure recovery 参数化重试组中验证其重试行为。
         { message: 'unexpected status 401 Unauthorized', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: null } } },
         ...['unexpected status 401 Unauthorized', 'usage limit exceeded', "You've hit your usage limit"].map(additionalDetails => ({ message: 'Upstream transport failed', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: null } }, additionalDetails })),
+        {
+          message: 'unexpected status 502 Bad Gateway: {"error":"acp-proxy failure: connect-timeout UND_ERR_CONNECT_TIMEOUT chatgpt.com","detail":"available proxy http://127.0.0.1:7890 (HTTPS_PROXY) was skipped because upstreamProxyMode is unset"}',
+          codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 502 } },
+        },
+        {
+          message: 'unexpected status 503 Service Unavailable: {"error":"acp-proxy failure: connect-timeout chatgpt.com (circuit open, next probe +1s)","detail":"Error: upstream circuit open: chatgpt.com: 3 consecutive pre-response failures"}',
+          codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } },
+        },
+        {
+          message: 'Upstream transport failed',
+          codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 502 } },
+          additionalDetails: 'available proxy http://127.0.0.1:7890 (HTTPS_PROXY) was skipped because upstreamProxyMode is unset',
+        },
         { message: 'workspace routing discovery failed', codexErrorInfo: 'other' },
         { message: `${COMPACT_MESSAGE}: usage limit exceeded`, codexErrorInfo: 'other' },
         { message: 'An error occurred while processing your request.', codexErrorInfo: 'other' },

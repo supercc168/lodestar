@@ -56,7 +56,7 @@ import { isAgentSession } from './agent-session-registry'
 import { subagentStepBrief } from './cards/background'
 import { bindProcessCodexAccount, codexAccounts, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
 import { isCodexQuotaError } from './codex-quota'
-import { applyBiliToCodexLaunch, currentBiliRoute } from './bili-routing'
+import { applyBiliToCodexLaunch, currentBiliCodexRoute } from './bili-routing'
 
 /** 拼 `codex app-server` 命令行:把 provider 覆盖 `-c` 对插在 `--listen` 之前。
  *  `allowDelegation === false` 时额外插 `--disable multi_agent`(等价
@@ -235,7 +235,10 @@ function codexTurnRetryReason(error: unknown, routingTimedOut = false): CodexTur
   for (const diagnostic of [detail, additionalDetails]) {
     if (typeof diagnostic !== 'string') continue
     if (isCodexQuotaError({ message: diagnostic })
-      || /(?:^|:\s*)(?:unauthorized\b|forbidden\b|authentication failed\b|invalid (?:api key|request|argument)\b|(?:usage|rate|session budget) limit exceeded\b|context window exceeded\b)/i.test(diagnostic)) return null
+      || /(?:^|:\s*)(?:unauthorized\b|forbidden\b|authentication failed\b|invalid (?:api key|request|argument)\b|(?:usage|rate|session budget) limit exceeded\b|context window exceeded\b)/i.test(diagnostic)
+      || /\bupstreamProxyMode\s+is\s+unset\b/i.test(diagnostic)
+      || /\bacp-proxy failure:[^\r\n]*\bcircuit open\b/i.test(diagnostic)
+      || /\bupstream circuit open:\s*/i.test(diagnostic)) return null
     const status = /(?:^|:\s*)unexpected status (\d{3})\b/i.exec(diagnostic)
     if (status && !CODEX_TRANSIENT_HTTP_STATUSES.has(Number(status[1]))) return null
   }
@@ -627,7 +630,7 @@ export class CodexProcess extends EventEmitter {
       ? { ...routedEnv, CODEX_HOME: codexAccounts.prepareHome(DEFAULT_CODEX_ACCOUNT) }
       : codexAccounts.env(opts.codexAccountId ?? DEFAULT_CODEX_ACCOUNT, routedEnv)
     const biliApplied = opts.enableBili
-      ? applyBiliToCodexLaunch({ env: rawSpawnEnv, apiProvider: opts.apiProvider }, currentBiliRoute())
+      ? applyBiliToCodexLaunch({ env: rawSpawnEnv, apiProvider: opts.apiProvider }, currentBiliCodexRoute())
       : { env: rawSpawnEnv, apiProvider: opts.apiProvider, extraArgs: [] as string[], routed: false }
     const effectiveApiProvider = biliApplied.apiProvider
     const spawnEnv = biliApplied.env
