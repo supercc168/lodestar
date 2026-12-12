@@ -142,7 +142,7 @@ test('manual Codex launch bypasses failed catalogs and model restrictions while 
       isCodexReasoningEffort: value => value === 'ultra', resolveCodexBin: () => 'unused',
       // 本地链(codex-models 经 token-source/agent-launch 闭包)还消费这两个导出;
       // 上游三键 mock 在合并树上不完整,按合并实现默认值补齐。
-      CODEX_EFFORT: 'max', CODEX_REASONING_EFFORTS: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      CODEX_EFFORT: 'max', CODEX_REASONING_EFFORTS: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
     }))
     const { registerTokenSource } = await import('./src/token-source')
     registerTokenSource({ id: 'codex-sub', kind: 'codex-subscription', agent: 'codex', enabled: false,

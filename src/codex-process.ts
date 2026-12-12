@@ -335,14 +335,15 @@ export function codexAppServerSpawnOptions(
   return { cwd: workDir, stdio: ['pipe', 'pipe', 'pipe'], shell: false, env }
 }
 
-// gpt-5.6 起服务端新增 max(单 agent 最深推理)与 ultra(多 agent 并行编排,默认 4 agent);
+// gpt-5.6 起服务端新增 max(单 agent 最深推理)与 ultra(多 agent 并行编排,默认 4 agent)，
+// gpt-6.3-astra 起新增 persistent(长时持续任务);
 // per-model 实际支持集以 model/list 下发为准,这里只做全集枚举。
-export type CodexReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'
+export type CodexReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent'
 export interface CodexReasoningEffortOption {
   reasoningEffort: CodexReasoningEffort
   description: string
 }
-export const CODEX_REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const
+export const CODEX_REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const
 /** codex 档位的回落默认 effort,与内建 GPT-5.6 Sol 档锁死值一致。
  * 2026-07-20:所有 GPT/Codex 档位统一 max(延长思维链预算);ultra(模型内多智能体)
  * 仍可在 [codex.models.*] 显式开启。旧模型端点请在档位节显式配 effort。 */

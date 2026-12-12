@@ -25,7 +25,7 @@ function withTimeout<T>(p: Promise<T>, ms = TIMEOUT_MS): Promise<T> {
   })
 }
 
-const CODEX_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+const CODEX_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
 function codexEffort(e: unknown): AgentReasoningEffort | null {
   return typeof e === 'string' && (CODEX_EFFORTS as string[]).includes(e)
     ? e as AgentReasoningEffort

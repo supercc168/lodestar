@@ -16,6 +16,7 @@ import {
   codexApiProviderArgs,
   codexAppServerSpawnOptions,
   imageGenerationOutput,
+  isCodexReasoningEffort,
   usageFromTokenUsagePayload,
 } from './codex-process'
 import { resetAgentSessionRegistryForTest } from './agent-session-registry'
@@ -3421,6 +3422,50 @@ describe('codex model settings boundary', () => {
       .rejects.toThrow('does not support live model settings')
     expect(requests).toEqual([])
     expect(proc.opts).toMatchObject({ model: 'old-model', effort: 'high' })
+  })
+
+  test('recognizes persistent reasoning effort and parses gpt-6.3-astra from model/list', async () => {
+    expect(isCodexReasoningEffort('persistent')).toBe(true)
+    const proc = Object.create(CodexProcess.prototype) as any
+    proc.initializePromise = Promise.resolve()
+    proc.request = async (method: string) => {
+      expect(method).toBe('model/list')
+      return {
+        data: [{
+          id: 'gpt-6.3-astra',
+          model: 'gpt-6.3-astra',
+          displayName: 'GPT-6.3-Astra',
+          description: 'Our most capable and intuitive model.',
+          hidden: false,
+          isDefault: true,
+          supportedReasoningEfforts: [
+            { reasoningEffort: 'low', description: '' },
+            { reasoningEffort: 'medium', description: '' },
+            { reasoningEffort: 'high', description: '' },
+            { reasoningEffort: 'xhigh', description: '' },
+            { reasoningEffort: 'max', description: '' },
+            { reasoningEffort: 'ultra', description: '' },
+            { reasoningEffort: 'persistent', description: 'Keep working on long-running tasks' },
+          ],
+          defaultReasoningEffort: 'medium',
+        }],
+        nextCursor: null,
+      }
+    }
+
+    const models = await proc.listModels()
+    expect(models).toHaveLength(1)
+    expect(models[0]).toMatchObject({
+      id: 'gpt-6.3-astra',
+      model: 'gpt-6.3-astra',
+      displayName: 'GPT-6.3-Astra',
+      isDefault: true,
+      defaultReasoningEffort: 'medium',
+    })
+    expect(models[0].supportedReasoningEfforts).toContainEqual({
+      reasoningEffort: 'persistent',
+      description: 'Keep working on long-running tasks',
+    })
   })
 })
 
