@@ -224,6 +224,8 @@ Codex 订阅（`codex-sub`）通过改写子进程 `HTTPS_PROXY` / `HTTP_PROXY` 
 - 若 `[codex.env]` 已配置外部出站代理（如 `HTTPS_PROXY = "http://127.0.0.1:7890"`）而 `bili` 仍处于无上游代理的 `direct` 模式，Lodestar 会自动跳过对 Codex 订阅的 `bili` 代理改写，保留原出海代理通道（日志记固定诊断 `bili.proxy.codex_direct_conflict_passthrough`）。
 - 当 `bili` 返回 `upstreamProxyMode is unset` 或 `circuit open` 等本地代理配置/熔断错误时，Codex 会话会立即收卡报错，不再按瞬态波动自动重试。
 
+**上下文窗口对齐**：bili 按自己的模型注册表估算窗口（当前 `gpt-6.3-astra` 为 1,050,000），Codex 按自身模型目录估算并再留 5% 余量（同一模型目录上限 872,000，实际上报 `model_context_window = 828400`）。两者不一致时，bili 的压缩阈值（默认窗口的 75%）可能永远达不到，长会话只会由 Codex 原生 compress。对齐方法：以 Codex 上报值为准，把 bili 的 `providers."mitm://chatgpt.com".models."<模型>".context` 设为同一数值（codex-sub 走 MITM，`https://chatgpt.com` 键不生效）；对齐后 bili 的 75% 阈值先于 Codex 原生 compress 触发。想放大 Codex 端时，可在 Codex 自己的 `~/.codex/config.toml` 设置 `model_context_window`，它受模型目录 `max_context_window` 限制，且 Codex 会再留 5% 余量，实际生效值小于设置值。该键是 Codex 全局配置，切换小窗口模型时要同步改小。改 bili 配置后重启 bili 生效，改 Codex 配置只对新开的 Codex 会话生效；bili 日志的 `[window] model=... native=<值> configured=<值>` 行可核对实际窗口。
+
 ## 源码开发
 
 安装 Bun，在仓库根目录运行：
