@@ -49,6 +49,7 @@ import { readCodexAccountUsage, readTokenSourceAccountUsage, tokenSourceUsageAcc
 import { claudeWeeklyUsageWindow } from './claude-usage'
 import { contextLimitFromAppServer, contextTokensFromUsage } from './context-window'
 import { extractAskUsrMarkers, extractSendMarkerPaths, normalizeOutboundPath, scanSendMarkerPaths, stripAskUsrMarkers } from './outbound-markers'
+import { condenseAcpMarkers } from './acp-markers'
 import * as sessionMultimsg from './session-multimsg'
 import * as mathRender from './math-render'
 import type { TurnState, Status, SessionOpts, LastTurnDelta, CumStats } from './session-types'
@@ -11133,7 +11134,9 @@ export class Session {
     // flushOrphanAssistantToChat)与卡片 markdown sink。sanitize 只在卡片
     // markdown 出口(completedAssistantElement / 旧卡段迁移 replaceElement)
     // 做,否则纯文本 sink 会把 &lt; &amp; 等实体原样显示给用户。
-    return stripAskUsrMarkers(text, replacement)
+    // bili 的 ACP 可见性标记(📦 Compressed / 📊 acp_status)是代理注入的响应流文本,
+    // 原样显示会把压缩告警和全量状态报告灌进群聊,这里统一折成一行摘要。
+    return condenseAcpMarkers(stripAskUsrMarkers(text, replacement))
   }
 
   sendOutboundPath(rawPath: string, _source: string): void {

@@ -66,6 +66,7 @@
 | `pid-guard.ts` | PID 文件和进程 cmdline marker 校验，防止误认复用 PID。 |
 | `context-window.ts` | 根据模型和 token usage 估算 context window 占用。 |
 | `outbound-markers.ts` | 解析 assistant 输出中的 `[[send: /abs/path]]` 附件发送标记。 |
+| `acp-markers.ts` | 把 bili 代理注入的 ACP 可见性标记(`📦 [ACP] Compressed …`、`📊 [ACP] acp_status result: …`)折成一行摘要(压缩统计、状态行),丢掉媒体告警与全量报告;只改显示,不动上下文。 |
 | `inbound-markers.ts` | 与 `outbound-markers.ts` 对称,解析用户入站消息里的多条消息起始/收尾标记:`>>>`(≥3) 开始收集、`<<<`(≥3) 收尾合并,标记前缀从 body 去掉不转发给 agent;阈值 ≥3 是用户确认的本意(普通 `>`/`>>` 引用不误触,三级嵌套引用 `>>>` 会——可接受)。 |
 | `log.ts` | 按日滚动 logger：写 `daemon-YYYY-MM-DD.log`（本地日期），跨天与启动时清理超过 7 天的旧日志；启动把老 `daemon.log` 迁移成按日文件。 |
 | `feishu-test-mock.ts` | 共享的 `./feishu` 测试替身(仅供 `*.test.ts` import):统一 `mock.module` 注册,避免多测试文件的窄 mock 互相覆盖(cardkit 的窄 mock 曾顶掉 session 的全量 mock,导致单进程 `bun test src/` 时 Session 构造炸 `getSessionModelSelection`);导出 `sentCards`/`sentTexts`/`deletedReactions` 等捕获数组和 `resetFeishuMock()`。 |
@@ -258,7 +259,7 @@
 - 委派历史索引和父子关系不能按缓存数量删除；仅淘汰已完成、已落盘且进程退出的旧正文缓存。`status` 按原 artifact 读取完整正文，读取失败报错（启动加载时读不出正文的 run 照常登记、按未加载处理，不阻断构造；已登记清理或已过 30 天的正文缺失显示「已清理」）；续接以原生 session 及恢复来源关系查最新参数，任务访问和取消仍按当前归属隔离。
 - 父 run 取消、Session stop/kill/restart 和 daemon shutdown 在首次 await 前关闭新建入口、吊销 capability，并递归回收后代进程。`/agents` 请求在读请求体之前鉴权，读完请求体及中转站 test/configure 的外部探测之后（configure 在写盘前）按同一 capability 与会话取消代次重新核对，期间被吊销或会话已停止则 403 拒绝，不新建任务、不回填、不改配置。停机期间开卡失败的 run 不阻断停机，仍关闭全部对话；开卡失败即使失败通知发不出去，也保留原始错误。
 - Skill 内容由 `managed-skills.ts` 同源同步至 Codex/Claude standalone 目录、已初始化的 Antigravity CLI 目录（`~/.gemini/config/skills`）和 Claude 本地插件。排除 user settings 的主会话显式加载插件，不能为发现 Skill 混入 user env。
-- 文件交付约定仅由 `instructions.ts` 注入会话，不生成或安装独立 Skill。npm 安装/更新与 daemon 启动共用 `managed-skill-cleanup.cjs` 清理旧 `lodestar-files` 的 Codex、Claude、Antigravity CLI 和共享插件副本；`data-dir.cjs` 与 `paths.ts` 共用跨平台/自定义数据目录解析，清理失败明确报错。安装清理使用随包的 CommonJS 源文件，不依赖预先构建、配置或 Agent。`channelInstructions()` 在主 Agent 启动时提供统一的飞书通道插件约定：附件读取、文件交付标记、shell 摘要，以及无需额外处理飞书事务。Codex、Claude、DSH 与两种交付方式共用中文原文，不再注入大小限制、提问工具、生图、管理命令或交付实现说明。交付层继续执行大小限制；委派 Agent 仍只返回路径给调用方。
+- 文件交付约定仅由 `instructions.ts` 注入会话，不生成或安装独立 Skill。npm 安装/更新与 daemon 启动共用 `managed-skill-cleanup.cjs` 清理旧 `lodestar-files` 的 Codex、Claude、Antigravity CLI 和共享插件副本；`data-dir.cjs` 与 `paths.ts` 共用跨平台/自定义数据目录解析，清理失败明确报错。安装清理使用随包的 CommonJS 源文件，不依赖预先构建、配置或 Agent。`channelInstructions()` 在主 Agent 启动时提供统一的飞书通道插件约定：附件读取、文件交付标记、shell 摘要、工具原始输出只报结论，以及无需额外处理飞书事务。Codex、Claude、DSH 与两种交付方式共用中文原文，不再注入大小限制、提问工具、生图、管理命令或交付实现说明。交付层继续执行大小限制；委派 Agent 仍只返回路径给调用方。
 
 ## 卡片与持久化
 
