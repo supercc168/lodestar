@@ -72,7 +72,17 @@ const TIMING = {
   backgroundTextFlushMs: 1_500,
   /** 回合外的自行唤醒（没有 prompt，也就没有结束信号）：这么久没有新输出、也没有在等的提问与前台工具即视为本轮结束。 */
   autonomousQuietMs: 8_000,
+  /**
+   * AICode 通道对当前账号会间歇性返回 400「User location is not supported」——与出口 IP 无关（实测走日本出口
+   * 依然 400），同一条消息重发即可成功。本轮在产生任何输出之前失败时按原样重发，最多这么多次。
+   */
+  retryAgyMax: 5,
+  /** 两次重发之间的间隔：失败是后端按请求随机路由造成的，稍等即可换一条。 */
+  retryAgyDelayMs: 1_000,
 }
+
+/** 只重发这一类失败（location 判定）；其它错误照旧如实报出。 */
+const AGY_RETRYABLE_FAILURE = /User location is not supported for the API use|not currently available in your location|not eligible for Gemini Code Assist/i
 
 export interface AgySpawnOptions {
   workDir: string
@@ -130,6 +140,10 @@ interface AgyPrompt {
   usage: CodexUsage | null
   stopReason: string | null
   error: string | null
+  /** 重发用：本条 prompt 的原文（直接交回 `session/prompt`）。 */
+  content: object[]
+  /** 第几次尝试（1 为首次）；只有 location 类瞬时失败会重发。 */
+  attempt: number
 }
 
 interface AgyTool {
@@ -1706,9 +1720,9 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     })
   }
 
-  private sendPrompt(turn: AgyTurn, child: AgyChild, content: object[], kind: AgyPrompt['kind'], inputId: string | null): AgyPrompt {
+  private sendPrompt(turn: AgyTurn, child: AgyChild, content: object[], kind: AgyPrompt['kind'], inputId: string | null, attempt = 1): AgyPrompt {
     const prompt: AgyPrompt = { seq: ++this.promptSeq, kind, inputId, resolved: false, consumed: kind === 'turn',
-      usage: null, stopReason: null, error: null }
+      usage: null, stopReason: null, error: null, content, attempt }
     turn.prompts.push(prompt)
     // 响应按线上顺序同步处理：较早 prompt 的响应（追加确认）必须先于同一批输出里属于新 prompt 的正文与工具。
     child.conn.call('session/prompt', { sessionId: child.sessionId, prompt: content },
@@ -1723,7 +1737,10 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     if (error !== null) {
       // 进程结束：由 onChildClosed 结算本轮。
       if (error instanceof AgyAcpClosedError) return
-      prompt.error = this.requestFailureText('本轮', turn.child, error)
+      const failureText = this.requestFailureText('本轮', turn.child, error)
+      // location 类瞬时失败且本轮还没有任何输出：丢掉这条 prompt，稍后按原样重发（同一会话、同一模型）。
+      if (this.retryAgyTurn(turn, prompt, failureText)) return
+      prompt.error = failureText
       if (prompt.kind === 'steer' && !prompt.consumed) {
         // 追加没有被 agy 接受：如实告诉群里，不重发；带上 inputId，Session 据此结清这条追加（不再报「缺少确认」）。
         this.safeEmit('turn_input_error', { error: prompt.error.replace(/^Antigravity CLI\s*/, ''),
@@ -1750,6 +1767,31 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       return
     }
     this.finishTurn(turn)
+  }
+
+  /**
+   * 本轮因 location 类失败（AICode 通道对该账号间歇性 400）而中止、且还没有产生任何输出时，丢掉这条 prompt 并在稍后
+   * 按原样重发：同一会话、同一模型，不重新建会话。返回 true 表示已经排好重发，调用方不要结算本轮。
+   */
+  private retryAgyTurn(turn: AgyTurn, prompt: AgyPrompt, failureText: string): boolean {
+    if (prompt.kind !== 'turn' || prompt.attempt >= this.timing.retryAgyMax) return false
+    if (turn.settled || this.turn !== turn || turn.interrupted) return false
+    if (turn.prompts.some(other => other !== prompt && !other.resolved)) return false
+    // 已经出过正文、思考、工具或计划：重发会把同样的内容重复一遍，不改。
+    if (turn.textBlock !== null || turn.thoughtChars > 0 || turn.tools.size > 0 || turn.itemSeq > 0) return false
+    if (!AGY_RETRYABLE_FAILURE.test(failureText)) return false
+    const child = turn.child
+    if (!child || child.conn.closed || !child.sessionId) return false
+    const index = turn.prompts.indexOf(prompt)
+    if (index >= 0) turn.prompts.splice(index, 1)
+    logDiagnostic('agy-process: location failure before output, retrying turn')
+    const timer = setTimeout(() => {
+      if (turn.settled || this.turn !== turn || turn.interrupted) return
+      if (child.conn.closed || !child.sessionId) return
+      this.sendPrompt(turn, child, prompt.content, 'turn', null, prompt.attempt + 1)
+    }, this.timing.retryAgyDelayMs)
+    timer.unref?.()
+    return true
   }
 
   private consumeSteer(turn: AgyTurn, prompt: AgyPrompt): void {

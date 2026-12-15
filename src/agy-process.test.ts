@@ -1881,3 +1881,38 @@ describe('agy protocol helpers', () => {
     expect(agyImageMimeType(Buffer.from('hello'))).toBeNull()
   })
 })
+
+describe('AgyProcess location 类瞬时失败的重发', () => {
+  const failure = { code: -32603, message: 'User location is not supported for the API use.' }
+  const retryTiming = { ...TIMING, retryAgyDelayMs: 20 }
+
+  test('本轮还没有任何输出时按原样重发，最终按成功结算', async () => {
+    const { proc, fake, events } = launch({ prompts: [{ error: failure }, { events: [text('好了')] }] }, { timing: retryTiming })
+    proc.sendInitialize()
+    await proc.initializationPromise()
+    proc.sendUserText('你好')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'result')[0].is_error).toBe(false)
+    expect(promptsOf(fake.log()).map(textOf)).toEqual(['你好', '你好'])
+  })
+
+  test('已经出过正文就不再重发，如实报出失败', async () => {
+    const { proc, fake, events } = launch({ prompts: [{ events: [text('半截')], error: failure }] }, { timing: retryTiming })
+    proc.sendInitialize()
+    await proc.initializationPromise()
+    proc.sendUserText('你好')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'result')[0].is_error).toBe(true)
+    expect(promptsOf(fake.log()).length).toBe(1)
+  })
+
+  test('其它错误不重发', async () => {
+    const { proc, fake, events } = launch({ prompts: [{ error: { code: -32603, message: 'model overloaded' } }] }, { timing: retryTiming })
+    proc.sendInitialize()
+    await proc.initializationPromise()
+    proc.sendUserText('你好')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'result')[0].is_error).toBe(true)
+    expect(promptsOf(fake.log()).length).toBe(1)
+  })
+})
