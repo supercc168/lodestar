@@ -25,7 +25,7 @@
 | `inbound-message.ts` | 入站 freshness + native image/file/media 资源映射（视频走 `file_key`，失败可见回执）。 |
 | `session-worktree.ts` | `wt` session 侧编排：项目名/目录约定、额外 worktree instructions 注入、列表卡、建群/入群和解散回调。 |
 | `session-model.ts` | `model` 面板流程：通过 Codex app-server 动态拉取模型列表、选择模型和 reasoning effort、持久化 session 选择。 |
-| `session-compact.ts` | 手动 `compact` 命令流程：发起 app-server 上下文压缩、监听完成事件和 token usage 快照、更新状态卡。 |
+| `session-compact.ts` | 手动 `compact` 命令与 Codex+bili 体积触发自动压缩流程：发起 app-server 上下文压缩、监听完成事件和 token usage 快照、更新状态卡。 |
 | `session-tools.ts` | 工具调用面板、工具结果自动发文件和换卡后的工具面板重建逻辑；连续 Read / 连续 Edit 系(Edit/MultiEdit/NotebookEdit)各自合并成单个批次面板。 |
 | `tool-failure-loop.ts` | Claude/Codex 共用的连续相同失败检测器：稳定序列化工具 input + 错误后生成指纹，第 2 次纠错、第 3 次熔断；纯状态逻辑，不做 I/O。 |
 | `session-ask.ts` | Codex `AskUserQuestion` 交互流程，处理按钮、自定义回答和权限 request 回填。 |
@@ -37,7 +37,7 @@
 | `agent-process.ts` | 统一 agent 后端接口：定义 `AgentProcess`（`EventEmitter`）、`AgentProvider = 'codex' \| 'claude'`、统一 `AgentProcessEventMap`、Claude reasoning effort 集合（`low`/`medium`/`high`/`xhigh`/`max`，默认 `max`）和 `providerFromModel` 等 provider 辅助；`CodexProcess` 与 `ClaudeAgentProcess` 都实现该接口。 |
 | `codex-process.ts` | 实现 `AgentProcess` 的 Codex 后端：启动 `codex app-server --listen stdio://`，处理 JSON-RPC 请求、通知、工具权限、模型列表/settings、thread 启停和 app-server 事件映射。 |
 | `codex-usage.ts` | 解析 app-server token usage payload，并计算 per-turn absolute total 差值与有效 token。 |
-| `codex-compaction.ts` | 解析多种 app-server / raw response context compaction 事件，并输出统一 `ContextCompactedNotification`。 |
+| `codex-compaction.ts` | 解析多种 app-server / raw response context compaction 事件并输出统一 `ContextCompactedNotification`；提供分块 O(1) 内存的 `CodexRolloutSizeTracker` 统计自上次 `compacted` 记录以来的 `response_item` 字节数。 |
 | `claude-agent-process.ts` | 实现 `AgentProcess` 的 Claude 后端：用 `@anthropic-ai/claude-agent-sdk` 的 `query({ prompt: AsyncIterable })` streaming-input 长驻进程，把 SDK message（`system/init`、assistant text/tool_use、`tool_result`、`result`、`compact_boundary`）映射为统一 Session 事件；`permissionMode: default` + `canUseTool` 回调：`AskUserQuestion` 经 canUseTool 下发、host 拦下渲染卡片并回填 answers，其余工具秒放；`PostToolUseFailure` 在第 2 次相同失败时注入纠错上下文；启动前 `assertClaudeCodeAvailable` 检查 `claude` 可执行文件。 |
 | `claude-models.ts` | Claude model profile：内置 Fable/Opus 登录档与 `glm` / `grokcc` API 档，可由 `config.toml` 的 `[claude.models.*]` 覆盖/新增；`resolveClaudeSdkModel` 返回当前档位的真实 SDK model id。spawn 时第一方 alias 按飞书主力（Fable 或 Opus）+ light Sonnet 5 注入（选 Opus 不注入 Fable），第三方 API 档的四个 alias 全部锁回当前 model；CatCodex 使用网关兼容 `xhigh` 并禁用 Claude adaptive thinking（无痕 wuhen 档位已下线，旧 `[claude.models.grok]` 不再产生固定档位）。 |
 | `codex-models.ts` | Codex API model profile：解析 `[codex.models.*]`，生成隔离的 app-server provider、wire API、真实 model id 与 key env。真实 model id 为 `grok-*` 的旧 profile 只用于识别迁移，不进入 picker/TokenSource，Codex spawn 边界直接拒绝。 |

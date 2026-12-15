@@ -570,6 +570,7 @@ describe('TOML scalar parsing', () => {
       origin: 'http://127.0.0.1:8787',
       codex: true,
       agy: false,
+      codexCompactMib: 256,
     })
 
     const custom = loadFreshConfig(`
@@ -578,6 +579,7 @@ describe('TOML scalar parsing', () => {
       origin = "http://localhost:18787/"
       codex = false
       agy = true
+      codex_compact_mib = 300
     `)
     expect(custom.exitCode, custom.stderr).toBe(0)
     expect(JSON.parse(custom.stdout).bili).toEqual({
@@ -585,7 +587,12 @@ describe('TOML scalar parsing', () => {
       origin: 'http://localhost:18787',
       codex: false,
       agy: true,
+      codexCompactMib: 300,
     })
+
+    const disabledAutoCompact = loadFreshConfig('[bili]\ncodex_compact_mib = 0')
+    expect(disabledAutoCompact.exitCode, disabledAutoCompact.stderr).toBe(0)
+    expect(JSON.parse(disabledAutoCompact.stdout).bili.codexCompactMib).toBe(0)
 
     const badEnabled = loadFreshConfig('[bili]\nenabled = "yes"')
     expect(badEnabled.exitCode).not.toBe(0)
@@ -598,6 +605,12 @@ describe('TOML scalar parsing', () => {
     const badAgy = loadFreshConfig('[bili]\nagy = "yes"')
     expect(badAgy.exitCode).not.toBe(0)
     expect(badAgy.stderr).toContain('[bili].agy must be true or false')
+
+    for (const badMib of ['-1', '12.5', '513', '"256mib"', '"abc"']) {
+      const bad = loadFreshConfig(`[bili]\ncodex_compact_mib = ${badMib}`)
+      expect(bad.exitCode, badMib).not.toBe(0)
+      expect(bad.stderr).toContain('[bili].codex_compact_mib must be an integer between 0 and 512')
+    }
 
     for (const badOrigin of [
       'https://user:pass@127.0.0.1:8787',

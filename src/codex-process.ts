@@ -28,6 +28,7 @@ import { prepareCodexInputPolicyCatalog, type CodexInputPolicyCatalog } from './
 import { assertCodexProviderIsolated, codexProjectTrustArgs } from './codex-config'
 import { terminateProcessTree } from './process-tree'
 import {
+  CodexRolloutSizeTracker,
   contextCompactionNoticeFromMessage,
   contextCompactionNoticeFromNotification,
   logUnhandledAppServerEvent,
@@ -578,6 +579,9 @@ export class CodexProcess extends EventEmitter {
   private rolloutLineRemainder = ''
   private rolloutDecoder = new StringDecoder('utf8')
   private emittedImageGenerationIds = new Set<string>()
+  // ── 体积触发的自动压缩:自上次 compacted 记录以来的 rollout 活跃字节数(懒初始化兼容 Object.create 探针) ──
+  private rolloutSizeTracker?: CodexRolloutSizeTracker
+  readonly biliRouted: boolean = false
   // ── Codex 多 agent(ultra 并行编排)状态机(cf41941)──────────────────
   // agentThreadId → 展示名(agentPath 末段,spawn 那刻从 subAgentActivity /
   // collabAgentToolCall 抓取)。仅用于 bg_task_* 事件的 description。
@@ -633,6 +637,7 @@ export class CodexProcess extends EventEmitter {
     const biliApplied = opts.enableBili
       ? applyBiliToCodexLaunch({ env: rawSpawnEnv, apiProvider: opts.apiProvider }, currentBiliCodexRoute())
       : { env: rawSpawnEnv, apiProvider: opts.apiProvider, extraArgs: [] as string[], routed: false }
+    this.biliRouted = biliApplied.routed
     const effectiveApiProvider = biliApplied.apiProvider
     const spawnEnv = biliApplied.env
     const providerArgs = effectiveApiProvider ? codexApiProviderArgs(effectiveApiProvider)
@@ -1730,6 +1735,24 @@ export class CodexProcess extends EventEmitter {
     })
   }
 
+  /**
+   * Active rollout history size in bytes since the last Codex native compaction.
+   *
+   * Codex app-server re-sends the full thread history on every turn. When
+   * routed through bili, bili must decode the uncompressed request body into a
+   * JS string before folding, which crashes V8 once it crosses ~512 MiB
+   * (`0x1fffffe8`). Measuring `response_item` bytes after the last `compacted`
+   * record (using chunked O(1)-memory scanning) lets Session trigger native
+   * compaction before the next full resend hits that wall.
+   */
+  async historyBytesSinceCompaction(): Promise<number | null> {
+    const filePath = this.conversationRolloutPath
+      ?? this.rolloutFilePath
+      ?? (this.sessionId ? findCodexRolloutFile(this.sessionId) : null)
+    if (!filePath) return null
+    return (this.rolloutSizeTracker ??= new CodexRolloutSizeTracker()).measure(filePath)
+  }
+
   private withSessionId(notice: ContextCompactedNotification): ContextCompactedNotification {
     const sessionId = notice.sessionId ?? this.sessionId ?? undefined
     return sessionId ? { ...notice, sessionId } : notice
@@ -2069,6 +2092,7 @@ export class CodexProcess extends EventEmitter {
     }
     this.sessionId = thread.id
     this.conversationRolloutPath = rolloutPath
+    this.rolloutSizeTracker?.reset(rolloutPath)
     // Resume requires an existing rollout and fork materializes its own rollout
     // before the RPC returns. Only fresh thread/start is still an in-memory id.
     this.conversationResumable = false

@@ -55,6 +55,11 @@ export interface BiliConfig {
    *  bili's Google wire-mode streaming / fold-reconcile can drop `thoughtSignature`
    *  on parallel `functionCall` parts and trigger 400 INVALID_ARGUMENT). */
   agy: boolean
+  /** Auto-compact Codex sessions routed through bili once active rollout history
+   *  since the last compaction reaches this size in MiB (default 256; 0 disables).
+   *  Prevents Codex full-history resends (e.g. accumulated inline base64 images)
+   *  from crossing V8's ~512 MiB string ceiling inside bili. */
+  codexCompactMib: number
 }
 
 export interface LodestarConfig {
@@ -622,6 +627,22 @@ export function loadConfig(): LodestarConfig {
     throw new ConfigError(`lodestar: [bili].agy must be true or false, got "${t.bili?.agy}"`)
   }
   const biliAgy = biliAgyRaw === 'true'
+  const biliCodexCompactMibRaw = t.bili?.codex_compact_mib?.trim()
+  let biliCodexCompactMib = 256
+  if (biliCodexCompactMibRaw !== undefined && biliCodexCompactMibRaw !== '') {
+    if (!/^\d+$/.test(biliCodexCompactMibRaw)) {
+      throw new ConfigError(
+        `lodestar: [bili].codex_compact_mib must be an integer between 0 and 512, got "${t.bili?.codex_compact_mib}"`,
+      )
+    }
+    const parsed = Number(biliCodexCompactMibRaw)
+    if (!Number.isSafeInteger(parsed) || parsed > 512) {
+      throw new ConfigError(
+        `lodestar: [bili].codex_compact_mib must be an integer between 0 and 512, got "${t.bili?.codex_compact_mib}"`,
+      )
+    }
+    biliCodexCompactMib = parsed
+  }
   const biliOriginRaw = (t.bili?.origin ?? 'http://127.0.0.1:8787').trim()
   let biliOrigin: string
   try {
@@ -666,7 +687,7 @@ export function loadConfig(): LodestarConfig {
     deepseek_harness: deepseekHarnessSection(),
     token_sources: tokenSourceSections(),
     relays: relaySections(),
-    bili: { enabled: biliEnabled, origin: biliOrigin, codex: biliCodex, agy: biliAgy },
+    bili: { enabled: biliEnabled, origin: biliOrigin, codex: biliCodex, agy: biliAgy, codexCompactMib: biliCodexCompactMib },
     ...(Object.keys(agentAdmission).length ? { agent: agentAdmission } : {}),
   }
 }

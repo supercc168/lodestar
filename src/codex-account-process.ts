@@ -101,6 +101,7 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
   get lastContextWindow() { return this.inner?.lastContextWindow ?? null }
   get lastContextTokens() { return this.inner?.lastContextTokens ?? null }
   get turnRetry() { return this.ownRetry ?? this.inner?.turnRetry ?? null }
+  get biliRouted() { return this.inner?.biliRouted === true }
   sourceRevision() { return this.revision }
   codexAccountSelectionMode(): 'automatic' | 'manual' | null {
     return this.selected ? this.selected.state === 'manual' ? 'manual' : 'automatic' : null
@@ -432,6 +433,11 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
     if (!child?.isAlive()) return 0
     if (!child.backgroundProcessCount) throw new Error('Codex 后台终端接口 MISS')
     return child.backgroundProcessCount()
+  }
+  async historyBytesSinceCompaction(): Promise<number | null> {
+    const child = this.inner
+    if (!child?.isAlive() || !child.historyBytesSinceCompaction) return null
+    return child.historyBytesSinceCompaction()
   }
   private respondingChild(): AgentProcess {
     if (!this.inner?.isAlive() || this.lifetime.signal.aborted) throw new Error('Codex 请求所属进程已退出')

@@ -25,6 +25,8 @@ class Child extends EventEmitter {
   lastUsage = null; lastTotalUsage = null; lastContextWindow = null; lastContextTokens = null
   lastResult: any = { is_error: false }
   alive = true; resumable = true; failKill = false
+  biliRouted = false
+  historyBytes: number | null = null
   sent: Array<{ text: string; files?: string[] }> = []
   barrier: Promise<void> | null = null
   constructor(readonly launch: ConversationLaunch, private readonly order: string[], readonly id: string) { super() }
@@ -33,6 +35,7 @@ class Child extends EventEmitter {
   isAlive() { return this.alive }
   isConversationResumable() { return this.resumable }
   conversationMaterializationBarrier() { return this.barrier }
+  async historyBytesSinceCompaction() { return this.historyBytes }
   sendUserText(text: string, files?: string[]) { this.sent.push({ text, files }); this.emit('turn_started', { turn_id: 'turn', thread_id: this.sessionId }) }
   sendInterrupt() { this.order.push(`interrupt:${this.id}`) }
   async kill() {
@@ -438,5 +441,15 @@ describe('Codex account process ownership and recovery', () => {
     expect(h.children[1].sent).toEqual([])
     expect(h.results).toHaveLength(1); expect(h.results[0].subtype).toBe('interrupted')
     expect(h.proc.isAlive()).toBe(false)
+  })
+  test('forwards biliRouted and historyBytesSinceCompaction to the active child', async () => {
+    const h = harness()
+    expect(h.proc.biliRouted).toBe(false)
+    expect(await h.proc.historyBytesSinceCompaction()).toBeNull()
+    await h.proc.initializationPromise()
+    h.children[0].biliRouted = true
+    h.children[0].historyBytes = 280 * 1024 * 1024
+    expect(h.proc.biliRouted).toBe(true)
+    expect(await h.proc.historyBytesSinceCompaction()).toBe(280 * 1024 * 1024)
   })
 })

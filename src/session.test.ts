@@ -9861,6 +9861,246 @@ describe('Session compact command cancellation', () => {
   })
 })
 
+describe('Codex bili rollout-size automatic compaction', () => {
+  const footers = () => calls
+    .filter(call => call.method === 'PUT' && call.path.endsWith('/elements/footer'))
+    .map(call => JSON.parse(call.body.element).content as string)
+
+  class BiliCodexFakeProc extends EventEmitter {
+    readonly provider = 'codex' as const
+    readonly tokenSourceId = 'codex-sub'
+    sessionId = 'thread_bili_auto'
+    lastModel = 'gpt-6.3-astra'
+    lastEffort = 'persistent' as const
+    lastUsage = null
+    lastTotalUsage = null
+    lastContextWindow = 828_400
+    lastContextTokens = 200_000
+    lastResult: any = { cost_usd: null, cost_delta_usd: null, duration_ms: 100, num_turns: 1, usage: null, subtype: 'success', is_error: false }
+    turnRetry = null
+    biliRouted = true
+    alive = true
+    historyBytes: number | null = 0
+    compactCalls = 0
+    interrupts = 0
+    kills = 0
+    sentTexts: string[] = []
+    compactBehavior: 'succeed' | 'fail' | 'hang' = 'succeed'
+    postCompactBytes = 400_000
+    isAlive(): boolean { return this.alive }
+    isConversationResumable(): boolean { return true }
+    async historyBytesSinceCompaction(): Promise<number | null> { return this.historyBytes }
+    sendUserText(text: string): any {
+      this.sentTexts.push(text)
+      return {
+        kind: 'turn_start_pending',
+        provider: 'codex',
+        deliveryId: `d-${this.sentTexts.length}`,
+        threadId: this.sessionId,
+        settlement: Promise.resolve({
+          kind: 'ack',
+          deliveryId: `d-${this.sentTexts.length}`,
+          threadId: this.sessionId,
+          turnId: `t-${this.sentTexts.length}`,
+        }),
+      }
+    }
+    sendInterrupt(): void {
+      this.interrupts++
+      if (this.compactBehavior === 'hang') {
+        this.emit('error', new Error('Compaction canceled.'))
+      }
+    }
+    async kill(): Promise<void> {
+      this.kills++
+      this.alive = false
+      this.emit('exit', { code: 0, signal: null, expected: true })
+    }
+    async compactThread(): Promise<void> {
+      this.compactCalls++
+      if (this.compactBehavior === 'fail') {
+        throw new Error('upstream 502')
+      }
+      if (this.compactBehavior === 'hang') {
+        return
+      }
+      this.historyBytes = this.postCompactBytes
+      queueMicrotask(() => {
+        this.emit('token_usage', {
+          usage: { input_tokens: 40_000, cached_input_tokens: 0, output_tokens: 0, total_tokens: 40_000 },
+          totalUsage: { input_tokens: 40_000, cached_input_tokens: 0, output_tokens: 0, total_tokens: 40_000 },
+          contextWindow: 828_400,
+          threadId: this.sessionId,
+          turnId: `compact-${this.compactCalls}`,
+        })
+        this.emit('context_compacted', {
+          phase: 'end',
+          threadId: this.sessionId,
+          turnId: `compact-${this.compactCalls}`,
+        })
+      })
+    }
+    emitCleanResult(): void {
+      this.lastResult = { cost_usd: null, cost_delta_usd: null, duration_ms: 100, num_turns: 1, usage: null, subtype: 'success', is_error: false }
+      this.emit('result', { ...this.lastResult })
+    }
+    emitErrorResult(): void {
+      this.lastResult = { cost_usd: null, cost_delta_usd: null, duration_ms: 100, num_turns: 1, usage: null, subtype: 'error', is_error: true }
+      this.emit('result', { ...this.lastResult, error: 'boom' })
+    }
+  }
+
+  function wireBiliCodexSession(name: string) {
+    const session = new Session(name, 'chat_id') as any
+    const proc = new BiliCodexFakeProc()
+    session.selectedProvider = 'codex'
+    session.selectedTokenSourceId = 'codex-sub'
+    session.selectedModel = 'gpt-6.3-astra'
+    session.selectedEffort = 'persistent'
+    session.wireProc(proc)
+    session.status = 'working'
+    session.initCount = 1
+    return { session, proc }
+  }
+
+  test('triggers auto-compact at idle turn end when bili-routed Codex history crosses threshold and re-arms after compaction', async () => {
+    const prevMib = config.bili.codexCompactMib
+    config.bili.codexCompactMib = 1
+    const { session, proc } = wireBiliCodexSession('bili-auto-compact-ok')
+    try {
+      // Below threshold: no compaction.
+      proc.historyBytes = 500 * 1024
+      proc.emitCleanResult()
+      await new Promise(r => setTimeout(r, 30))
+      expect(proc.compactCalls).toBe(0)
+
+      // Crosses 1 MiB threshold: auto-compacts cleanly and resets historyBytes below threshold.
+      proc.historyBytes = 2 * 1024 * 1024
+      proc.emitCleanResult()
+      await new Promise(r => setTimeout(r, 60))
+      expect(proc.compactCalls).toBe(1)
+      expect(session.manualContextCompactionPending).toBe(false)
+      expect(footers().some(content => content.includes('✅ 上下文已自动压缩（2 MiB）'))).toBe(true)
+
+      // Next cycle crosses 1 MiB again: re-armed after prior compaction dropped below threshold.
+      proc.historyBytes = 2 * 1024 * 1024
+      proc.emitCleanResult()
+      await new Promise(r => setTimeout(r, 60))
+      expect(proc.compactCalls).toBe(2)
+    } finally {
+      config.bili.codexCompactMib = prevMib
+      session.dispose()
+    }
+  })
+
+  test('skips auto-compact when not bili-routed, when disabled (0), or on error turns', async () => {
+    const prevMib = config.bili.codexCompactMib
+    config.bili.codexCompactMib = 1
+    const { session, proc } = wireBiliCodexSession('bili-auto-compact-skip')
+    try {
+      proc.historyBytes = 5 * 1024 * 1024
+
+      proc.biliRouted = false
+      proc.emitCleanResult()
+      await new Promise(r => setTimeout(r, 30))
+      expect(proc.compactCalls).toBe(0)
+
+      proc.biliRouted = true
+      config.bili.codexCompactMib = 0
+      proc.emitCleanResult()
+      await new Promise(r => setTimeout(r, 30))
+      expect(proc.compactCalls).toBe(0)
+
+      config.bili.codexCompactMib = 1
+      proc.emitErrorResult()
+      await new Promise(r => setTimeout(r, 30))
+      expect(proc.compactCalls).toBe(0)
+    } finally {
+      config.bili.codexCompactMib = prevMib
+      session.dispose()
+    }
+  })
+
+  test('backs off after failed auto-compact until history grows by at least the retrigger delta', async () => {
+    const prevMib = config.bili.codexCompactMib
+    config.bili.codexCompactMib = 1
+    const { session, proc } = wireBiliCodexSession('bili-auto-compact-backoff')
+    try {
+      proc.compactBehavior = 'fail'
+      proc.historyBytes = 2 * 1024 * 1024
+      proc.emitCleanResult()
+      await new Promise(r => setTimeout(r, 50))
+      expect(proc.compactCalls).toBe(1)
+      expect(footers().some(content => content.includes('❌ 自动上下文压缩失败: upstream 502'))).toBe(true)
+
+      // Same or slightly larger size does not loop.
+      proc.historyBytes = 2 * 1024 * 1024 + 256 * 1024
+      proc.emitCleanResult()
+      await new Promise(r => setTimeout(r, 40))
+      expect(proc.compactCalls).toBe(1)
+
+      // Growing past retrigger delta (min(32 MiB, threshold=1 MiB) = 1 MiB) allows retry.
+      proc.compactBehavior = 'succeed'
+      proc.historyBytes = 3 * 1024 * 1024
+      proc.emitCleanResult()
+      await new Promise(r => setTimeout(r, 60))
+      expect(proc.compactCalls).toBe(2)
+    } finally {
+      config.bili.codexCompactMib = prevMib
+      session.dispose()
+    }
+  })
+
+  test('session.stop cancels an in-flight auto-compact instead of deadlocking', async () => {
+    const prevMib = config.bili.codexCompactMib
+    config.bili.codexCompactMib = 1
+    const { session, proc } = wireBiliCodexSession('bili-auto-compact-stop')
+    try {
+      proc.compactBehavior = 'hang'
+      proc.historyBytes = 2 * 1024 * 1024
+      proc.emitCleanResult()
+      await new Promise(r => setTimeout(r, 40))
+      expect(session.manualContextCompactionPending).toBe(true)
+
+      await session.stop('测试停止', { announce: false })
+      expect(proc.interrupts).toBeGreaterThanOrEqual(1)
+      expect(session.manualContextCompactionPending).toBe(false)
+      expect(footers().some(content => content.includes('🛑 上下文压缩已取消'))).toBe(true)
+    } finally {
+      config.bili.codexCompactMib = prevMib
+      session.dispose()
+    }
+  })
+
+  test('a user message arriving during auto-compact waits until compaction settles before sending', async () => {
+    const prevMib = config.bili.codexCompactMib
+    config.bili.codexCompactMib = 1
+    const { session, proc } = wireBiliCodexSession('bili-auto-compact-user-msg')
+    try {
+      proc.compactBehavior = 'hang'
+      proc.historyBytes = 2 * 1024 * 1024
+      proc.emitCleanResult()
+      await new Promise(r => setTimeout(r, 40))
+      expect(session.manualContextCompactionPending).toBe(true)
+
+      const userTurn = session.onUserMessage('压缩完继续', [], 'ou_user', 'om_after_auto_compact')
+      await new Promise(r => setTimeout(r, 20))
+      // Must not dispatch user text while compaction is still running.
+      expect(proc.sentTexts).toEqual([])
+
+      // Complete the compaction; the queued user message should then proceed cleanly.
+      proc.historyBytes = 400_000
+      proc.emit('context_compacted', { phase: 'end', threadId: proc.sessionId, turnId: 'compact-1' })
+      await userTurn
+      expect(session.manualContextCompactionPending).toBe(false)
+      expect(proc.sentTexts).toEqual(['压缩完继续'])
+    } finally {
+      config.bili.codexCompactMib = prevMib
+      session.dispose()
+    }
+  })
+})
+
 describe('Session automatic context compaction events', () => {
   test('deduplicates repeated completion for the same compaction item', async () => {
     const session = new Session('compact-dedupe', 'chat_id') as any

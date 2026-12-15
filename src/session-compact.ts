@@ -158,6 +158,85 @@ function compactContextWindowLabel(snapshot: ContextUsageSnapshot | null): strin
   return ` · 🧠 ${rawContextPercentLabel(tokens, limit)} (${contextTokenRatioLabel(tokens, limit)})`
 }
 
+export type StandaloneCompactionOutcome = 'compacted' | 'nothing' | 'cancelled' | 'failed' | 'skipped'
+
+interface CompactionCardLabels {
+  initial(threadLabel: string): string
+  dispatched: string
+  waiting: string
+  done(doneThread: string, contextLabel: string): string
+  failed(reason: string): string
+}
+
+function formatByteSize(bytes: number): string {
+  const mib = bytes / (1024 * 1024)
+  if (mib >= 1) return `${Math.round(mib)} MiB`
+  return `${Math.max(1, Math.round(bytes / 1024))} KiB`
+}
+
+async function executeStandaloneCompaction(
+  s: Session,
+  proc: AgentProcess,
+  labels: CompactionCardLabels,
+): Promise<Exclude<StandaloneCompactionOutcome, 'skipped'>> {
+  const threadLabel = proc.sessionId ? diagnosticIdLabel(proc.sessionId) : ''
+  const initialStatus = s.withModel(labels.initial(threadLabel))
+  // 开状态卡期间到达的 stop、kill、restart、clear 同样在到达时取消这次压缩（cancelCompactionOnArrival 看这个
+  // 标记），所以开卡之前就占位；压缩还没发出时取消只记号，开卡回来即以「已取消」收尾、不再发起。
+  s.manualContextCompactionPending = true
+  s.manualContextCompactionCancelled = false
+  let statusCard: Awaited<ReturnType<Session['openStatusCard']>>
+  try { statusCard = await s.openStatusCard('compact', initialStatus, 'orange') }
+  catch (error) {
+    s.manualContextCompactionPending = false
+    throw error
+  }
+  const finishStatus = async (status: string) => {
+    if (statusCard) await s.closeStatusCard(statusCard, status)
+    else await feishu.sendText(s.chatId, status)
+  }
+  if (s.manualContextCompactionCancelled) {
+    s.manualContextCompactionPending = false
+    await finishStatus('🛑 上下文压缩已取消')
+    return 'cancelled'
+  }
+  const watch = watchManualCompaction(proc)
+  const usageWatch = watchManualCompactionUsage(proc, proc.sessionId)
+  try {
+    s.setStatusCard(statusCard, s.withModel(labels.dispatched))
+    s.manualContextCompactionDispatched = true
+    await proc.compactThread()
+    s.setStatusCard(statusCard, s.withModel(labels.waiting))
+    const notice = await watch.promise
+    // Antigravity 压缩后的 usage_update 报的是压缩这次调用的用量，不是压缩后的上下文；真实占用要等下一轮的读数，
+    // 所以完成状态不附 🧠，也没有可等的用量快照。
+    const contextLabel = proc.provider === 'agy'
+      ? ''
+      : compactContextWindowLabel(await usageWatch.waitFor(notice, CONTEXT_USAGE_AFTER_COMPACT_WAIT_MS))
+    const doneThread = notice.threadId ? ` thread=${diagnosticIdLabel(notice.threadId)}` : ''
+    await finishStatus(s.withModel(labels.done(doneThread, contextLabel)))
+    return 'compacted'
+  } catch (e) {
+    watch.cancel()
+    if (e instanceof NothingToCompactError) {
+      await finishStatus(s.withModel(`ⓘ ${e.message}`))
+      return 'nothing'
+    } else if (s.manualContextCompactionCancelled && /cancel|interrupt|abort|exited/i.test(messageOf(e))) {
+      // Only an outcome the cancellation produced is shown as cancelled; a backend that
+      // ignored the interrupt and then failed for another reason reports that reason.
+      await finishStatus('🛑 上下文压缩已取消')
+      return 'cancelled'
+    } else {
+      await finishStatus(labels.failed(messageOf(e)))
+      return 'failed'
+    }
+  } finally {
+    usageWatch.cancel()
+    s.manualContextCompactionPending = false
+    s.manualContextCompactionDispatched = false
+  }
+}
+
 export async function runCompactCommand(s: Session): Promise<void> {
   s.clearStaleIdleQueueState('compact')
   // 旧进程未确认退出时会话已阻断，普通消息不送，压缩同样不发：等一个已判定停不下来的进程会一直占住本群队列。
@@ -208,57 +287,48 @@ export async function runCompactCommand(s: Session): Promise<void> {
     return
   }
 
-  const proc = s.proc
-  const threadLabel = proc.sessionId ? diagnosticIdLabel(proc.sessionId) : ''
-  const initialStatus = s.withModel(threadLabel ? `🧠 压缩上下文 thread=${threadLabel}` : '🧠 压缩上下文…')
-  // 开状态卡期间到达的 stop、kill、restart、clear 同样在到达时取消这次压缩（cancelCompactionOnArrival 看这个
-  // 标记），所以开卡之前就占位；压缩还没发出时取消只记号，开卡回来即以「已取消」收尾、不再发起。
-  s.manualContextCompactionPending = true
-  s.manualContextCompactionCancelled = false
-  let statusCard: Awaited<ReturnType<Session['openStatusCard']>>
-  try { statusCard = await s.openStatusCard('compact', initialStatus, 'orange') }
-  catch (error) {
-    s.manualContextCompactionPending = false
-    throw error
+  await executeStandaloneCompaction(s, s.proc, {
+    initial: threadLabel => (threadLabel ? `🧠 压缩上下文 thread=${threadLabel}` : '🧠 压缩上下文…'),
+    dispatched: '🧠 发起上下文压缩',
+    waiting: '⏳ 等待压缩完成事件',
+    done: (doneThread, contextLabel) => `✅ 上下文已压缩${doneThread}${contextLabel}`,
+    failed: reason => `❌ 上下文压缩失败: ${reason}`,
+  })
+}
+
+/**
+ * Trigger standalone compaction automatically at an idle turn boundary (e.g.
+ * when a bili-routed Codex rollout grows close to bili's 512 MiB string wall).
+ * Unlike manual `cm`, any unmet precondition returns `'skipped'` quietly
+ * instead of posting a warning card into the chat.
+ */
+export async function runAutoCompact(
+  s: Session,
+  opts: { activeBytes: number },
+): Promise<StandaloneCompactionOutcome> {
+  s.clearStaleIdleQueueState('compact')
+  const noActiveTurn = !s.currentTurn && !s.bgResumeCardless && s.pendingUserMessageCount === 0
+    && s.pendingMidTurnMsgs.length === 0 && !s.openingTurn
+  if (
+    s.blockedProcessMessage()
+    || !s.isRunning()
+    || !s.proc
+    || !noActiveTurn
+    || s.modelSettingsBlockReason()
+    || s.manualContextCompactionPending
+  ) {
+    return 'skipped'
   }
-  const finishStatus = async (status: string) => {
-    if (statusCard) await s.closeStatusCard(statusCard, status)
-    else await feishu.sendText(s.chatId, status)
-  }
-  if (s.manualContextCompactionCancelled) {
-    s.manualContextCompactionPending = false
-    await finishStatus('🛑 上下文压缩已取消')
-    return
-  }
-  const watch = watchManualCompaction(proc)
-  const usageWatch = watchManualCompactionUsage(proc, proc.sessionId)
-  try {
-    s.setStatusCard(statusCard, s.withModel('🧠 发起上下文压缩'))
-    s.manualContextCompactionDispatched = true
-    await proc.compactThread()
-    s.setStatusCard(statusCard, s.withModel('⏳ 等待压缩完成事件'))
-    const notice = await watch.promise
-    // Antigravity 压缩后的 usage_update 报的是压缩这次调用的用量，不是压缩后的上下文；真实占用要等下一轮的读数，
-    // 所以完成状态不附 🧠，也没有可等的用量快照。
-    const contextLabel = proc.provider === 'agy'
-      ? ''
-      : compactContextWindowLabel(await usageWatch.waitFor(notice, CONTEXT_USAGE_AFTER_COMPACT_WAIT_MS))
-    const doneThread = notice.threadId ? ` thread=${diagnosticIdLabel(notice.threadId)}` : ''
-    await finishStatus(s.withModel(`✅ 上下文已压缩${doneThread}${contextLabel}`))
-  } catch (e) {
-    watch.cancel()
-    if (e instanceof NothingToCompactError) {
-      await finishStatus(s.withModel(`ⓘ ${e.message}`))
-    } else if (s.manualContextCompactionCancelled && /cancel|interrupt|abort|exited/i.test(messageOf(e))) {
-      // Only an outcome the cancellation produced is shown as cancelled; a backend that
-      // ignored the interrupt and then failed for another reason reports that reason.
-      await finishStatus('🛑 上下文压缩已取消')
-    } else {
-      await finishStatus(`❌ 上下文压缩失败: ${messageOf(e)}`)
-    }
-  } finally {
-    usageWatch.cancel()
-    s.manualContextCompactionPending = false
-    s.manualContextCompactionDispatched = false
-  }
+  const sizeLabel = formatByteSize(opts.activeBytes)
+  return executeStandaloneCompaction(s, s.proc, {
+    initial: threadLabel => (
+      threadLabel
+        ? `🧠 会话历史达 ${sizeLabel}，自动压缩上下文 thread=${threadLabel}`
+        : `🧠 会话历史达 ${sizeLabel}，自动压缩上下文…`
+    ),
+    dispatched: `🧠 发起自动上下文压缩（${sizeLabel}）`,
+    waiting: '⏳ 等待自动压缩完成事件',
+    done: (doneThread, contextLabel) => `✅ 上下文已自动压缩（${sizeLabel}）${doneThread}${contextLabel}`,
+    failed: reason => `❌ 自动上下文压缩失败: ${reason}`,
+  })
 }
