@@ -8,7 +8,9 @@ import * as dshRuntimeModule from './dsh-runtime'
 // dsh-process-unit 对 ./dsh-runtime 做了进程级 mock.module(替身类只在它构造时才开闸)，
 // 这里取它暴露的真实类，保持与生产代码同一原型、import.meta.url 不变。
 const { dshGatesOnConnectionChain, dshProviderPatches, profileProvidesAskUser } = dshRuntimeModule
-const DshRuntime = ((dshRuntimeModule as any).__realDshRuntimeForTests ?? dshRuntimeModule.DshRuntime) as typeof dshRuntimeModule.DshRuntime
+const DshRuntime = ((dshRuntimeModule.DshRuntime as any).__realDshRuntimeForTests
+  ?? (dshRuntimeModule as any).__realDshRuntimeForTests
+  ?? dshRuntimeModule.DshRuntime) as typeof dshRuntimeModule.DshRuntime
 import * as logModule from './log'
 import * as processTree from './process-tree'
 

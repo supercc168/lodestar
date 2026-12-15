@@ -45,9 +45,9 @@ mock.module('./dsh-process', () => ({
     constructor(opts: any) { this.opts = opts }
   },
 }))
-const actualDshRuntime = await import('./dsh-runtime')
+const actualDshRuntime = { ...(await import('./dsh-runtime')) }
 mock.module('./dsh-runtime', () => ({
-  DshRuntime: actualDshRuntime.DshRuntime,
+  ...actualDshRuntime,
   queryDshRuntime: async (_opts: any, method: string, params: any = {}) => {
     dshCatalogQueries.push({ method, params })
     return dshCatalogRows
