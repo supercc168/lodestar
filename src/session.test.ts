@@ -7447,10 +7447,11 @@ describe('Session automatic file delivery', () => {
     }
   })
 
-  test('sends files up to exactly 30 MiB to chat and larger files to Drive within the same turn', () => {
+  test('sends files up to exactly 30 MiB to chat and larger files to Drive within the same turn', async () => {
     const session = new Session('mixed-files', 'chat') as any
-    const turn = turnState()
+    const turn = turnState('card_mixed_files')
     session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
     const cloudPaths: string[] = []
     session.createFileDeliveryForTurn = () => ({ add: (path: string) => cloudPaths.push(path), finish: async () => cloudPaths, cancel: () => false })
     const tiny = localFile('report.pdf', 1)
@@ -7460,8 +7461,12 @@ describe('Session automatic file delivery', () => {
     for (const path of [tiny, boundary, oversized, image, boundary, oversized]) session.sendOutboundPath(path, 'send marker')
     expect(sentLocalFiles).toEqual([['chat', tiny], ['chat', boundary], ['chat', image]])
     expect(cloudPaths).toEqual([oversized])
-    expect(turn.outboundSentPaths).toEqual(new Set([tiny, boundary, image]))
+    // Both channels count at the turn close, once delivered.
+    expect(turn.outboundSentPaths.size).toBe(0)
+    await session.closeTurnCard()
+    expect(turn.outboundSentPaths).toEqual(new Set([tiny, boundary, image, oversized]))
     expect(sentCards).toHaveLength(0)
+    expect(session.fileDeliveries.size).toBe(0)
   })
 
   test('small files never initialize Drive or require a delivery requester', () => {
