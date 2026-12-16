@@ -1,6 +1,6 @@
 {
   "name": "@supercc168/lodestar",
-  "version": "0.25.27",
+  "version": "0.25.29",
   "publishConfig": {
     "access": "public"
   },

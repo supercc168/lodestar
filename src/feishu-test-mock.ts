@@ -352,6 +352,7 @@ mock.module('./feishu', () => ({
   },
   urgentApp: async (messageId: string, openIds: string[]) => {
     urgentPushes.push([messageId, openIds])
+    return true
   },
   listSectionTasks: async (guid: string, completed?: boolean) => {
     listSectionTasksCalls.push([guid, completed])
