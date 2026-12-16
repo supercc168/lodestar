@@ -327,7 +327,6 @@ export function applyBiliToClaudeLaunch(
     ...input.env,
     ANTHROPIC_BASE_URL: wrapped,
     CLAUDE_CODE_GATEWAY_HINT_HEADERS: '1',
-    DISABLE_AUTO_COMPACT: '1',
   }
   mergeLoopbackNoProxy(nextEnv)
   const nextSettings: Settings | undefined = input.settings
@@ -337,7 +336,6 @@ export function applyBiliToClaudeLaunch(
           ...(settingsEnv ?? {}),
           ANTHROPIC_BASE_URL: wrapped,
           CLAUDE_CODE_GATEWAY_HINT_HEADERS: '1',
-          DISABLE_AUTO_COMPACT: '1',
         },
       }
     : undefined

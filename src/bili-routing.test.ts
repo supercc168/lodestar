@@ -156,11 +156,11 @@ describe('applyBiliToClaudeLaunch', () => {
     expect(result.routed).toBe(true)
     expect(result.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:8787/bili/https://api.anthropic.com')
     expect(result.env.CLAUDE_CODE_GATEWAY_HINT_HEADERS).toBe('1')
-    expect(result.env.DISABLE_AUTO_COMPACT).toBe('1')
+    expect(result.env.DISABLE_AUTO_COMPACT).toBeUndefined()
     expect(result.env.NO_PROXY).toContain('127.0.0.1')
     expect(result.settings?.env?.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:8787/bili/https://api.anthropic.com')
     expect(result.settings?.env?.CLAUDE_CODE_NO_MODEL_FALLBACK).toBe('1')
-    expect(result.settings?.env?.DISABLE_AUTO_COMPACT).toBe('1')
+    expect(result.settings?.env?.DISABLE_AUTO_COMPACT).toBeUndefined()
     expect(result.mcpServers?.bili).toEqual({
       type: 'stdio',
       command: SAMPLE_ROUTE.nodeCommand,
