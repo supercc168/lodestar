@@ -271,10 +271,6 @@ export interface AgentProcess extends EventEmitter {
    *  `background_tasks_changed` 电平,Codex 查询主线程后台终端。尚未收到电平时
    *  resolve undefined,调用方退回任务卡跟踪;读不到实时集合时 reject。 */
   backgroundProcessCount?(): Promise<number | undefined>
-  /** True when this process was launched routed through the local bili proxy. */
-  readonly biliRouted?: boolean
-  /** Codex only: raw rollout bytes of active model history accumulated since the last compaction. */
-  historyBytesSinceCompaction?(): Promise<number | null>
 }
 
 /** 跨后端模型目录条目:档位词表按后端放宽(Codex 的 none..ultra 与 DSH 的

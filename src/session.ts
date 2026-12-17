@@ -49,7 +49,6 @@ import { readCodexAccountUsage, readTokenSourceAccountUsage, tokenSourceUsageAcc
 import { claudeWeeklyUsageWindow } from './claude-usage'
 import { contextLimitFromAppServer, contextTokensFromUsage } from './context-window'
 import { extractAskUsrMarkers, extractSendMarkerPaths, isLodestarConfigFile, normalizeOutboundPath, scanSendMarkerPaths, stripAskUsrMarkers } from './outbound-markers'
-import { condenseAcpMarkers } from './acp-markers'
 import * as sessionMultimsg from './session-multimsg'
 import * as mathRender from './math-render'
 import type { TurnState, Status, SessionOpts, LastTurnDelta, CumStats } from './session-types'
@@ -903,10 +902,6 @@ export class Session {
   manualContextCompactionCancelled = false
   /** 已把 compact 交给后端；之前取消只标记。 */
   manualContextCompactionDispatched = false
-  /** Cooldown watermark per process after a failed/cancelled/residual Codex bili
-   *  auto-compaction so turn-end checks cannot loop on the same rollout size. */
-  private autoCompactBackoffBytes = new WeakMap<AgentProcess, number>()
-  private autoCompactInFlight = false
   /** Claude Code Task 工具(TaskCreate/Update/List/Get)的累积任务板。codex
    * 的 TodoWrite 一次就带完整列表,直接渲染即可;但 Claude Code 把它拆成 4
    * 个单点工具,只有 TaskList 才有完整快照。这里跨 turn / rotate 累积一份
@@ -2457,7 +2452,6 @@ export class Session {
         profile: feishu.projectProfileForDirectory(this.workDir),
         ...(process.env.LODESTAR_DISABLE_SKILL_SYNC === '1' ? {} : { managedSkillPluginPath: MANAGED_CLAUDE_PLUGIN_DIR }),
         hostEnv,
-        enableBili: true,
         // 凭据单入口:先 scrub ANTHROPIC_*/DSH_* 再注入本档 DEEPSEEK_*(D-08 双轨),
         // 与注册表 readUsage/spawnEnv 同一 factory 实现。
         transformEnv: base => source.spawnEnv(base),
@@ -5163,89 +5157,6 @@ export class Session {
 
   runCompactCommand(): Promise<void> {
     return sessionCompact.runCompactCommand(this)
-  }
-
-  private canAutoCompactCodexBili(proc: AgentProcess): boolean {
-    return !this.disposed
-      && this.proc === proc
-      && proc.isAlive()
-      && proc.provider === 'codex'
-      && proc.biliRouted === true
-      && !proc.turnRetry
-      && !this.stoppingProc
-      && !this.blockedProc
-      && !this.currentTurn
-      && !this.openingTurn
-      && !this.bgResumeCardless
-      && !this.manualContextCompactionPending
-      && this.pendingUserMessageCount === 0
-      && this.pendingMidTurnMsgs.length === 0
-      && this.pendingAsks.size === 0
-      && this.pendingPermissions.size === 0
-      && this.pendingHostAsks.size === 0
-      && this.modelSettingsBlockReason() === null
-  }
-
-  private async maybeAutoCompactCodexBili(
-    proc: AgentProcess,
-    cardClosing: Promise<void>,
-  ): Promise<void> {
-    const thresholdMib = config.bili?.codexCompactMib ?? 256
-    if (thresholdMib <= 0 || this.autoCompactInFlight) return
-    if (
-      this.disposed
-      || this.proc !== proc
-      || !proc.isAlive()
-      || proc.provider !== 'codex'
-      || proc.biliRouted !== true
-      || !proc.historyBytesSinceCompaction
-    ) return
-    this.autoCompactInFlight = true
-    try {
-      await cardClosing
-      if (!this.canAutoCompactCodexBili(proc)) return
-      const thresholdBytes = thresholdMib * 1024 * 1024
-      const activeBytes = await proc.historyBytesSinceCompaction()
-      if (activeBytes == null || activeBytes < thresholdBytes) {
-        if (activeBytes != null) this.autoCompactBackoffBytes.delete(proc)
-        return
-      }
-      const backoffBase = this.autoCompactBackoffBytes.get(proc)
-      const retriggerDelta = Math.min(32 * 1024 * 1024, thresholdBytes)
-      if (backoffBase !== undefined && activeBytes < backoffBase + retriggerDelta) {
-        return
-      }
-      await this.runLifecycle('auto-compact', async () => {
-        if (!this.canAutoCompactCodexBili(proc)) return
-        logDiagnostic('session: codex bili auto-compact triggered')
-        const outcome = await sessionCompact.runAutoCompact(this, { activeBytes })
-        if (outcome === 'compacted') {
-          const postBytes = await proc.historyBytesSinceCompaction?.().catch(() => null)
-          if (postBytes != null && postBytes < thresholdBytes) {
-            this.autoCompactBackoffBytes.delete(proc)
-          } else {
-            this.autoCompactBackoffBytes.set(proc, Math.max(activeBytes, postBytes ?? activeBytes))
-          }
-        } else if (outcome === 'failed' || outcome === 'cancelled' || outcome === 'nothing') {
-          this.autoCompactBackoffBytes.set(proc, activeBytes)
-        }
-      })
-      if (
-        !this.disposed
-        && this.proc === proc
-        && proc.isAlive()
-        && !this.stoppingProc
-        && !this.blockedProc
-        && !this.currentTurn
-        && !this.openingTurn
-        && !this.manualContextCompactionPending
-        && this.pendingMidTurnMsgs.length > 0
-      ) {
-        await this.drainMidTurnAndOpen()
-      }
-    } finally {
-      this.autoCompactInFlight = false
-    }
   }
 
   showModelPanel(): Promise<void> {
@@ -8131,7 +8042,7 @@ export class Session {
       }
 
       if (isError) logError('session: Agent turn failed', failureDetail)
-      const cardClosing = this.closeTurnCard(suffix, { forcePush, hasFreshResult: true }).catch(e => {
+      void this.closeTurnCard(suffix, { forcePush, hasFreshResult: true }).catch(e => {
         logError('session: result card close failed', e)
       })
       this.status = 'idle'
@@ -8153,10 +8064,6 @@ export class Session {
           await this.drainMidTurnAndOpen(undefined, fallbackNotice)
         })().catch(e => {
           logError('session: mid-turn drain failed', e)
-        })
-      } else if (!isError && !hostAskFlowActive && p.provider === 'codex' && p.biliRouted) {
-        void this.maybeAutoCompactCodexBili(p, cardClosing).catch(e => {
-          logError('session: auto-compact check failed', e)
         })
       }
     })
@@ -11470,9 +11377,7 @@ export class Session {
     // flushOrphanAssistantToChat)与卡片 markdown sink。sanitize 只在卡片
     // markdown 出口(completedAssistantElement / 旧卡段迁移 replaceElement)
     // 做,否则纯文本 sink 会把 &lt; &amp; 等实体原样显示给用户。
-    // bili 的 ACP 可见性标记(📦 Compressed / 📊 acp_status)是代理注入的响应流文本,
-    // 原样显示会把压缩告警和全量状态报告灌进群聊,这里统一折成一行摘要。
-    return condenseAcpMarkers(stripAskUsrMarkers(text, replacement))
+    return stripAskUsrMarkers(text, replacement)
   }
 
   sendOutboundPath(rawPath: string, _source: string): void {

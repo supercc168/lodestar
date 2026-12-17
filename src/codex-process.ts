@@ -28,7 +28,6 @@ import { prepareCodexInputPolicyCatalog, type CodexInputPolicyCatalog } from './
 import { assertCodexProviderIsolated, codexProjectTrustArgs } from './codex-config'
 import { terminateProcessTree } from './process-tree'
 import {
-  CodexRolloutSizeTracker,
   contextCompactionNoticeFromMessage,
   contextCompactionNoticeFromNotification,
   logUnhandledAppServerEvent,
@@ -57,7 +56,6 @@ import { isAgentSession } from './agent-session-registry'
 import { subagentStepBrief } from './cards/background'
 import { bindProcessCodexAccount, codexAccounts, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
 import { isCodexQuotaError } from './codex-quota'
-import { applyBiliToCodexLaunch, currentBiliCodexRoute } from './bili-routing'
 
 /** 拼 `codex app-server` 命令行:把 provider 覆盖 `-c` 对插在 `--listen` 之前。
  *  `allowDelegation === false` 时额外插 `--disable multi_agent`(等价
@@ -236,10 +234,7 @@ function codexTurnRetryReason(error: unknown, routingTimedOut = false): CodexTur
   for (const diagnostic of [detail, additionalDetails]) {
     if (typeof diagnostic !== 'string') continue
     if (isCodexQuotaError({ message: diagnostic })
-      || /(?:^|:\s*)(?:unauthorized\b|forbidden\b|authentication failed\b|invalid (?:api key|request|argument)\b|(?:usage|rate|session budget) limit exceeded\b|context window exceeded\b)/i.test(diagnostic)
-      || /\bupstreamProxyMode\s+is\s+unset\b/i.test(diagnostic)
-      || /\bacp-proxy failure:[^\r\n]*\bcircuit open\b/i.test(diagnostic)
-      || /\bupstream circuit open:\s*/i.test(diagnostic)) return null
+      || /(?:^|:\s*)(?:unauthorized\b|forbidden\b|authentication failed\b|invalid (?:api key|request|argument)\b|(?:usage|rate|session budget) limit exceeded\b|context window exceeded\b)/i.test(diagnostic)) return null
     const status = /(?:^|:\s*)unexpected status (\d{3})\b/i.exec(diagnostic)
     if (status && !CODEX_TRANSIENT_HTTP_STATUSES.has(Number(status[1]))) return null
   }
@@ -290,8 +285,6 @@ export interface SpawnOpts {
    *  multi_agent`,threadParams 关 `features.multi_agent` —— 与 claude 的
    *  disallowedTools 同为「不靠提示词自觉」的硬约束。缺省 = 不限制。 */
   allowDelegation?: boolean
-  /** Route traffic through local billion-context proxy when available. */
-  enableBili?: boolean
 }
 
 export interface CodexApiProvider {
@@ -579,9 +572,6 @@ export class CodexProcess extends EventEmitter {
   private rolloutLineRemainder = ''
   private rolloutDecoder = new StringDecoder('utf8')
   private emittedImageGenerationIds = new Set<string>()
-  // ── 体积触发的自动压缩:自上次 compacted 记录以来的 rollout 活跃字节数(懒初始化兼容 Object.create 探针) ──
-  private rolloutSizeTracker?: CodexRolloutSizeTracker
-  readonly biliRouted: boolean = false
   // ── Codex 多 agent(ultra 并行编排)状态机(cf41941)──────────────────
   // agentThreadId → 展示名(agentPath 末段,spawn 那刻从 subAgentActivity /
   // collabAgentToolCall 抓取)。仅用于 bg_task_* 事件的 description。
@@ -626,23 +616,17 @@ export class CodexProcess extends EventEmitter {
     this.tokenSourceId = opts.tokenSourceId ?? null
     this.launchKind = (opts.launch ?? { kind: 'fresh' }).kind
     const codexBin = resolveCodexBin()
+    const providerArgs = opts.apiProvider ? codexApiProviderArgs(opts.apiProvider)
+      : [...(opts.tokenSourceId === 'codex-sub' ? ['-c', 'model_provider="openai"'] : []),
+        ...codexAccounts.cliArgs(opts.codexAccountId ?? DEFAULT_CODEX_ACCOUNT)]
     // Project trust is scoped to this launch; never write it to the shared
     // ~/.codex/config.toml (the backend Agent reads that file).
     const projectTrustArgs = codexProjectTrustArgs(opts.workDir)
     const baseEnv = buildCodexSpawnEnv(opts.providerEnv, opts.hostEnv)
     const routedEnv = opts.transformEnv ? opts.transformEnv(baseEnv) : baseEnv
-    const rawSpawnEnv = opts.apiProvider
+    const spawnEnv = opts.apiProvider
       ? { ...routedEnv, CODEX_HOME: codexAccounts.prepareHome(DEFAULT_CODEX_ACCOUNT) }
       : codexAccounts.env(opts.codexAccountId ?? DEFAULT_CODEX_ACCOUNT, routedEnv)
-    const biliApplied = opts.enableBili
-      ? applyBiliToCodexLaunch({ env: rawSpawnEnv, apiProvider: opts.apiProvider }, currentBiliCodexRoute())
-      : { env: rawSpawnEnv, apiProvider: opts.apiProvider, extraArgs: [] as string[], routed: false }
-    this.biliRouted = biliApplied.routed
-    const effectiveApiProvider = biliApplied.apiProvider
-    const spawnEnv = biliApplied.env
-    const providerArgs = effectiveApiProvider ? codexApiProviderArgs(effectiveApiProvider)
-      : [...(opts.tokenSourceId === 'codex-sub' ? ['-c', 'model_provider="openai"'] : []),
-        ...codexAccounts.cliArgs(opts.codexAccountId ?? DEFAULT_CODEX_ACCOUNT)]
     const start = (catalog?: CodexInputPolicyCatalog) => {
       if (this.expectedExit) throw new Error('Codex startup cancelled')
       this.inputPolicyCatalog = catalog ?? null
@@ -651,7 +635,6 @@ export class CodexProcess extends EventEmitter {
       const args = buildCodexAppServerArgs(opts.configArgs, opts.allowDelegation)
       const listenAt = args.indexOf('--listen')
       this.spawnNative(codexBin, [...args.slice(0, listenAt), ...providerArgs, ...projectTrustArgs,
-        ...biliApplied.extraArgs,
         ...(catalog ? ['-c', `model_catalog_json=${JSON.stringify(catalog.path)}`,
           ...catalog.disabledFeatures.flatMap(feature => ['--disable', feature])] : []),
         ...args.slice(listenAt)], spawnEnv)
@@ -659,7 +642,7 @@ export class CodexProcess extends EventEmitter {
     if (opts.allowUserInput === false) {
       this.startupPromise = prepareCodexInputPolicyCatalog({ binary: codexBin, configArgs: providerArgs,
         env: spawnEnv, workDir: opts.workDir, signal: this.inputPolicyAbort.signal,
-        ...(effectiveApiProvider ? { apiProvider: effectiveApiProvider } : {}),
+        ...(opts.apiProvider ? { apiProvider: opts.apiProvider } : {}),
       }).then(async catalog => {
         if (this.expectedExit) { await catalog.dispose(); throw new Error('Codex startup cancelled') }
         start(catalog)
@@ -671,7 +654,7 @@ export class CodexProcess extends EventEmitter {
       })
       void this.startupPromise.catch(() => {}) // initialization observes the original failure
     } else start()
-    if (!effectiveApiProvider) bindProcessCodexAccount(this, opts.codexAccountId ?? DEFAULT_CODEX_ACCOUNT)
+    if (!opts.apiProvider) bindProcessCodexAccount(this, opts.codexAccountId ?? DEFAULT_CODEX_ACCOUNT)
   }
 
   private spawnNative(binary: string, args: string[], env: Record<string, string | undefined>): void {
@@ -1735,24 +1718,6 @@ export class CodexProcess extends EventEmitter {
     })
   }
 
-  /**
-   * Active rollout history size in bytes since the last Codex native compaction.
-   *
-   * Codex app-server re-sends the full thread history on every turn. When
-   * routed through bili, bili must decode the uncompressed request body into a
-   * JS string before folding, which crashes V8 once it crosses ~512 MiB
-   * (`0x1fffffe8`). Measuring `response_item` bytes after the last `compacted`
-   * record (using chunked O(1)-memory scanning) lets Session trigger native
-   * compaction before the next full resend hits that wall.
-   */
-  async historyBytesSinceCompaction(): Promise<number | null> {
-    const filePath = this.conversationRolloutPath
-      ?? this.rolloutFilePath
-      ?? (this.sessionId ? findCodexRolloutFile(this.sessionId) : null)
-    if (!filePath) return null
-    return (this.rolloutSizeTracker ??= new CodexRolloutSizeTracker()).measure(filePath)
-  }
-
   private withSessionId(notice: ContextCompactedNotification): ContextCompactedNotification {
     const sessionId = notice.sessionId ?? this.sessionId ?? undefined
     return sessionId ? { ...notice, sessionId } : notice
@@ -2092,7 +2057,6 @@ export class CodexProcess extends EventEmitter {
     }
     this.sessionId = thread.id
     this.conversationRolloutPath = rolloutPath
-    this.rolloutSizeTracker?.reset(rolloutPath)
     // Resume requires an existing rollout and fork materializes its own rollout
     // before the RPC returns. Only fresh thread/start is still an in-memory id.
     this.conversationResumable = false

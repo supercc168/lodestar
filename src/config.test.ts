@@ -562,65 +562,16 @@ describe('TOML scalar parsing', () => {
     expect(result.stderr).toContain('[notify].port must be an integer')
   })
 
-  test('parses [bili] defaults, opt-out, and validates loopback origin', () => {
-    const defaults = loadFreshConfig('')
-    expect(defaults.exitCode, defaults.stderr).toBe(0)
-    expect(JSON.parse(defaults.stdout).bili).toEqual({
-      enabled: true,
-      origin: 'http://127.0.0.1:8787',
-      codex: true,
-      agy: false,
-      codexCompactMib: 256,
-    })
-
-    const custom = loadFreshConfig(`
+  test('ignores removed [bili] section without blocking startup', () => {
+    const legacy = loadFreshConfig(`
       [bili]
-      enabled = false
-      origin = "http://localhost:18787/"
-      codex = false
-      agy = true
-      codex_compact_mib = 300
+      enabled = true
+      origin = "http://127.0.0.1:8787"
+      codex = true
+      agy = false
+      codex_compact_mib = 256
     `)
-    expect(custom.exitCode, custom.stderr).toBe(0)
-    expect(JSON.parse(custom.stdout).bili).toEqual({
-      enabled: false,
-      origin: 'http://localhost:18787',
-      codex: false,
-      agy: true,
-      codexCompactMib: 300,
-    })
-
-    const disabledAutoCompact = loadFreshConfig('[bili]\ncodex_compact_mib = 0')
-    expect(disabledAutoCompact.exitCode, disabledAutoCompact.stderr).toBe(0)
-    expect(JSON.parse(disabledAutoCompact.stdout).bili.codexCompactMib).toBe(0)
-
-    const badEnabled = loadFreshConfig('[bili]\nenabled = "yes"')
-    expect(badEnabled.exitCode).not.toBe(0)
-    expect(badEnabled.stderr).toContain('[bili].enabled must be true or false')
-
-    const badCodex = loadFreshConfig('[bili]\ncodex = "yes"')
-    expect(badCodex.exitCode).not.toBe(0)
-    expect(badCodex.stderr).toContain('[bili].codex must be true or false')
-
-    const badAgy = loadFreshConfig('[bili]\nagy = "yes"')
-    expect(badAgy.exitCode).not.toBe(0)
-    expect(badAgy.stderr).toContain('[bili].agy must be true or false')
-
-    for (const badMib of ['-1', '12.5', '513', '"256mib"', '"abc"']) {
-      const bad = loadFreshConfig(`[bili]\ncodex_compact_mib = ${badMib}`)
-      expect(bad.exitCode, badMib).not.toBe(0)
-      expect(bad.stderr).toContain('[bili].codex_compact_mib must be an integer between 0 and 512')
-    }
-
-    for (const badOrigin of [
-      'https://user:pass@127.0.0.1:8787',
-      'http://192.168.1.10:8787',
-      'http://127.0.0.1:8787/bili',
-      'ftp://127.0.0.1:8787',
-    ]) {
-      const bad = loadFreshConfig(`[bili]\norigin = "${badOrigin}"`)
-      expect(bad.exitCode, badOrigin).not.toBe(0)
-      expect(bad.stderr).toContain('[bili].origin must be a loopback http(s) origin')
-    }
+    expect(legacy.exitCode, legacy.stderr).toBe(0)
+    expect('bili' in JSON.parse(legacy.stdout)).toBe(false)
   })
 })

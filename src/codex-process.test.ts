@@ -22,7 +22,6 @@ import {
 import { resetAgentSessionRegistryForTest } from './agent-session-registry'
 // fork-only helpers under test:
 import { buildCodexAppServerArgs, buildCodexSpawnEnv, buildSpawnPath, codexLoginStatusAuthenticated } from './codex-process'
-import { CodexRolloutSizeTracker } from './codex-compaction'
 import { validateConversationLaunch } from './conversation'
 import { prepareCodexInputPolicyCatalog } from './codex-input-policy'
 import * as logModule from './log'
@@ -755,19 +754,6 @@ describe('codex transient failure recovery', () => {
         // failure recovery 参数化重试组中验证其重试行为。
         { message: 'unexpected status 401 Unauthorized', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: null } } },
         ...['unexpected status 401 Unauthorized', 'usage limit exceeded', "You've hit your usage limit"].map(additionalDetails => ({ message: 'Upstream transport failed', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: null } }, additionalDetails })),
-        {
-          message: 'unexpected status 502 Bad Gateway: {"error":"acp-proxy failure: connect-timeout UND_ERR_CONNECT_TIMEOUT chatgpt.com","detail":"available proxy http://127.0.0.1:7890 (HTTPS_PROXY) was skipped because upstreamProxyMode is unset"}',
-          codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 502 } },
-        },
-        {
-          message: 'unexpected status 503 Service Unavailable: {"error":"acp-proxy failure: connect-timeout chatgpt.com (circuit open, next probe +1s)","detail":"Error: upstream circuit open: chatgpt.com: 3 consecutive pre-response failures"}',
-          codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } },
-        },
-        {
-          message: 'Upstream transport failed',
-          codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 502 } },
-          additionalDetails: 'available proxy http://127.0.0.1:7890 (HTTPS_PROXY) was skipped because upstreamProxyMode is unset',
-        },
         { message: 'workspace routing discovery failed', codexErrorInfo: 'other' },
         { message: `${COMPACT_MESSAGE}: usage limit exceeded`, codexErrorInfo: 'other' },
         { message: 'An error occurred while processing your request.', codexErrorInfo: 'other' },
@@ -4591,64 +4577,5 @@ describe('Codex background terminal count for hi/bl', () => {
     const pageError = await endless.proc.backgroundProcessCount().then(() => undefined, (error: Error) => error)
     expect(pageError?.message).toBe('Codex 后台终端列表分页超过上限')
     expect(endless.calls).toHaveLength(10)
-  })
-})
-
-describe('CodexRolloutSizeTracker & CodexProcess.historyBytesSinceCompaction', () => {
-  test('counts response_item bytes incrementally across small chunks, ignores non-input records, and resets on compacted', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'lodestar-rollout-size-'))
-    try {
-      const file = join(dir, 'rollout-2026-12-14T18-00-00-thread-size.jsonl')
-      const tracker = new CodexRolloutSizeTracker(64)
-      expect(await tracker.measure(file)).toBeNull()
-
-      const sessionMeta = '{"timestamp":"2026-12-14T10:00:00Z","ordinal":0,"type":"session_meta","payload":{"id":"t1"}}\n'
-      const resp1 = `{"timestamp":"2026-12-14T10:00:01Z","ordinal":1,"type":"response_item","payload":{"type":"custom_tool_call_output","output":"${'A'.repeat(200)}"}}\n`
-      // Nested "type":"compacted" inside payload must NOT trigger a reset.
-      const eventNested = '{"timestamp":"2026-12-14T10:00:02Z","ordinal":2,"type":"event_msg","payload":{"type":"compacted","text":"ignored"}}\n'
-      const resp2 = `{"timestamp":"2026-12-14T10:00:03Z","ordinal":3,"type":"response_item","payload":{"type":"message","text":"${'B'.repeat(120)}"}}\n`
-
-      writeFileSync(file, sessionMeta + resp1 + eventNested)
-      expect(await tracker.measure(file)).toBe(Buffer.byteLength(resp1, 'utf8'))
-
-      // Split a response_item line across two writes: unterminated tail must not be double-counted or dropped.
-      const half = Math.floor(resp2.length / 2)
-      appendFileSync(file, resp2.slice(0, half))
-      expect(await tracker.measure(file)).toBe(Buffer.byteLength(resp1, 'utf8'))
-      appendFileSync(file, resp2.slice(half))
-      expect(await tracker.measure(file)).toBe(
-        Buffer.byteLength(resp1, 'utf8') + Buffer.byteLength(resp2, 'utf8'),
-      )
-
-      // Top-level compacted resets baseline to the compacted line's own byte length (replacement_history).
-      const compacted = `{"timestamp":"2026-12-14T10:01:00Z","ordinal":4,"type":"compacted","payload":{"replacement_history":[{"type":"message","text":"${'C'.repeat(80)}"}]}}\n`
-      const resp3 = '{"timestamp":"2026-12-14T10:01:01Z","ordinal":5,"type":"response_item","payload":{"type":"message","text":"after"}}\n'
-      appendFileSync(file, compacted + resp3)
-      expect(await tracker.measure(file)).toBe(
-        Buffer.byteLength(compacted, 'utf8') + Buffer.byteLength(resp3, 'utf8'),
-      )
-
-      // File truncation/replacement resets cleanly from offset 0.
-      const fresh = '{"timestamp":"2026-12-14T10:02:00Z","ordinal":1,"type":"response_item","payload":{"text":"new"}}\n'
-      writeFileSync(file, fresh)
-      expect(await tracker.measure(file)).toBe(Buffer.byteLength(fresh, 'utf8'))
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  test('CodexProcess.historyBytesSinceCompaction works lazily on conversationRolloutPath', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'lodestar-codex-hist-'))
-    try {
-      const file = join(dir, 'rollout-2026-12-14T18-00-00-thread-proc.jsonl')
-      const line = `{"timestamp":"2026-12-14T10:00:01Z","ordinal":1,"type":"response_item","payload":{"data":"${'X'.repeat(300)}"}}\n`
-      writeFileSync(file, line)
-      const proc = Object.create(CodexProcess.prototype) as any
-      proc.sessionId = 'thread-proc'
-      proc.conversationRolloutPath = file
-      expect(await proc.historyBytesSinceCompaction()).toBe(Buffer.byteLength(line, 'utf8'))
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
   })
 })
