@@ -3238,7 +3238,7 @@ export class Session {
           throw new Error(inUse)
         }
         if (this.status !== 'idle' || this.hasActiveConversationWork() || this.hasActiveBackgroundWork()
-          || this.hasProcessMutationBlockingWork() || this.autoCompactInFlight || this.disposed
+          || this.hasProcessMutationBlockingWork() || this.disposed
           || this.fileDeliveries.size || this.manualContextCompactionPending || this.modelSettingsChange
           || this.pendingAsks.size || this.pendingPermissions.size || this.multiMsgBuffer
           || this.blockedProc || this.stoppingProc || this.modelSettingsChangesClosed
