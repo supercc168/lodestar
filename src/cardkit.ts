@@ -137,6 +137,8 @@ export interface CardWriteFailure {
   httpStatus?: number
   logId?: string
   message: string
+  /** Preserve the transport classification before dropping the original cause. */
+  transient?: boolean
   /** Original upstream message, before adding HTTP/request diagnostics. */
   apiMessage?: string
   /** Attempted body content, including the rejected element, independent of
@@ -654,6 +656,7 @@ async function withReopenOnStreamingClosed(
       message: error instanceof Error ? error.message : String(error),
       apiMessage: requestError?.apiMessage,
     }
+    if (isTransientFeishuError(error, { api: 'cardkit' })) failure.transient = true
     // 只有确认的容量类失败(300305/200860 及其 300315 内嵌形态)才填载荷指纹
     // (上游 378f4a4):网络/schema/重复 id 失败带它会吞掉 session 的非容量诊断。
     if (isCardCapacityFailure(failure.code, failure)) {

@@ -460,6 +460,10 @@ interface SubmittedSteering {
   reactions: Map<string, string>
 }
 
+// Each delayed tick writes a fresh elapsed value through Card Kit, never replays
+// an exhausted request. Permanent rejections wait for a real phase change.
+const FOOTER_RECOVERY_MS = [10_000, 30_000, 90_000]
+
 function timedStatus(status: string, startedAt: number): string {
   return `${status} (${cards.liveElapsed(Date.now() - startedAt, config.runtime.live_elapsed).label})`
 }
@@ -2756,7 +2760,7 @@ export class Session {
     let status = initialStatus
     let stopped = false
     let pending = false
-    let paused = false
+    let recoveryAttempt = 0
     let dirty = false
     let timer: ReturnType<typeof setTimeout> | null = null
     const render = (): void => {
@@ -2769,20 +2773,23 @@ export class Session {
         pending = false
         if (stopped) return
         if (result.landed) {
+          recoveryAttempt = 0
+          if (!timer) scheduleNext()
           if (dirty) render()
           return
         }
-        paused = true
         if (timer) clearTimeout(timer)
         timer = null
-        if (dirty && status !== writtenStatus) render()
+        if (dirty && status !== writtenStatus) { render(); return }
+        const delay = result.failure?.transient ? FOOTER_RECOVERY_MS[recoveryAttempt++] : undefined
+        if (delay !== undefined) timer = setTimeout(() => { timer = null; render() }, delay)
       })
     }
     // footer 显示「状态词 + 耗时」(见 timedStatus)。bucket 只在档位边界 push;
     // second 前 10m 固定 1s,之后按 5m 档位。setStatus 切换状态也立即 push。
     // elapsedSec 仍基于 startedAt,供 closeStatusCard 结束时显示总耗时。
     const scheduleNext = (): void => {
-      if (stopped || paused) return
+      if (stopped) return
       const { nextDelayMs } = liveElapsed(Date.now() - startedAt, liveElapsedMode())
       timer = setTimeout(() => { render(); scheduleNext() }, Math.max(1, Math.ceil(nextDelayMs)))
     }
@@ -2792,6 +2799,7 @@ export class Session {
       setStatus(next: string): void {
         if (next === status) return
         status = next
+        if (recoveryAttempt && timer) { clearTimeout(timer); timer = null }
         render()
       },
       stop(): void {
@@ -11475,15 +11483,13 @@ export class Session {
         ? `⏳ ${reason} · ${retry.delayMs / 1000}s 后重试 #${retry.attempt}`
         : `⏳ ${reason} · 正在重试 #${retry.attempt}`
     }
-    // 合并调和(取舍):去重按 label 判定(上游)——不能带本地 handle 条件:卡
-    // 写失败后 handle 已清、label 保留,同相位重复进入必须停在 dedupe,否则
-    // 会把一次失败放大成多轮 checked 重试(上游用例要求失败后同相位零写入)。
+    // 同相位事件不重置恢复预算，也不绕过退避。
     if (turn.footerStatusLabel === status) return
     this.stopFooterStatus(turn)
     turn.footerStatusLabel = status
     turn.footerStatusStartedAt = Date.now()
     // footer 显示「状态词 + 耗时」(见 cards/background.ts liveElapsed)。
-    // bucket 只在档位边界 push;second 固定 1s。
+    let recoveryAttempt = 0
     const render = (): void => {
       if (turn.footerStatusLabel !== status) return
       const cardId = turn.cardId
@@ -11502,6 +11508,9 @@ export class Session {
         if (turn.footerStatusWriteCardId === cardId) turn.footerStatusWriteCardId = undefined
         if (turn.cardId !== cardId || turn.footerStatusLabel === null) return
         if (result.landed) {
+          recoveryAttempt = 0
+          turn.footerStatusFailedCardId = undefined
+          if (!turn.footerStatusHandle && turn.footerStatusLabel === status) scheduleNext()
           const latest = turn.footerStatusPendingRender
           turn.footerStatusPendingRender = undefined
           latest?.()
@@ -11512,7 +11521,14 @@ export class Session {
         turn.footerStatusHandle = null
         const latest = turn.footerStatusPendingRender
         turn.footerStatusPendingRender = undefined
-        if (turn.footerStatusLabel !== status) latest?.()
+        if (turn.footerStatusLabel !== status) { latest?.(); return }
+        const delay = result.failure?.transient ? FOOTER_RECOVERY_MS[recoveryAttempt++] : undefined
+        if (delay !== undefined) {
+          turn.footerStatusHandle = setTimeout(() => {
+            turn.footerStatusHandle = null
+            render()
+          }, delay)
+        }
       })
     }
     const scheduleNext = (): void => {

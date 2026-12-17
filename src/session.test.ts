@@ -16161,7 +16161,7 @@ describe('Session card outage backpressure', () => {
       const failedAttempts = 6
       expect(attempts).toBe(failedAttempts)
       expect(retryDelays).toEqual([3000, 8000, 15000, 15000, 15000, 4000])
-      expect(turn.footerStatusHandle).toBeNull()
+      if (code === 300308) expect(turn.footerStatusHandle).not.toBeNull()
       expect(sentRawTexts).toHaveLength(0)
       expect(turn.cardWriteFailureNotices.size).toBe(0)
       session.startThinkingFooter(turn)
@@ -16175,7 +16175,8 @@ describe('Session card outage backpressure', () => {
       await cardkit.flush(turn.cardId)
       await waitUntil(() => !turn.footerStatusWriteCardId)
       expect(attempts).toBe(failedAttempts + 1)
-      expect(turn.footerStatusHandle).toBeNull()
+      expect(turn.footerStatusFailedCardId).toBeUndefined()
+      expect(turn.footerStatusHandle).not.toBeNull()
       expect(JSON.parse(calls.filter(call => call.path.endsWith('/elements/footer')).at(-1)!.body.element).content)
         .toContain('Working...')
       await session.closeTurnCard(undefined, { hasFreshResult: false })
@@ -16197,6 +16198,83 @@ describe('Session card outage backpressure', () => {
       }
     }
   }, 15_000)
+
+  function accelerateFooterClock() {
+    const cfg = config as any
+    const runtime = cfg.runtime
+    cfg.runtime = { ...runtime, live_elapsed: 'second' }
+    const delays: number[] = []
+    const original = globalThis.setTimeout
+    let acceleratedTick = false
+    const timeout = spyOn(globalThis, 'setTimeout').mockImplementation(((fn: any, ms: number, ...args: any[]) => {
+      if ([10_000, 30_000, 90_000].includes(ms)) {
+        delays.push(ms)
+        return original(fn, 5, ...args)
+      }
+      // Run one normal tick after recovery, independently of any phase change.
+      if (ms === 1000 && delays.length === 2 && !acceleratedTick) {
+        acceleratedTick = true
+        return original(fn, 5, ...args)
+      }
+      return original(fn, ms, ...args)
+    }) as typeof setTimeout)
+    return { delays, original, restore() {
+      timeout.mockRestore()
+      cfg.runtime = runtime
+    } }
+  }
+
+  test.each(['turn', 'status'])('%s clock recovers in place after a transient failure and stops cleanly', async kind => {
+    const session = new Session('clock-recovery', 'chat_id') as any
+    const turn = turnState('card_clock_recovery')
+    session.currentTurn = turn
+    const { delays, restore } = accelerateFooterClock()
+    let writes = 0
+    session.replaceFooterContent = async () => ++writes <= 2
+      ? { landed: false, failure: { transient: true } } : { landed: true }
+    let clock: any
+    try {
+      if (kind === 'turn') session.startThinkingFooter(turn)
+      else clock = session.startFooterTimer(turn.cardId, '启动中')
+      await waitUntil(() => writes >= 4)
+      expect(delays).toEqual([10_000, 30_000])
+      expect(turn.footerStatusFailedCardId).toBeUndefined()
+      if (clock) clock.setStatus('恢复中')
+      else {
+        expect(turn.footerStatusHandle).not.toBeNull()
+        session.startWorkingFooter(turn)
+      }
+      expect(writes).toBe(5)
+      expect(sentRawTexts).toHaveLength(0)
+    } finally {
+      clock?.stop()
+      session.stopFooterStatus(turn)
+      restore()
+    }
+  })
+
+  test('clock bounds its recovery attempts and cancels a pending retry on stop', async () => {
+    const session = new Session('clock-limit', 'chat_id') as any
+    const turn = turnState('card_clock_limit')
+    session.currentTurn = turn
+    const { delays, restore, original } = accelerateFooterClock()
+    let writes = 0
+    session.replaceFooterContent = async () => { writes++; return { landed: false, failure: { transient: true } } }
+    try {
+      session.startThinkingFooter(turn)
+      await waitUntil(() => writes >= 4)
+      expect(delays).toEqual([10_000, 30_000, 90_000])
+      expect(turn.footerStatusHandle).toBeNull()
+      session.startWorkingFooter(turn)
+      await Promise.resolve()
+      session.stopFooterStatus(turn)
+      await new Promise(resolve => original(resolve, 20))
+      expect(writes).toBe(5)
+    } finally {
+      session.stopFooterStatus(turn)
+      restore()
+    }
+  })
 
   test('a retired card clock failure cannot pause the replacement card', async () => {
     const session = new Session('retired-footer', 'chat_id') as any
