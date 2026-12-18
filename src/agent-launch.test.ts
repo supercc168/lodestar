@@ -53,6 +53,12 @@ mock.module('./codex-process', () => ({
     constructor(opts: any) { super(); this.opts = opts }
     isAlive() { return false }
     async listConversations(): Promise<never> { throw new Error('listConversations not mocked in agent-launch tests') }
+    setModelSettings(model: string, effort: any): Promise<void> {
+      return RealCodexProcess.prototype.setModelSettings.call(this, model, effort)
+    }
+    setModel(model: string): Promise<void> {
+      return RealCodexProcess.prototype.setModel.call(this, model)
+    }
     async kill(): Promise<void> {}
   },
 }))

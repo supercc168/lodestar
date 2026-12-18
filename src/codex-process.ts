@@ -613,6 +613,8 @@ export class CodexProcess extends EventEmitter {
     this.on('error', () => {})
     this.exitPromise = new Promise(resolve => { this.resolveExit = resolve })
     this.opts = opts
+    this.lastModel = opts.model ?? null
+    this.lastEffort = opts.effort ?? null
     this.tokenSourceId = opts.tokenSourceId ?? null
     this.launchKind = (opts.launch ?? { kind: 'fresh' }).kind
     const codexBin = resolveCodexBin()
@@ -2459,7 +2461,7 @@ export class CodexProcess extends EventEmitter {
   async setModelSettings(model: string, effort: AgentReasoningEffort): Promise<void> {
     if (!model.trim()) throw new Error('empty model')
     if (!isCodexReasoningEffort(effort)) throw new Error(`invalid reasoning effort: ${String(effort)}`)
-    throw new Error('codex app-server does not support live model settings; restart the process with new spawn options')
+    // Session 保存目标设置，重启时由启动参数应用；不修改运行中的 thread。
   }
 
   async setModel(model: string): Promise<void> {

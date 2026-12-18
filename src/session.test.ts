@@ -10744,6 +10744,42 @@ describe('Session model settings completion', () => {
     } finally { session.dispose() }
   })
 
+  test('live Codex selection with real CodexProcess.setModelSettings saves target and keeps running model until restart', async () => {
+    for (const busy of [false, true]) {
+      const { session, proc } = setup('codex')
+      proc.lastModel = 'review-before'
+      proc.lastEffort = 'high'
+      proc.setModelSettings = CodexProcess.prototype.setModelSettings.bind(proc)
+      if (busy) session.currentTurn = turnState()
+      try {
+        const result = await session.onModelEffortSelect('review-after', 'max', 'settings', '', 'codex')
+        expect(result.ok).toBe(true)
+        expect(JSON.stringify(result.card)).toContain('Codex 需重启进程生效(发 restart)。')
+        expect(session.selectedModel).toBe('review-after')
+        expect(session.selectedEffort).toBe('max')
+        expect(proc.killCalls).toBe(0)
+        // Before restart, runtimeModelSelection still reflects what the live Codex process is running.
+        expect(session.runtimeModelSelection()).toEqual({
+          provider: 'codex',
+          model: 'review-before',
+          effort: 'high',
+          usageSource: 'codex',
+        })
+        expect(session.codexProcessSettingsMismatch()).toBe(true)
+
+        // Reselecting the same pending selection before restart still reminds the user to restart.
+        session.modelPanels.set('settings-again', { models: ['review-before', 'review-after'].map(model => ({
+          provider: 'codex', sourceId: proc.tokenSourceId, model, displayName: model,
+          efforts: [{ effort: 'high' }, { effort: 'max' }],
+        })) })
+        const again = await session.onModelEffortSelect('review-after', 'max', 'settings-again', '', 'codex')
+        expect(again.ok).toBe(true)
+        expect(JSON.stringify(again.card)).toContain('Codex 需重启进程生效(发 restart)。')
+        expect(JSON.stringify(again.card)).not.toContain('当前已是此设置，无需变更。')
+      } finally { session.dispose() }
+    }
+  })
+
   test('Codex persistence failure cannot claim that the running model was already changed', async () => {
     const { session } = setup('codex')
     session.currentTurn = turnState()
@@ -18571,6 +18607,55 @@ describe('rs (restart) — 双模式列表分支', () => {
 
     expect(listOpenId!).toBe('ou_user')
     expect(restartCalled).toBe(false)
+  })
+
+  test('codex 空闲态存在待重启生效的模型或档位变更时，restart 原地重启当前会话而非列历史分叉', async () => {
+    const session = new Session('probe-codex-pending-restart', 'chat_id') as any
+    session.proc = {
+      isAlive: () => true,
+      provider: 'codex',
+      tokenSourceId: 'codex-sub',
+      lastModel: 'gpt-5.4',
+      lastEffort: 'high',
+    }
+    session.currentTurn = null
+    session.pendingUserMessageCount = 0
+    session.pendingMidTurnMsgs = []
+    session.selectedProvider = 'codex'
+    session.selectedTokenSourceId = 'codex-sub'
+    session.selectedModel = 'gpt-5.6-sol'
+    session.selectedEffort = 'max'
+    session.lastSessionId = 'codexsid12345678'
+    session.runningAgy = false
+
+    let listCalled = false
+    const restartCalls: boolean[] = []
+    session.showResumeList = async () => { listCalled = true }
+    session.restart = async (resume: boolean) => {
+      restartCalls.push(resume)
+      session.proc = {
+        isAlive: () => true,
+        provider: 'codex',
+        tokenSourceId: 'codex-sub',
+        lastModel: 'gpt-5.6-sol',
+        lastEffort: 'max',
+      }
+      return true
+    }
+    session.openStatusCard = async () => null
+    session.closeStatusCard = async () => {}
+    session.setStatusCard = () => {}
+    session.cancelAgentRuns = async () => {}
+    session.withModelAndAccount = (s: string) => s
+    session.withWorktreeInstructionNotice = (s: string) => s
+    session.backendLabel = () => 'codex'
+    session.currentProvider = () => 'codex'
+
+    await session.runCommand('restart', 'ou_user')
+
+    expect(listCalled).toBe(false)
+    expect(restartCalls).toEqual([true])
+    expect(session.codexProcessSettingsMismatch()).toBe(false)
   })
 })
 

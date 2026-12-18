@@ -22,7 +22,7 @@ import { agyModelUsageWindows } from './agy-usage'
 import { refreshTokenSourceUsageSoon } from './token-source-cache'
 import { scrubAgentHostEnv } from './agent-env'
 import { CODEX_EFFORT, CodexRpcResponseError, CodexProcess, diffUsageTotals, effectiveTurnTokens, isCodexReasoningEffort, type CanUseToolRequest, type CodexReasoningEffort, type CodexUsage, type CodexResultMeta, type ContextCompactedNotification, type HookCallbackRequest, type PlanDelta, type TokenUsageUpdated, type ThreadGoal, type TurnPlanUpdated } from './codex-process'
-import { codexModelIsApiRoute, codexModelRequiresOpenaiAuth } from './codex-models'
+import { codexModelIsApiRoute, codexModelRequiresOpenaiAuth, resolveCodexModelId } from './codex-models'
 import { DSH_DEFAULT_BASE_URL, DSH_DISPLAY_NAME, dshSourceFromConfig } from './token-source-dsh'
 import { queryDshRuntime } from './dsh-runtime'
 import { DshProcess } from './dsh-process'
@@ -2202,9 +2202,14 @@ export class Session {
       }
     }
     const selectedMatchesProc = !proc || proc.provider === this.selectedProvider
-    const model = selectedMatchesProc
-      ? this.selectedModel ?? proc?.lastModel ?? null
-      : proc?.lastModel ?? null
+    const codexProfileModel = provider === 'codex' && proc?.provider === 'codex' && selectedMatchesProc
+      && !!this.selectedModel?.startsWith('codex:')
+      && (!proc.lastModel || resolveCodexModelId(this.selectedModel) === proc.lastModel)
+    const model = provider === 'codex' && proc?.provider === 'codex'
+      ? (codexProfileModel ? this.selectedModel : (proc.lastModel || null) ?? (selectedMatchesProc ? this.selectedModel : null))
+      : selectedMatchesProc
+        ? this.selectedModel ?? proc?.lastModel ?? null
+        : proc?.lastModel ?? null
     // 合并调和(取舍):claude 的档位回落须经 token source 的模型目录(上游
     // 「source 默认 effort 权威;目录里缺省不得被 max 顶替」)——目录声明
     // defaultEffort: null 时留 null(footer/快照显示 MISS),不再冒充
@@ -2219,11 +2224,13 @@ export class Session {
     // 统一交给 currentEffortLabel 的 DSH 语义，其余后端保持本地回落顺序。
     const effort = provider === 'dsh'
       ? this.currentEffortLabel()
-      : selectedMatchesProc
-        ? this.selectedEffort
-          ?? proc?.lastEffort
-          ?? fallbackEffort
-        : proc?.lastEffort ?? fallbackEffort
+      : provider === 'codex' && proc?.provider === 'codex'
+        ? proc.lastEffort ?? (selectedMatchesProc ? this.selectedEffort : null) ?? fallbackEffort
+        : selectedMatchesProc
+          ? this.selectedEffort
+            ?? proc?.lastEffort
+            ?? fallbackEffort
+          : proc?.lastEffort ?? fallbackEffort
     return {
       provider,
       model,
@@ -2643,6 +2650,29 @@ export class Session {
         && ((proc.lastEffort ?? this.selectedEffort) === 'default') !== (effort === 'default')
       || !this.processSourceMatches(this.tokenSource(tokenSourceId), model)
     )
+  }
+
+  /** Live Codex process still runs an older model or effort than the target selection
+   * because codex app-server applies model/effort only at process spawn. */
+  codexProcessSettingsMismatch(
+    provider = this.selectedProvider,
+    tokenSourceId = this.selectedTokenSourceId,
+    model = this.selectedModel,
+    effort = this.selectedEffort,
+  ): boolean {
+    const proc = this.proc
+    if (!proc?.isAlive() || proc.provider !== 'codex' || provider !== 'codex') return false
+    if (proc.tokenSourceId !== tokenSourceId) return false
+    const source = this.tokenSource(tokenSourceId)
+    const rawTargetModel = model ?? source?.defaultModel ?? null
+    const targetModel = rawTargetModel
+      ? (source ? source.resolveSpawnModel(rawTargetModel) : resolveCodexModelId(rawTargetModel) ?? rawTargetModel)
+      : null
+    const targetEffort = effort
+      ?? (source && rawTargetModel ? tokenSourceRuntimeModel(source, rawTargetModel)?.defaultEffort ?? null : null)
+    const modelMismatch = !!proc.lastModel && !!targetModel && proc.lastModel !== targetModel
+    const effortMismatch = !!proc.lastEffort && !!targetEffort && proc.lastEffort !== targetEffort
+    return modelMismatch || effortMismatch
   }
 
   async stopIdleMismatchedProcess(lease?: LifecycleLease): Promise<void> {

@@ -3397,18 +3397,23 @@ describe('codex turn/start delivery receipt', () => {
 })
 
 describe('codex model settings boundary', () => {
-  test('rejects live model updates without sending thread/settings/update', async () => {
+  test('validates model settings without sending thread/settings/update or mutating the running thread', async () => {
     const proc = Object.create(CodexProcess.prototype) as any
     const requests: string[] = []
     proc.opts = { workDir: '/tmp', model: 'old-model', effort: 'high' }
+    proc.lastModel = 'old-model'
+    proc.lastEffort = 'high'
     proc.sessionId = 'thread-model-settings'
     proc.readyPromise = Promise.resolve()
     proc.request = async (method: string) => { requests.push(method) }
 
-    await expect(proc.setModelSettings('gpt-5.6-sol', 'max'))
-      .rejects.toThrow('does not support live model settings')
+    await expect(proc.setModelSettings('   ', 'max')).rejects.toThrow('empty model')
+    await expect(proc.setModelSettings('gpt-5.6-sol', 'off' as any)).rejects.toThrow('invalid reasoning effort')
+    await proc.setModelSettings('gpt-5.6-sol', 'max')
     expect(requests).toEqual([])
     expect(proc.opts).toMatchObject({ model: 'old-model', effort: 'high' })
+    expect(proc.lastModel).toBe('old-model')
+    expect(proc.lastEffort).toBe('high')
   })
 
   test('recognizes persistent reasoning effort and parses gpt-6.3-astra from model/list', async () => {

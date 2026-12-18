@@ -7,7 +7,7 @@ import type {
   CodexUserTextSettlement,
   UserTextDispatch,
 } from './agent-process'
-import type { CodexResultMeta } from './codex-process'
+import { isCodexReasoningEffort, type CodexResultMeta } from './codex-process'
 import type { ConversationLaunch } from './conversation'
 import { bindProcessCodexAccount, codexAccountInUse } from './codex-accounts'
 import { codexAccountScheduler, type CodexAccountCandidate, type CodexAccountDecision, type CodexSelectionOptions } from './codex-account-scheduler'
@@ -422,7 +422,14 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
     await this.initializationPromise()
     await this.active().injectThreadItems(items)
   }
-  async setModelSettings(model: string, effort: AgentReasoningEffort) { await this.active().setModelSettings(model, effort) }
+  async setModelSettings(model: string, effort: AgentReasoningEffort): Promise<void> {
+    if (this.closed || this.lifetime.signal.aborted) throw new Error('Codex 已停止')
+    if (!model.trim()) throw new Error('empty model')
+    if (!isCodexReasoningEffort(effort)) throw new Error(`invalid reasoning effort: ${String(effort)}`)
+    if (this.inner && !this.starting && !this.recovery && this.inner.isAlive()) {
+      await this.inner.setModelSettings(model, effort)
+    }
+  }
   async compactThread() { await this.active().compactThread() }
   async readRateLimits() {
     const child = this.active()

@@ -487,9 +487,12 @@ export async function runCommand(
       }
       // Antigravity 不能分叉：进程还在时 rs 一律按 restart 语义（打断 + 恢复当前会话），
       // 只有进程已停才列历史并就地续接。
+      // Codex 已有待重启生效的模型/档位变更时，按卡片提示发送 restart / rs 应就地重启生效。
       const agyProcessAlive = s.selectedProvider === 'agy' && !!s.proc?.isAlive()
+      const codexRestartPending = s.codexProcessSettingsMismatch()
       if (
         !agyProcessAlive
+        && !codexRestartPending
         && !s.currentTurn
         && s.pendingUserMessageCount === 0
         && s.pendingMidTurnMsgs.length === 0

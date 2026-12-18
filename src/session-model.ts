@@ -1186,6 +1186,7 @@ export async function onModelEffortSelect(
     s.currentModelLabel() === model &&
     s.currentEffortLabel() === effort &&
     !refusalFallbackActive
+  const codexRestartPending = s.codexProcessSettingsMismatch(provider, choice.sourceId ?? s.selectedTokenSourceId, model, effort)
   if (selectionUnchanged && !s.modelSettingsChange && !processNeedsStop && !environmentChanged) {
     s.modelPanels.delete(panelId)
     return {
@@ -1196,7 +1197,7 @@ export async function onModelEffortSelect(
         provider,
         model,
         effort,
-        scope: '当前已是此设置，无需变更。',
+        scope: codexRestartPending ? modelSelectionScope(s, provider) : '当前已是此设置，无需变更。',
       }),
     }
   }

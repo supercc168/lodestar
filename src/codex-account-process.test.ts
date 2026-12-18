@@ -35,6 +35,7 @@ class Child extends EventEmitter {
   conversationMaterializationBarrier() { return this.barrier }
   sendUserText(text: string, files?: string[]) { this.sent.push({ text, files }); this.emit('turn_started', { turn_id: 'turn', thread_id: this.sessionId }) }
   sendInterrupt() { this.order.push(`interrupt:${this.id}`) }
+  async setModelSettings(model: string, effort: string) { this.order.push(`settings:${this.id}:${model}:${effort}`) }
   async kill() {
     this.order.push(`kill:${this.id}`)
     if (this.failKill) throw new Error('exit unconfirmed')
@@ -453,5 +454,20 @@ describe('Codex account process ownership and recovery', () => {
     expect(h.children[1].sent).toEqual([])
     expect(h.results).toHaveLength(1); expect(h.results[0].subtype).toBe('interrupted')
     expect(h.proc.isAlive()).toBe(false)
+  })
+  test('setModelSettings validates inputs across active, waiting, and closed wrapper states', async () => {
+    const h = harness()
+    await h.proc.setModelSettings('gpt-5.6-sol', 'max')
+    expect(h.order.filter(item => item.startsWith('settings:'))).toEqual([])
+
+    await h.proc.initializationPromise()
+    await h.proc.setModelSettings('gpt-5.6-sol', 'xhigh')
+    expect(h.order).toContain('settings:a:gpt-5.6-sol:xhigh')
+
+    await expect(h.proc.setModelSettings('', 'max')).rejects.toThrow('empty model')
+    await expect(h.proc.setModelSettings('gpt-5.6-sol', 'off' as any)).rejects.toThrow('invalid reasoning effort')
+
+    await h.proc.kill()
+    await expect(h.proc.setModelSettings('gpt-5.6-sol', 'max')).rejects.toThrow('Codex 已停止')
   })
 })
