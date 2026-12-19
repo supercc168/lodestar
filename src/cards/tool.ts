@@ -8,8 +8,22 @@ import { ELEMENTS, sanitizeMarkdownForCardKit } from './elements'
 import { prioritizeVisibleSlice } from './task-board'
 import { shellCommandPresentation, shellCommandDescription } from './shell-command'
 import { TASK_LIST_VISIBLE_LIMIT, taskListLine } from './task-board'
+import { boundedResultBytes } from './task-content'
 import { closeOpenMarkdownFence, fencedCodeBlock, sliceWholeCharacters } from '../markdown-code'
 
+const SHELL_PREVIEW_CHARS = 300
+// A tool must fit on a continuation page together with its title, live panels and footer.
+// Bound the rendered JSON, including HTML/JSON escaping. Never shorten the input sent to the agent.
+const TOOL_PREVIEW_BYTES = 20_000
+
+function toolPanelMarkdown(body: string, suffix = ''): string {
+  return boundedResultBytes(body, TOOL_PREVIEW_BYTES,
+    text => sanitizeMarkdownForCardKit(text + suffix), '_工具内容超过卡片安全上限，已截断。_')
+}
+
+function truncate(text: string, max: number): string {
+  return text.length > max ? sliceWholeCharacters(text, max) + '…' : text
+}
 function isBashCommandTool(name: string): boolean {
   return name === 'Bash' || name === 'exec_command' || name.endsWith('.exec_command')
 }
@@ -106,7 +120,6 @@ export function displayToolName(name: string): string {
 
 /** Single-line summary used as a collapsible-panel header for a tool call. */
 export function summarizeToolInput(name: string, input: any): string {
-  const truncate = (s: string, n: number) => s.length > n ? s.slice(0, n) + '…' : s
   if (isServerSideTool(name)) return truncate(summarizeServerSideToolInput(name, input), 80)
   if (!input || typeof input !== 'object') return ''
   if (isBashCommandTool(name)) return summarizeBashInput(input)
@@ -145,7 +158,6 @@ function summarizeServerSideToolInput(name: string, input: any): string {
 }
 
 function summarizeBashInput(input: any): string {
-  const truncate = (s: string, n: number) => s.length > n ? s.slice(0, n) + '…' : s
   const info = bashPresentation(input)
   if (info.description) return truncate(info.description.replace(/\s+/g, ' '), 80)
   const command = info.command
@@ -186,11 +198,9 @@ function proseHead(text: string, max: number): string {
   return text.length > max ? closeOpenMarkdownFence(sliceWholeCharacters(text, max)) : text
 }
 
-const BASH_OUTPUT_PREVIEW_CHARS = 300
-
-function outputPreviewBlock(text: string, max = BASH_OUTPUT_PREVIEW_CHARS, lang = ''): string {
+function outputPreviewBlock(text: string, max = SHELL_PREVIEW_CHARS, lang = ''): string {
   if (text.length <= max) return fenceBlock(text, lang)
-  const preview = text.slice(0, max).trimEnd()
+  const preview = sliceWholeCharacters(text, max).trimEnd()
   return [
     `_已截断: 仅显示前 ${max} / ${text.length} 字符。_`,
     fenceBlock(`${preview}\n... output 已截断 ...`, lang),
@@ -199,38 +209,6 @@ function outputPreviewBlock(text: string, max = BASH_OUTPUT_PREVIEW_CHARS, lang 
 
 function inlineCode(v: unknown): string {
   return '`' + String(v ?? '').replace(/`/g, "'") + '`'
-}
-
-/** Compact status-only shell panels: keep title/status on the card, hide
- * command text and stdout/stderr so long shell runs don't bloat Feishu cards
- * into 200860 "card over max size". */
-function shellStatusLabel(output: string | null, status?: string): string {
-  if (status === '❌') return output?.includes('已拒绝') ? '已拒绝' : '执行失败'
-  if (output == null) return '执行中'
-  return '已完成'
-}
-
-function renderCompactShellBody(
-  title: string,
-  output: string | null,
-  resolvedNote?: string,
-  extras: string[] = [],
-  status?: string,
-): string {
-  const lines: string[] = []
-  if (title) lines.push(`**标题**: ${title}`)
-  lines.push(`**状态**: ${shellStatusLabel(output, status)}`)
-  for (const line of extras) {
-    if (line) lines.push(line)
-  }
-  if (resolvedNote) {
-    lines.push('')
-    lines.push(resolvedNote)
-  }
-  lines.push('')
-  if (status === '❌' && output) lines.push(outputPreviewBlock(output))
-  else lines.push('_命令与输出已隐藏。_')
-  return lines.join('\n')
 }
 
 function jsonBlock(value: unknown, max = 3000): string {
@@ -257,34 +235,43 @@ function exitPlanText(input: any): string {
   return typeof plan === 'string' && plan.length > 0 ? plan : firstStringField(input)
 }
 
-function renderBashBody(input: any, output: string | null, resolvedNote?: string, details = false, status?: string): string {
-  const info = bashPresentation(input)
-  const title = info.description || summarizeBashInput(input) || 'Shell'
-  const extras: string[] = []
-  const cwd = input?.cwd ?? input?.workdir
-  if (cwd) extras.push(`**cwd**: ${inlineCode(cwd)}`)
-  // Approval needs an inspectable command. Translated tool events keep the
-  // verified purpose and bounded result while retaining the native command.
-  if (details || typeof input?.__displayDescription === 'string') {
-    return [
-      `**标题**: ${title}`,
-      `**目的**: ${title}`,
-      `**状态**: ${shellStatusLabel(output, status)}`,
-      ...extras,
-      '', '**命令**', fenceBlock(info.command || '(空命令)', 'bash'),
-      ...(resolvedNote ? ['', resolvedNote] : []),
-      ...(output == null ? [] : ['', '---', '**output:**', outputPreviewBlock(output)]),
-    ].join('\n')
-  }
-  return renderCompactShellBody(title, output, resolvedNote, extras, status)
+type ShellView = 'preview' | 'approval'
+
+/** Cut before fencing so the preview stays literal and the notice is outside
+ * the code block. Approval must show the whole command being authorized. */
+function shellInputBlock(text: string, view: ShellView, lang = ''): string {
+  if (view === 'approval' || text.length <= SHELL_PREVIEW_CHARS) return fenceBlock(text, lang)
+  const preview = sliceWholeCharacters(text, SHELL_PREVIEW_CHARS).trimEnd()
+  return `${fenceBlock(preview, lang)}\n_已截断，最多显示 ${SHELL_PREVIEW_CHARS} 个字符。_`
 }
 
-function renderShellSessionBody(input: any, output: string | null, resolvedNote?: string, status?: string): string {
+function renderBashInput(input: any, view: ShellView): string {
+  const info = bashPresentation(input)
+  const command = info.command
+  const reason = view === 'preview' ? truncate(info.description, SHELL_PREVIEW_CHARS) : info.description
+  const lines: string[] = []
+  if (reason) lines.push(`**目的**: ${reason}`)
+  const cwd = input?.cwd ?? input?.workdir
+  if (cwd) lines.push(`**cwd**: ${inlineCode(cwd)}`)
+  if (input?.source) lines.push(`**source**: ${inlineCode(input.source)}`)
+  if (lines.length > 0) lines.push('')
+  lines.push('**命令**')
+  lines.push(shellInputBlock(command || '(空命令)', view, 'bash'))
+  return lines.join('\n')
+}
+
+function renderShellSessionInput(input: any, view: ShellView): string {
+  const lines: string[] = []
   const session = input?.session_id ?? input?.sessionId
-  const title = summarizeShellSessionInput(input)
-  const extras: string[] = []
-  if (session !== undefined) extras.push(`**session**: ${inlineCode(session)}`)
-  return renderCompactShellBody(title, output, resolvedNote, extras, status)
+  lines.push(`**操作**: ${shellSessionAction(input)}`)
+  if (session !== undefined) lines.push(`**session**: ${inlineCode(session)}`)
+  if (typeof input?.chars === 'string' && input.chars.length > 0) {
+    const shown = input.chars === '\u0003' ? '^C' : input.chars
+    lines.push('')
+    lines.push('**输入**')
+    lines.push(shellInputBlock(shown, view))
+  }
+  return lines.join('\n')
 }
 
 function fileChangeEntries(input: any): any[] {
@@ -1214,7 +1201,7 @@ function renderAgyArtifactBody(input: any, output: string | null, resolvedNote?:
 /** Element to insert for each tool call. Expandable for big results.
  *
  * Header is a one-line summary: status + name + summarized input.
- * Body holds the full input + (after completion) the full output.
+ * Body holds a bounded preview of the input and, after completion, the output.
  * `resolvedNote` is an optional one-liner appended below the input —
  * used to surface "✅ 允许 by Alice" inline after a permission decision
  * lands but before the actual tool execution completes. */
@@ -1230,17 +1217,21 @@ export function toolCallElement(
   const rawSummary = isWebSearchTool(name) && output != null
     ? summarizeWebSearchOutput(input, output)
     : summarizeToolInput(name, input)
-  const summary = rawSummary.length > 80 ? rawSummary.slice(0, 80) + '…' : rawSummary
-  const toolName = displayToolName(name)
+  const summary = truncate(rawSummary, 80)
+  const toolName = truncate(displayToolName(name), 120)
   const headerText = summary
     ? `${status} 🔧 ${toolName}: ${summary}`
     : `${status} 🔧 ${toolName}`
   const noteBlock = resolvedNote ? `\n\n${resolvedNote}` : ''
+  // Keep the command and its outcome in separate previews.
+  const shellSuffix = isBashTool(name)
+    ? truncate(noteBlock, 500) + (output != null ? '\n\n---\n**output:**\n' + outputPreviewBlock(output) : '')
+    : ''
   const agy = agyToolView(name)
   const body = isBashCommandTool(name)
-    ? renderBashBody(input, output, resolvedNote, false, status)
+    ? renderBashInput(input, 'preview')
     : isShellSessionTool(name)
-      ? renderShellSessionBody(input, output, resolvedNote, status)
+      ? renderShellSessionInput(input, 'preview')
       : isServerSideTool(name)
         ? renderServerSideToolBody(name, input, output, resolvedNote)
         : isFileChangeTool(name)
@@ -1280,7 +1271,7 @@ export function toolCallElement(
     header: { title: { tag: 'plain_text', content: headerText } },
     expanded: false,
     elements: [
-      { tag: 'markdown', content: sanitizeMarkdownForCardKit(body) },
+      { tag: 'markdown', content: toolPanelMarkdown(body, shellSuffix) },
       ...(isImageGenerationTool(name) && imageKey ? [{
         tag: 'img', img_key: imageKey, alt: { tag: 'plain_text', content: '生成的图片' },
         scale_type: 'fit_horizontal', preview: true,
@@ -1304,7 +1295,7 @@ export function editBatchElement(
   const status = anyError ? '❌' : allDone ? '✅' : '⏳'
   const headerText = n === 1
     ? (() => {
-        const summary = summarizeEditBatchItem(items[0])
+        const summary = truncate(summarizeEditBatchItem(items[0]), 120)
         return summary ? `${status} 🔧 编辑文件: ${summary}` : `${status} 🔧 编辑文件`
       })()
     : `${status} 🔧 编辑文件 · ${n} 次`
@@ -1317,7 +1308,7 @@ export function editBatchElement(
     element_id: ELEMENTS.tool(i),
     header: { title: { tag: 'plain_text', content: headerText } },
     expanded: false,
-    elements: [{ tag: 'markdown', content: sanitizeMarkdownForCardKit(lines.join('\n')) }],
+    elements: [{ tag: 'markdown', content: toolPanelMarkdown(lines.join('\n')) }],
   }
 }
 
@@ -1359,7 +1350,7 @@ export function readBatchElement(
     element_id: ELEMENTS.tool(i),
     header: { title: { tag: 'plain_text', content: headerText } },
     expanded: false,
-    elements: [{ tag: 'markdown', content: sanitizeMarkdownForCardKit(lines.join('\n')) }],
+    elements: [{ tag: 'markdown', content: toolPanelMarkdown(lines.join('\n')) }],
   }
 }
 
@@ -1382,9 +1373,9 @@ export function toolCallPermissionElement(
     : `🔐 等审批 · ${toolName}`
   const agy = agyToolView(name)
   const inputBlock = isBashCommandTool(name)
-    ? renderBashBody(input, null, undefined, true)
+    ? renderBashInput(input, 'approval')
     : isShellSessionTool(name)
-      ? renderShellSessionBody(input, null)
+      ? renderShellSessionInput(input, 'approval')
       : isFileChangeTool(name)
         ? renderFileChangeBody(input, null)
         : isWebSearchTool(name)

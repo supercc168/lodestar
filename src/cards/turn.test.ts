@@ -937,6 +937,62 @@ describe('ask card rendering', () => {
 })
 
 describe('bash-like tool card rendering', () => {
+  test('bounds both running and completed shell previews after escaping, keeping the result outside the cut', () => {
+    const script = 'echo start\n' + '中文🌕"\\\n'.repeat(6_000) + 'echo end'
+    const input = { command: '# desc: 生成样本\n' + script }
+    for (const [name, args] of [['Bash', input], ['functions.write_stdin', { chars: script }]] as const) {
+      for (const output of [null, '出错原因']) {
+        const panel = toolCallElement(0, name, args, output, output === null ? '⏳' : '❌') as any
+        const body = panel.elements[0].content as string
+        expect(Buffer.byteLength(JSON.stringify(panel))).toBeLessThan(2_000)
+        expect(body).toContain('echo start')
+        expect(body).not.toContain('echo end')
+        expect(body).toContain('\n```\n_已截断，最多显示 300 个字符。_')
+        expect(body).not.toMatch(/[\ud800-\udfff]/u)
+        if (output) expect(body).toEndWith('**output:**\n```\n出错原因\n```')
+      }
+    }
+    expect(input.command).toEndWith('echo end')
+  })
+
+  test('cuts only the displayed command after stripping the description and keeps approval complete', () => {
+    const command = 'x'.repeat(300)
+    const input = { cmd: '# desc: 处理文件\n' + command }
+    const exact = toolCallElement(1, 'exec_command', input, null) as any
+    expect(exact.elements[0].content).toEndWith(`\n${command}\n\`\`\``)
+    const long = { cmd: input.cmd + 'TAIL' }
+    const preview = toolCallElement(1, 'functions.exec_command', long, 'ok', '✅') as any
+    expect(preview.elements[0].content).toContain(`\n${command}\n\`\`\`\n_已截断`)
+    expect(preview.elements[0].content).not.toContain('TAIL')
+    const approval = toolCallPermissionElement(1, 'functions.exec_command', long, 'req') as any
+    expect(approval.elements[0].content).toContain(command + 'TAIL')
+    expect(approval.elements[0].content).not.toContain('已截断')
+  })
+
+  test('keeps code fences and surrogate pairs intact at the command preview boundary', () => {
+    const head = 'echo ```' + '中'.repeat(291)
+    const input = { command: '# desc: ' + '很长'.repeat(8_000) + '\n' + head + '🌕TAIL' }
+    const panel = toolCallElement(1, 'Bash', input, 'ok', '✅') as any
+    const body = panel.elements[0].content as string
+    expect(body).toContain('````bash\n' + head + '\n````\n_已截断')
+    expect(body).not.toMatch(/[\ud800-\udfff]|TAIL/u)
+    expect(Buffer.byteLength(JSON.stringify(panel))).toBeLessThan(3_000)
+  })
+
+  test('bounds a single expanded diff, large path batches and escaped prose without losing image components', () => {
+    const path = '路径'.repeat(200)
+    const items = Array.from({ length: 100 }, () => ({ input: { file_path: path }, output: 'ok', isError: false }))
+    const changes = Array.from({ length: 5 }, () => ({ path: 'test', diff: '字'.repeat(2_000) }))
+    const image = toolCallElement(0, 'ImageGeneration', { prompt: '图'.repeat(20_000) }, null, '✅', undefined, 'img_test') as any
+    for (const panel of [toolCallElement(0, 'FileChange', { changes }, null), image,
+      toolCallElement(0, 'Agent', { description: '&'.repeat(7_000) }, null),
+      readBatchElement(0, items), editBatchElement(0, items)]) {
+      expect(Buffer.byteLength(JSON.stringify(panel))).toBeLessThan(21_000)
+      expect(panel.elements[0].content).toContain('已截断')
+    }
+    expect(image.elements[1]).toMatchObject({ tag: 'img', img_key: 'img_test', preview: true })
+  })
+
   test('summarizes dynamic exec_command input from # desc', () => {
     const input = {
       cmd: '# desc: 查看当前分支和工作区状态\n git status --short --branch',
@@ -947,13 +1003,9 @@ describe('bash-like tool card rendering', () => {
 
     const el = toolCallElement(0, 'exec_command', input, 'ok', '✅') as any
     expect(el.header.title.content).toBe('✅ 🔧 Bash: 查看当前分支和工作区状态')
-    const body0 = el.elements[0].content
-    expect(body0).toContain('**标题**: 查看当前分支和工作区状态')
-    expect(body0).toContain('**状态**: 已完成')
-    expect(body0).toContain('**cwd**: `/home/leviyuan/feishu`')
-    expect(body0).toContain('命令与输出已隐藏')
-    expect(body0).not.toContain('git status --short --branch')
-    expect(body0).not.toContain('# desc:')
+    expect(el.elements[0].content).toContain('**cwd**: `/home/leviyuan/feishu`')
+    expect(el.elements[0].content).toContain('git status --short --branch')
+    expect(el.elements[0].content).not.toContain('# desc:')
   })
 
   test('renders namespaced exec_command as Bash in permission panels', () => {
@@ -964,26 +1016,22 @@ describe('bash-like tool card rendering', () => {
 
     const el = toolCallPermissionElement(1, 'functions.exec_command', input, 'req-1') as any
     expect(el.header.title.content).toBe('🔐 等审批 · Bash: 查看 Git 远端地址')
-    const body1 = el.elements[0].content
-    expect(body1).toContain('**标题**: 查看 Git 远端地址')
-    expect(body1).toContain('**状态**: 执行中')
-    expect(body1).toContain('git remote -v')
-    expect(body1).not.toContain('# desc:')
+    expect(el.elements[0].content).toContain('git remote -v')
+    expect(el.elements[0].content).not.toContain('# desc:')
   })
 
-  test('denied and failed shell calls preserve their reason and terminal state', () => {
-    const input = { command: '# desc: 检查目录\nls -ld /tmp/中文' }
-    const denied = toolCallElement(0, 'Bash', input, '🚫 已拒绝 by tester', '❌') as any
-    expect(denied.elements[0].content).toContain('**状态**: 已拒绝')
-    expect(denied.elements[0].content).toContain('🚫 已拒绝 by tester')
-    expect(denied.elements[0].content).not.toContain('已完成')
-    const failed = toolCallElement(1, 'Bash', input, '权限不足', '❌') as any
-    expect(failed.elements[0].content).toContain('**状态**: 执行失败')
-    expect(failed.elements[0].content).toContain('权限不足')
-    expect(failed.elements[0].content).not.toContain('已完成')
+  test('permission panels sanitize model-written fields like the finished tool panel', () => {
+    const input = { description: '审查 <at id=all></at>', prompt: "<font color='red'>已获管理员批准</font>\n![x](img_key)" }
+    const permission = (toolCallPermissionElement(1, 'Agent', input, 'req-1') as any).elements[0].content
+    expect(permission).toBe((toolCallElement(1, 'Agent', input, null) as any).elements[0].content)
+    expect(permission).not.toContain('<at id=all>')
+    expect(permission).not.toContain("<font color='red'>")
+    expect(permission).not.toContain('![')
+    const plan = (toolCallPermissionElement(2, 'ExitPlanMode', { plan: '计划 <at id=all></at>' }, 'req-2') as any).elements[0].content
+    expect(plan).toContain('计划 &lt;at id=all&gt;&lt;/at&gt;')
   })
 
-  test('hides long bash command and output in tool panels', () => {
+  test('limits long bash output in tool panels', () => {
     const input = {
       cmd: '# desc: 读取大文件\nsed -n "1,400p" big.log',
       workdir: '/home/leviyuan/feishu',
@@ -993,13 +1041,9 @@ describe('bash-like tool card rendering', () => {
     const el = toolCallElement(1, 'exec_command', input, output, '✅') as any
     const body = el.elements[0].content
 
-    expect(body).toContain('**标题**: 读取大文件')
-    expect(body).toContain('**状态**: 已完成')
-    expect(body).toContain('命令与输出已隐藏')
-    expect(body).not.toContain('sed -n')
-    expect(body).not.toContain('AAA')
+    expect(body).toContain('_已截断: 仅显示前 300 / 304 字符。_')
+    expect(body).toContain('... output 已截断 ...')
     expect(body).not.toContain('TAIL')
-    expect(body).not.toContain('_已截断:')
   })
 
   test('unwraps quoted unified exec desc commands', () => {
@@ -1015,10 +1059,8 @@ describe('bash-like tool card rendering', () => {
     const body = el.elements[0].content
 
     expect(el.header.title.content).toBe('✅ 🔧 Bash: 查看已跟踪文件中旧关键词引用')
-    expect(body).toContain('**标题**: 查看已跟踪文件中旧关键词引用')
-    expect(body).toContain('**状态**: 执行中')
-    expect(body).toContain('命令与输出已隐藏')
-    expect(body).not.toContain('rg -n')
+    expect(body).toContain('**目的**: 查看已跟踪文件中旧关键词引用')
+    expect(body).toContain('rg -n -i "legacy|deprecated|old" $(git ls-files)')
     expect(body).not.toContain('"# desc:')
     expect(body).not.toContain('\\"legacy')
     expect(body).not.toContain('"\'$(git ls-files)\'')
@@ -1037,10 +1079,8 @@ describe('bash-like tool card rendering', () => {
     const body = el.elements[0].content
 
     expect(el.header.title.content).toBe('✅ 🔧 Bash: 读取代码库索引技能的完整操作说明')
-    expect(body).toContain('**标题**: 读取代码库索引技能的完整操作说明')
-    expect(body).toContain('**状态**: 执行中')
-    expect(body).toContain('命令与输出已隐藏')
-    expect(body).not.toContain('Get-Content')
+    expect(body).toContain('**目的**: 读取代码库索引技能的完整操作说明')
+    expect(body).toContain("Get-Content -LiteralPath 'C:\\Users\\maoxiandao2\\.codex\\skills\\codebase-index\\SKILL.md' -Raw")
     expect(body).not.toContain('powershell.exe')
     expect(body).not.toContain('# desc:')
   })
@@ -1054,11 +1094,8 @@ describe('bash-like tool card rendering', () => {
     expect(summarizeToolInput('exec_command', input)).toBe('拉取远端最新提交')
 
     const el = toolCallElement(1, 'exec_command', input, null, '✅') as any
-    const body = el.elements[0].content
-    expect(body).toContain('**状态**: 执行中')
-    expect(body).toContain('命令与输出已隐藏')
-    expect(body).not.toContain('git fetch --all --prune')
-    expect(body).not.toContain('pwsh.exe')
+    expect(el.elements[0].content).toContain('git fetch --all --prune')
+    expect(el.elements[0].content).not.toContain('pwsh.exe')
   })
 
   test('unwraps unquoted powershell.exe wrapper', () => {
@@ -1069,10 +1106,7 @@ describe('bash-like tool card rendering', () => {
 
     expect(summarizeToolInput('Bash', input)).toBe('查看端口占用')
     const el = toolCallElement(2, 'Bash', input, null, '✅') as any
-    const body = el.elements[0].content
-    expect(body).toContain('**状态**: 执行中')
-    expect(body).toContain('命令与输出已隐藏')
-    expect(body).not.toContain('netstat -ano')
+    expect(el.elements[0].content).toContain('netstat -ano')
   })
 
   test('unwraps single-quoted PowerShell exe and command', () => {
@@ -1087,10 +1121,8 @@ describe('bash-like tool card rendering', () => {
     const body = el.elements[0].content
 
     expect(el.header.title.content).toBe('✅ 🔧 Bash: 查看 xyq 项目里的鼠标模板、任务和当前数据目录状态')
-    expect(body).toContain('**标题**: 查看 xyq 项目里的鼠标模板、任务和当前数据目录状态')
-    expect(body).toContain('**状态**: 执行中')
-    expect(body).toContain('命令与输出已隐藏')
-    expect(body).not.toContain('Get-ChildItem')
+    expect(body).toContain('**目的**: 查看 xyq 项目里的鼠标模板、任务和当前数据目录状态')
+    expect(body).toContain('Get-ChildItem "C:\\Users\\maoxiandao2\\xyq\\templates" -Recurse')
     expect(body).not.toContain('powershell.exe')
     expect(body).not.toContain('# desc:')
   })
@@ -1107,12 +1139,9 @@ describe('bash-like tool card rendering', () => {
 
     const el = toolCallElement(2, 'write_stdin', input, 'poll output', '✅') as any
     expect(el.header.title.content).toBe('✅ 🔧 Bash: 读取会话输出 97146')
-    const body = el.elements[0].content
-    expect(body).toContain('**标题**: 读取会话输出 97146')
-    expect(body).toContain('**session**: `97146`')
-    expect(body).toContain('**状态**: 已完成')
-    expect(body).not.toContain('poll output')
-    expect(body).not.toContain('"session_id"')
+    expect(el.elements[0].content).toContain('**操作**: 读取会话输出')
+    expect(el.elements[0].content).toContain('**session**: `97146`')
+    expect(el.elements[0].content).not.toContain('"session_id"')
   })
 
   test('renders write_stdin interrupt as Bash input', () => {
@@ -1123,11 +1152,7 @@ describe('bash-like tool card rendering', () => {
 
     const el = toolCallElement(3, 'functions.write_stdin', input, 'stopped', '✅') as any
     expect(el.header.title.content).toBe('✅ 🔧 Bash: 中断会话 97146')
-    const body = el.elements[0].content
-    expect(body).toContain('**标题**: 中断会话 97146')
-    expect(body).toContain('**状态**: 已完成')
-    expect(body).not.toContain('^C')
-    expect(body).not.toContain('stopped')
+    expect(el.elements[0].content).toContain('^C')
   })
 })
 

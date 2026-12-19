@@ -110,12 +110,19 @@ export async function runCommand(
   userOpenId = '',
   messageId?: string,
   requester?: RequesterTenant,
+  parentMessageId?: string,
 ): Promise<boolean> {
   // Spec: explicit non-task control commands cancel awaiting_name.
   // Daemon routes controls here before onUserMessage / maybeConsumeGsdTaskName,
   // so clear on every consumed control (including bare `gsd` panel open).
   if (isControlCommandText(raw)) {
     clearGsdAwaitingName(s)
+  }
+  const merge = raw.trim().match(/^合并分卷(?:[ \t]+(\d+))?$/)
+  if (merge) {
+    clearGsdAwaitingName(s)
+    s.startVolumeMerge(userOpenId, parentMessageId ?? '', merge[1] ? Number(merge[1]) : undefined)
+    return true
   }
   const namedHi = raw.trim().match(/^hi[ \t]+([^\r\n]+)$/i)
   if (namedHi) {

@@ -348,7 +348,7 @@ interface MainCardOpts {
 /** Initial card sent at the start of each turn. CardKit streaming mode stays
  * on so the daemon can add/replace elements during the turn; assistant text
  * and footer status themselves are rendered via static element updates. */
-export function mainConversationCard(opts: MainCardOpts): object {
+export function mainConversationCard(opts: MainCardOpts) {
   const providerLabel = opts.provider ? agentProviderLabel(opts.provider) : 'Codex'
   const banner = opts.kind === 'watchdog_resume'
     ? [{ tag: 'markdown', content: '🛟 自动恢复 1/1 · 从上次有效进展继续' }]

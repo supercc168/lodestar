@@ -1,3 +1,4 @@
+import { boundedErrorResponse, writeBodyToFileAt } from './feishu-download'
 import { networkFetch } from './network'
 import {
   FeishuRecoveryWindow, FeishuRequestError, UPLOAD_RECOVERY_MS, UPLOAD_REQUEST_TIMEOUT_MS,
@@ -42,7 +43,7 @@ import {
   SESSION_TURNS_MAP_FILE,
   TEMP_SESSION_LEASES_FILE,
 } from './paths'
-import { log, logDiagnostic, logError } from './log'
+import { formatLogDiagnostic, log, logDiagnostic, logError, type NoticeType } from './log'
 import { attachmentDir } from './attachments'
 import { sessionActivity } from './session-activity'
 import { sync as spawnSync } from 'cross-spawn'
@@ -2187,10 +2188,18 @@ export async function deleteReaction(messageId: string, reactionId: string): Pro
  *   230012 — message not sent by this bot
  *   230023 — recipient has 200 unread urgent already
  *   230052 — missing scope / chat restricts urgent */
-export async function urgentApp(messageId: string, openIds: string[], stillRelevant?: () => boolean): Promise<boolean> {
-  if (!messageId) { log('feishu urgent delivery missing message'); return false }
-  if (openIds.length === 0) { log('feishu urgent delivery missing recipients'); return false }
-  if (!isFeishuPathId(messageId)) { log('feishu urgent delivery invalid message'); return false }
+export async function urgentApp(
+  messageId: string,
+  openIds: string[],
+  stillRelevant?: () => boolean,
+  context?: { notice: NoticeType; provider?: AgentProvider; trigger?: string },
+): Promise<boolean> {
+  // Keep diagnostics separate from both the request and the target. Count
+  // only actual PATCH attempts, excluding token lookup and obsolete sends.
+  const fields = { notice: context?.notice, provider: context?.provider, trigger: context?.trigger, attempt: 0 }
+  if (!messageId) { logDiagnostic('feishu urgent delivery missing message', fields); return false }
+  if (openIds.length === 0) { logDiagnostic('feishu urgent delivery missing recipients', fields); return false }
+  if (!isFeishuPathId(messageId)) { logDiagnostic('feishu urgent delivery invalid message', fields); return false }
   const url = `${OPEN_API_BASE}/im/v1/messages/${encodeURIComponent(messageId)}/urgent_app?user_id_type=open_id`
   try {
     // Callers fire this without awaiting it; a failed token refresh must be logged here
@@ -2200,17 +2209,18 @@ export async function urgentApp(messageId: string, openIds: string[], stillRelev
       const token = await getTenantToken()
       // 等待令牌或重试期间，后续轮次可能已经接手汇报。过时的加急不再发送。
       if (stillRelevant && !stillRelevant()) return null
+      fields.attempt++
       return fetchFeishuJson(url, {
         method: 'PATCH',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body,
       }, 'urgentApp')
     })
-    if (!json) { log('feishu urgent delivery superseded'); return false }
-    if (json.data?.invalid_user_id_list?.length) { log('feishu urgent delivery partially rejected'); return false }
-    log('feishu urgent delivery accepted')
+    if (!json) { logDiagnostic('feishu urgent delivery superseded', fields); return false }
+    if (json.data?.invalid_user_id_list?.length) { logDiagnostic('feishu urgent delivery partially rejected', fields); return false }
+    log(formatLogDiagnostic('feishu urgent delivery accepted', fields))
     return true
-  } catch (e) { logError('feishu urgent delivery failed', e); return false }
+  } catch (e) { logError('feishu urgent delivery failed', e, fields); return false }
 }
 
 /** Message ids and resource keys (`om_…`, `img_v3_…`, `file_v3_…`) are opaque single
@@ -2220,58 +2230,11 @@ function isFeishuPathId(value: string): boolean {
   return /^[A-Za-z0-9_.-]{1,256}$/.test(value) && !/^\.+$/.test(value)
 }
 
-/** Copy a response body into a file chunk by chunk at an explicit byte offset: memory
- * stays bounded whatever the size, retried chunks overwrite in place, and a broken
- * transfer rejects. (Bun's `Readable.fromWeb` pipeline instead hangs on an errored body
- * and leaks the error as an unhandled rejection.) */
-async function writeBodyToFileAt(body: ReadableStream<Uint8Array>, file: FileHandle, startOffset = 0): Promise<number> {
-  const reader = body.getReader()
-  let written = 0
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) return written
-      for (let offset = 0; offset < value.length;) {
-        const { bytesWritten } = await file.write(value, offset, value.length - offset, startOffset + written)
-        if (bytesWritten <= 0) throw new Error('附件写入提前结束')
-        offset += bytesWritten
-        written += bytesWritten
-      }
-    }
-  } catch (error) {
-    // Stop the transfer on a local write failure; an already failed body has nothing to cancel.
-    await reader.cancel(error).catch(() => {})
-    throw error
-  }
-}
-
-const MAX_ERROR_BODY_BYTES = 64 * 1024
 /** 飞书消息资源接口单次 Range 分片上限为 32 MB（超限返回 234046）；取 16 MiB 留足边界余量，单分片重试开销也小。 */
 export const ATTACHMENT_RANGE_CHUNK_BYTES = 16 * 1024 * 1024
 const IMAGE_DOWNLOAD_TIMEOUT_MS = 60_000
 const FILE_DOWNLOAD_TIMEOUT_MS = 5 * 60_000
 const DOWNLOAD_RETRY_DELAYS_MS = [1000, 4000]
-
-/** A failed download's body is read only for its diagnostics (code/message/log_id): keep
- * at most 64 KB and cancel the rest instead of buffering it. A cut JSON body still fails
- * with its HTTP status and log_id. */
-async function boundedErrorResponse(response: Response): Promise<Response> {
-  const chunks: Uint8Array[] = []
-  let size = 0
-  const reader = response.body?.getReader()
-  if (reader) {
-    try {
-      while (size < MAX_ERROR_BODY_BYTES) {
-        const { done, value } = await reader.read()
-        if (done) break
-        const part = value.subarray(0, MAX_ERROR_BODY_BYTES - size)
-        chunks.push(part)
-        size += part.length
-      }
-    } finally { await reader.cancel().catch(() => {}) }
-  }
-  return new Response(Buffer.concat(chunks), { status: response.status, statusText: response.statusText, headers: response.headers })
-}
 
 function isFeishuRangeRequiredError(error: unknown): boolean {
   const { code } = feishuErrorDetails(error)

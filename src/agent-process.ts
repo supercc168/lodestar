@@ -27,6 +27,7 @@ import type { ConversationCheckpoint } from './conversation'
  *  新后端只在数组上加一项;`isAgentProvider` 是会话/面板判定 provider 的唯一守卫。 */
 export const AGENT_PROVIDERS = ['codex', 'claude', 'dsh', 'agy'] as const
 export type AgentProvider = typeof AGENT_PROVIDERS[number]
+export type AgentTurnTrigger = 'user_message' | 'bg_task_resume' | 'scheduled_wakeup' | 'watchdog_resume'
 export function isAgentProvider(value: unknown): value is AgentProvider {
   return typeof value === 'string' && (AGENT_PROVIDERS as readonly string[]).includes(value)
 }
@@ -242,8 +243,10 @@ export interface AgentProcess extends EventEmitter {
   sendUserText(text: string, files?: string[], metadata?: { contextPrefix?: string }): UserTextDispatch
   /** Append guidance without interrupting the running task. False means no
    * native turn can accept it yet and nothing was submitted. Rejections must
-   * surface to the caller; an uncertain submission must never be replayed. */
-  steerUserText?(text: string, files?: string[], inputId?: string): Promise<boolean>
+   * surface to the caller; an uncertain submission must never be replayed.
+   * The visible turn's trigger lets a backend distinguish an autonomous
+   * turn claimed by Session from an otherwise idle initialization. */
+  steerUserText?(text: string, files?: string[], inputId?: string, trigger?: AgentTurnTrigger): Promise<boolean>
   sendInterrupt(): void
   /** Distinguish local preprocessing from a submitted native turn on stop. */
   hasPendingNativeTurn?(): boolean

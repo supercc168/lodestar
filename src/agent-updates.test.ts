@@ -38,7 +38,7 @@ const repoRoot = join(import.meta.dir, '..')
 
 const temporary: string[] = []
 afterEach(async () => {
-  for (const path of temporary.splice(0)) await retryAgentFileOperation(() => rm(path, { recursive: true }))
+  for (const path of temporary.splice(0)) await retryAgentFileOperation(() => rm(path, { recursive: true, force: true }))
 })
 /** Windows CI (AGENTS.md): settle first, then assert. Bun on Windows can spin inside
  * expect(promise).rejects while the promise waits on a timer or a retry. */
@@ -169,7 +169,7 @@ test.each(['codex', 'claude', 'dsh'] as const)('%s auto-update alone starts at t
   let signal: AbortSignal | undefined
   let finish!: () => void
   const done = new Promise<void>(resolve => { finish = resolve })
-  let stop: (() => void) | undefined
+  let stop: (() => Promise<void>) | undefined
   try {
     stop = startAgentAutoUpdates(() => {}, { enabled: { [agent]: true }, update: async (updatedAgent, options) => {
       expect(updatedAgent).toBe(agent)
@@ -201,7 +201,7 @@ test('enabled 单档的六小时节拍:真实更新写入注入根,stop 后 tick
   const timer = withTimerHarness()
   let checks = 0
   let signal: AbortSignal | undefined
-  let stop: (() => void) | undefined
+  let stop: (() => Promise<void>) | undefined
   try {
     stop = startAgentAutoUpdates(() => {}, {
       enabled: { [agent]: true },
@@ -224,12 +224,12 @@ test('enabled 单档的六小时节拍:真实更新写入注入根,stop 后 tick
     })
     const state = JSON.parse(await readFile(join(root, agent, 'current.json'), 'utf8'))
     expect(state.directory.startsWith(root)).toBe(true)
-    stop()
+    await stop()
     expect(signal?.aborted).toBe(true)
     expect(timer.pending()).toBe(0)
     timer.tickAll()
     expect(checks).toBe(1)
-  } finally { stop?.(); timer.restore() }
+  } finally { await stop?.(); timer.restore() }
 })
 
 test('a pending Codex update and a failed Claude update do not block each other or enable DSH', async () => {
@@ -244,7 +244,7 @@ test('a pending Codex update and a failed Claude update do not block each other 
   const checks: string[] = []
   const signals = new Map<string, AbortSignal>()
   const reports: string[] = []
-  let stop: (() => void) | undefined
+  let stop: (() => Promise<void>) | undefined
   try {
     stop = startAgentAutoUpdates(message => { reports.push(message) }, {
       enabled: { codex: true, claude: true, dsh: false },
@@ -830,7 +830,7 @@ test('a failed scheduled update keeps the current install and succeeds on the ne
   let pending!: ReturnType<typeof updateAgentRuntime>
   let checks = 0
   const reports: string[] = []
-  let stop: (() => void) | undefined
+  let stop: (() => Promise<void>) | undefined
   try {
     stop = startAgentAutoUpdates(message => { reports.push(message) }, { enabled: { codex: true }, update: (agent, options) => {
       checks++

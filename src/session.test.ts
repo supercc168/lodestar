@@ -6950,7 +6950,7 @@ describe('Session in-flight user guidance', () => {
       try {
         await session.onUserMessage('请先检查这里', ['/tmp/context.txt'], 'ou_user', 'om_guidance')
         await session.steeringSend
-        expect(steered).toEqual([['[file: /tmp/context.txt]\n请先检查这里', [], expect.any(String)]])
+        expect(steered).toEqual([['[file: /tmp/context.txt]\n请先检查这里', [], expect.any(String), 'user_message']])
         expect(proc.sentTexts).toEqual([])
         expect(session.currentTurn).toBe(turn)
         expect(session.pendingMidTurnMsgs).toEqual([])
@@ -6983,6 +6983,51 @@ describe('Session in-flight user guidance', () => {
         expect(oldWrites).toContain('提交之后仍未消费的旧任务输出')
         expect(newWrites).not.toContain('提交之后仍未消费的旧任务输出')
       } finally { await session.closeTurnCard('测试收尾') }
+    })
+  }
+
+  for (const trigger of ['bg_task_resume', 'scheduled_wakeup'] as const) {
+    test(`headless Claude accepts guidance during ${trigger} without waiting for result`, async () => {
+      const session = new Session('claude-steering', 'chat_id') as any
+      const proc = new ClaudeAgentProcess({ workDir: session.workDir, effort: 'high' }) as any
+      proc.started = true
+      session.selectedProvider = 'claude'
+      session.selectedTokenSourceId = null
+      session.wireProc(proc)
+      const native = (message: object) => proc.handleMessage({ session_id: 'claude-steering', ...message })
+      if (trigger === 'bg_task_resume') {
+        native({ type: 'system', subtype: 'task_notification', task_id: 'bg', status: 'completed' })
+        native({ type: 'system', subtype: 'init' })
+      } else {
+        native({ type: 'user', isMeta: true, promptSource: 'sdk', message: { content: '定时检查' } })
+      }
+      await waitUntil(() => session.currentTurn?.trigger === trigger && !session.openingTurn)
+      try {
+        await session.onUserMessage('先看日志', [], 'ou_user', 'om_extra')
+        await session.steeringSend
+        expect(proc.input.size).toBe(1)
+        const { value } = await proc.input.next()
+        expect(value.priority).toBe('next')
+        expect(value.message.content).toEqual([{ type: 'text', text: '先看日志' }])
+        expect(sentCards).toHaveLength(1)
+        expect(deletedReactions).toEqual([])
+        native({ type: 'command_lifecycle', command_uuid: value.uuid, state: 'started' })
+        native({ type: 'assistant', uuid: 'reply', message: { content: [{ type: 'text', text: '已检查日志' }] } })
+        await waitUntil(() => !session.steeringBoundary)
+        const replyCard = session.currentTurn.cardId
+        native({ type: 'result', subtype: 'success', user_message_uuids: [value.uuid], usage: { input_tokens: 1, output_tokens: 2 } })
+        await waitUntil(() => !session.currentTurn && !session.turnCloseInflight.size)
+        expect(sentCards).toHaveLength(2)
+        expect(JSON.stringify(sentCards[1])).toContain('📥 追加 (1) #1')
+        expect(calls.some(call => call.path === `/cards/${replyCard}/elements`
+          && String(call.body.elements).includes('已检查日志'))).toBe(true)
+        expect(deletedReactions).toEqual([['om_extra', 'reaction-om_extra']])
+        expect(session.pendingMidTurnMsgs).toEqual([])
+        expect(session.turnCounter).toBe(1)
+        expect(sentRawTexts).toEqual([])
+      } finally {
+        if (session.currentTurn) await session.closeTurnCard('测试收尾')
+      }
     })
   }
 
@@ -7426,6 +7471,69 @@ describe('Session automatic file delivery', () => {
     try { ftruncateSync(fd, bytes) } finally { closeSync(fd) }
     return path
   }
+
+  test('replying to a delivery card restores one file in the same folder without starting an agent or changing grants', async () => {
+    const { FILE_DELIVERIES_DIR } = await import('./paths')
+    const { mkdirSync, readFileSync, existsSync } = await import('node:fs')
+    const { groupFileDelivery } = await import('./file-delivery-runtime')
+    const { feishuDrive } = await import('./feishu-drive')
+    const session = new Session('merge-project', 'merge-chat') as any
+    const folder = { name: 'merge-project', token: 'folder', url: 'https://example.test/folder' }
+    const parts = [1, 2].map(i => ({ token: 'vol' + i, bytes: 2, name: 'clip.mp4.00' + i, url: 'https://example.test/' + i }))
+    const receipt = join(FILE_DELIVERIES_DIR, 'merge-old.json')
+    mkdirSync(FILE_DELIVERIES_DIR, { recursive: true })
+    writeFileSync(receipt, JSON.stringify({
+      version: 1, chatId: 'merge-chat', messageId: 'original-card', folderAccessReady: true, folder,
+      files: [{ name: 'clip.mp4', status: 'ready', splitKind: 'raw', bytes: 4, totalParts: 2, parts }],
+    }))
+    const get = spyOn(groupFileDelivery, 'get').mockReturnValue(folder)
+    const grant = spyOn(groupFileDelivery, 'resolveFolder').mockRejectedValue(new Error('must not change access'))
+    let merged = ''
+    const download = spyOn(feishuDrive, 'downloadVolumes').mockImplementation(async (_folder, _parts, handle) => {
+      await handle.writeFile('abcd')
+    })
+    const upload = spyOn(feishuDrive, 'uploadDeliverable').mockImplementation(async (path, _folder, progress) => {
+      merged = path
+      const outcome = { bytes: 4, file: { name: 'clip.mp4', token: 'complete', bytes: 4, url: 'https://example.test/' + readFileSync(path, 'utf8') } }
+      progress(outcome)
+      return outcome
+    })
+    try {
+      expect(await session.runCommand('请帮忙合并分卷')).toBe(false)
+      expect(await session.runCommand('合并分卷', 'user', 'reply', undefined, 'original-card')).toBe(true)
+      await session.volumeMerge
+      expect(download).toHaveBeenCalledTimes(1)
+      expect(upload.mock.calls[0]?.[4]).toEqual(parts)
+      expect(grant).not.toHaveBeenCalled()
+      expect(JSON.stringify(sentCards)).toContain('[clip.mp4](https://example.test/abcd)')
+      expect(existsSync(merged)).toBe(false)
+      expect(session.fileDeliveries.size).toBe(0)
+      expect(session.proc).toBeFalsy()
+    } finally {
+      get.mockRestore(); grant.mockRestore(); download.mockRestore(); upload.mockRestore()
+      rmSync(receipt, { force: true })
+      session.dispose()
+    }
+  })
+
+  test('a volume merge does not block the chat and can be stopped during download', async () => {
+    const runtime = await import('./file-delivery-runtime')
+    const session = new Session('merge-stop', 'merge-chat') as any
+    const merge = spyOn(runtime, 'mergeDeliveryVolumes').mockImplementation(async (_context, _message, _index, signal) => {
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+    })
+    try {
+      await session.runCommand('合并分卷 2', 'user', 'reply', undefined, 'original-card')
+      const work = session.volumeMerge
+      await session.runCommand('合并分卷 2', 'user', 'duplicate', undefined, 'original-card')
+      expect(merge).toHaveBeenCalledTimes(1)
+      expect(merge.mock.calls[0]?.slice(1, 3)).toEqual(['original-card', 2])
+      await session.runCommand('stop')
+      await work
+      expect(merge.mock.calls[0]?.[3].aborted).toBe(true)
+      expect(session.fileDeliveries.size).toBe(0)
+    } finally { merge.mockRestore(); session.dispose() }
+  })
 
   test.each(['codex', 'claude', 'dsh'] as const)('%s routes files in main, BTW and WT sessions without changing user input', async provider => {
     const small = localFile('report.pdf', 1024)
@@ -12971,6 +13079,163 @@ describe('Session turn close vs mid-turn rotation race', () => {
 })
 
 describe('Session card size capacity', () => {
+  test('long scripts stay on one page with their results and full execution inputs', async () => {
+    const session = new Session('command-previews', 'chat_id') as any
+    const owner = session.beginTurnOpen(null, 0, true)
+    const turn = await session.openTurnCard(owner, '', 'user_message')
+    session.releaseTurnOpen(owner)
+    try {
+      const command = '# desc: 生成样本\n' + '中'.repeat(11_000) + 'END_OF_SCRIPT'
+      for (let i = 0; i < 9; i++) {
+        const id = `command-${i}`
+        sessionTools.addTool(session, session.proc as any, id, 'Bash', { command })
+        sessionTools.completeTool(session, session.proc as any, id, `结果 ${i}`, false)
+        expect(turn.toolByUseId.get(id).input.command).toBe(command)
+      }
+      await session.closeTurnCard()
+      expect(turn.rotateCount).toBe(0)
+      expect(JSON.stringify(calls)).not.toContain('END_OF_SCRIPT')
+      const updates = calls.filter(c => c.method === 'PUT' && c.path.includes('/elements/tool_'))
+      expect(updates).toHaveLength(9)
+      updates.forEach((c, i) => expect(c.body.element).toContain(`结果 ${i}`))
+      expect(sentRawTexts).toEqual([])
+    } finally {
+      session.stopFooterStatus(turn)
+      await cardkit.dispose(turn.cardId)
+    }
+  })
+
+  test('drains a synchronous burst across several pages before closing, keeping every finished tool once', async () => {
+    const session = new Session('size-burst', 'chat_id') as any
+    const owner = session.beginTurnOpen(null, 0, true)
+    const turn = await session.openTurnCard(owner, '', 'user_message')
+    session.releaseTurnOpen(owner)
+    try {
+      for (let i = 0; i < 9; i++) {
+        // Use full-length prompts to exercise pagination even with short command previews.
+        const prompt = '中'.repeat(i === 3 ? 10 : 3_000)
+        sessionTools.addTool(session, session.proc as any, `burst-${i}`, 'ImageGeneration', { prompt })
+        sessionTools.completeTool(session, session.proc as any, `burst-${i}`, `完成批次 ${i}`, false)
+      }
+      // No block-stop event. The final paragraph won't fit beside even one
+      // of the migrated tools. It must be delivered in full on a fresh page.
+      const answer = '最终回复' + '终'.repeat(7_000)
+      session.appendAssistant(answer)
+      await session.closeTurnCard()
+      const pages = new Map<string, Map<string, any>>()
+      for (const { method, path, body } of calls) {
+        const id = path.match(/^\/cards\/([^/]+)\/elements/)?.[1]
+        if (!id) continue
+        const element = method === 'POST' ? JSON.parse(body.elements)[0] : JSON.parse(body.element)
+        const elements = pages.get(id) ?? new Map()
+        pages.set(id, elements)
+        elements.set(element.element_id, element)
+      }
+      const results: string[] = []
+      for (const [id, elements] of pages) {
+        const json = JSON.stringify([...elements.values()])
+        expect(Buffer.byteLength(json)).toBeLessThan(27_000)
+        expect(cardkit.isDisposed(id)).toBe(true)
+        results.push(...json.match(/完成批次 \d+/g) ?? [])
+      }
+      expect(results).toEqual(Array.from({ length: 9 }, (_, i) => `完成批次 ${i}`))
+      expect([...pages.values()].flatMap(page => [...page.values()]).filter(el => el.content === answer)).toHaveLength(1)
+      expect(turn.failureRotateCount).toBe(0)
+      expect(sentTexts).toEqual([])
+      expect(sentRawTexts).toEqual([])
+    } finally {
+      session.stopFooterStatus(turn)
+      await cardkit.dispose(turn.cardId)
+    }
+  })
+
+  for (const operation of ['add', 'replace', 'assistant'] as const) {
+    test(`preflights a growing ${operation} below the count limit and migrates it even if the turn closes immediately`, async () => {
+      const session = new Session('size-preflight', 'chat_id') as any
+      session.pendingTurnInputs = ['原始输入' + '中'.repeat(4_000)]
+      const owner = session.beginTurnOpen(null, 0, true)
+      const turn = await session.openTurnCard(owner, '', 'user_message')
+      session.releaseTurnOpen(owner)
+      const oldId = turn.cardId
+      try {
+        const large = '大段内容' + '🌕'.repeat(4_000)
+        if (operation === 'assistant') {
+          session.appendAssistant(large)
+          session.finalizeCurrentAssistantSegment()
+        } else {
+          sessionTools.addTool(session, session.proc as any, 'large', 'ImageGeneration', { prompt: operation === 'add' ? large : '初稿' })
+          sessionTools.completeTool(session, session.proc as any, 'large', '保留结果', false, { prompt: large })
+        }
+        expect(turn.rotating).not.toBeNull()
+        await session.closeTurnCard()
+        expect(turn.cardId).not.toBe(oldId)
+        expect(turn.rotateCount).toBe(1)
+        expect(turn.failureRotateCount).toBe(0)
+        expect(sentCards).toHaveLength(2)
+        const writes = (id: string) => calls.filter(c => c.path.startsWith(`/cards/${id}/`))
+        expect(JSON.stringify(writes(oldId))).not.toContain('大段内容')
+        const migrated = writes(turn.cardId).filter(c => c.method === 'POST' && String(c.body.elements).includes('大段内容'))
+        expect(migrated).toHaveLength(1)
+        if (operation !== 'assistant') expect(migrated[0]!.body.elements).toContain('保留结果')
+        for (const id of [oldId, turn.cardId]) {
+          const last = writes(id).at(-1)!
+          expect(last.path).toBe(`/cards/${id}/settings`)
+          expect(JSON.parse(last.body.settings).config.streaming_mode).toBe(false)
+          expect(cardkit.isDisposed(id)).toBe(true)
+        }
+        expect(sentTexts).toEqual([])
+        expect(sentRawTexts).toEqual([])
+      } finally {
+        if (turn.rotating) await turn.rotating
+        session.stopFooterStatus(turn)
+        await cardkit.dispose(oldId)
+        await cardkit.dispose(turn.cardId)
+      }
+    })
+  }
+
+  for (const failure of ['recover', 'persistent', 'validation'] as const) {
+    test(`only a 200860 old-page close gets one smaller receipt per operation (${failure})`, async () => {
+      const session = new Session('size-close', 'chat_id') as any
+      const oldId = 'card_size_close_old'
+      const turn = turnState(oldId)
+      session.currentTurn = turn
+      cardkit.recordCardCreated(oldId, 2)
+      const attempts: Record<string, any[]> = { PUT: [], PATCH: [] }
+      const goodFetch = globalThis.fetch
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input)).pathname
+        const method = init?.method ?? 'GET'
+        if (!path.includes(`/cards/${oldId}/`)) return goodFetch(input, init)
+        const body = JSON.parse(String(init?.body))
+        attempts[method]!.push(JSON.parse(body.element ?? body.settings))
+        return Response.json(failure === 'recover' && attempts[method]!.length === 2 ? { code: 0 }
+          : failure === 'validation' ? { code: 300121, msg: 'invalid' }
+          : { code: 200860, msg: 'card over max size' }, { headers: { 'x-tt-logid': 'close-diagnostic' } })
+      }) as typeof fetch
+      try {
+        session.startMidTurnRotate(turn)
+        await turn.rotating
+        for (const values of Object.values(attempts)) {
+          expect(values).toHaveLength(failure === 'validation' ? 1 : 2)
+          if (values.length > 1) expect(Buffer.byteLength(JSON.stringify(values[1]))).toBeLessThan(Buffer.byteLength(JSON.stringify(values[0])))
+        }
+        expect(attempts.PATCH!.at(-1).config.streaming_mode).toBe(false)
+        expect(cardkit.isDisposed(oldId)).toBe(failure === 'recover')
+        if (failure === 'recover') expect(sentRawTexts).toEqual([])
+        else {
+          expect(sentRawTexts).toHaveLength(1)
+          expect(sentRawTexts[0]).toContain('footer=MISS, settings=MISS')
+          expect(sentRawTexts[0]).toContain('log_id=close-diagnostic')
+        }
+      } finally {
+        session.stopFooterStatus(turn)
+        await cardkit.dispose(oldId)
+        await cardkit.dispose(turn.cardId)
+      }
+    })
+  }
+
   for (const provider of ['codex', 'claude'] as const) {
     test(`${provider} preserves live deltas and whitespace while earlier paragraphs migrate`, async () => {
       const session = new Session('rotate-live-buffer', 'chat_id') as any
@@ -13085,12 +13350,8 @@ describe('Session card size capacity', () => {
           expect(turn.cardRotationFailed).toBe(false)
           expect(sentCards).toHaveLength(1)
           const migrated = calls.filter(call => call.path.startsWith(`/cards/${newCardId}/elements`))
-          // 合并调和:上游断言工具结果原文进换后卡(上游 renderBashBody 全量渲染
-          // output);本地定型卡面(src/cards/tool.ts,控 200860 体积)隐藏命令与
-          // 输出。保留用例本意"迁移后工具面板在换后卡上仍在",改钉面板行本身
-          // (工具标题 + 完成态)已重建。
           expect(JSON.stringify(migrated)).toContain('查看结果')
-          expect(JSON.stringify(migrated)).toContain('已完成')
+          expect(JSON.stringify(migrated)).toContain('retained tool result')
           expect(turn.toolByUseId.has('tool_use_size')).toBe(true)
           expect(sentRawTexts.join('\n')).not.toContain('未识别为卡片容量超限')
           expect(calls.filter(call => call.method === 'POST' && call.path === `/cards/${newCardId}/elements`)).toHaveLength(1)
@@ -13143,12 +13404,9 @@ describe('Session card size capacity', () => {
       await cardkit.flush(turn.cardId)
       sessionTools.completeTool(session, session.proc, 'later-tool', '后续工具结果', false)
       await cardkit.flush(turn.cardId)
-      // 合并调和:同 describe 前例 —— 上游钉工具结果原文进卡,本地定型卡面
-      // 隐藏命令与输出;用例本意"容量失败后后续输出仍可写"由前述
-      // addElementChecked 断言承担,这里改钉后续工具面板完成态落地。
       const laterPanel = JSON.stringify(calls.filter(call => call.path.startsWith(`/cards/${turn.cardId}/elements`)))
       expect(laterPanel).toContain('后续工具')
-      expect(laterPanel).toContain('已完成')
+      expect(laterPanel).toContain('后续工具结果')
       expect(replacementCount).toBe(1)
     } finally {
       if (turn.rotating) await turn.rotating
@@ -13273,9 +13531,7 @@ describe('Session card pagination', () => {
           expect(JSON.stringify(calls)).not.toContain('完整的最终回复')
           const toolResults = calls.filter(call => call.method === 'PUT' && call.path.endsWith('/tool_0'))
           expect(toolResults).toHaveLength(6)
-          // 合并取舍:本地定型卡面(cards/tool.ts)隐藏命令与输出,结果原文不上卡,
-          // 面板完成态(工具标题 + 已完成)即"结果已落地"的可观测面。
-          expect(toolResults.every(call => call.body.element.includes('已完成'))).toBe(true)
+          expect(toolResults.every(call => call.body.element.includes('相同的工具结果'))).toBe(true)
         } finally {
           if (turn.rotating) await turn.rotating
           session.stopFooterStatus(turn)
@@ -13587,12 +13843,9 @@ describe('Session rotate cap counts only failure-triggered rotations', () => {
             await turn.rotating
             await cardkit.flush(turn.cardId)
             expect(turn.cardRotationFailed).toBe(false)
-            // 合并调和:上游钉工具结果原文进卡(renderBashBody 全量渲染);本地
-            // 定型卡面(cards/tool.ts)隐藏命令与输出。保留用例本意"续卡恢复后
-            // 工具结果以完成态面板落地",改钉面板标题 + 完成态。
             const recovered = JSON.stringify(calls)
             expect(recovered).toContain('运行任务')
-            expect(recovered).toContain('已完成')
+            expect(recovered).toContain('恢复后完整的工具结果')
           } else {
             turn.currentAssistantSegmentId = 'assistant_0'
             turn.currentAssistantText = '完整的最终回复'
@@ -14239,6 +14492,8 @@ describe('Session SDK-initiated bg-task resume turns', () => {
     const proc = new FakeAgentProc('claude', 'claude-session-1')
     session.proc = proc
     session.selectedProvider = 'claude'
+    // Keep the fake process and the session on the same source even if another suite registered a default.
+    session.selectedTokenSourceId = proc.tokenSourceId
     session.lastUserOpenId = 'ou_user'
     session.wireProc(proc)
     proc.emit('init', { session_id: 'claude-session-1' }) // boot init,无用户批次,不开卡
@@ -14747,6 +15002,7 @@ describe('Session SDK-initiated bg-task resume turns', () => {
       // 下一条消息照常开卡、收尾并推送：打断标记没有吞掉它的 result。
       open.restore()
       await session.onUserMessage('下一条', [], 'ou_user', 'om_next')
+      expect(session.proc).toBe(proc)
       await waitFor(() => session.currentTurn !== null)
       emitClaudeResult(proc)
       await waitFor(() => session.currentTurn === null && urgentPushes.length === 1)

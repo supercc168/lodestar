@@ -49,12 +49,84 @@ export interface ElementPlacement {
   targetElementId?: string
 }
 
+// Card Kit limits the complete card to 30 KB. Keep room for the final footer,
+// preview and server-side markup. Only conversation cards can replay a write.
+const CONVERSATION_PAGE_BYTES = 26_000
+
+export interface ConversationPage {
+  card: { body: { elements: object[] } }
+  /** True only if the owner can rebuild this element on a continuation card. */
+  deferOverflow: (elementId: string, reserved: Iterable<string>) => boolean
+}
+
+/** Account for the actual outbound JSON, including the initial user panel. Reserve
+ * at enqueue time so a burst of tools or a synchronous turn close cannot outrun
+ * pagination. Repeated PUTs share a slot; keep its high-water mark until all
+ * pending writes settle, then charge only the last confirmed version. */
+class PageBudget {
+  private readonly slots = new Map<string, { written: number; reserved: number; pending: number }>()
+  private readonly deferOverflow: ConversationPage['deferOverflow']
+  private total: number
+  private forwarding = false
+
+  constructor(page: ConversationPage) {
+    this.deferOverflow = page.deferOverflow
+    const card = neutralizeMarkdownImagesInCard(page.card)
+    this.total = Buffer.byteLength(JSON.stringify(card))
+    for (const element of card.body.elements) {
+      const id = (element as { element_id?: string }).element_id
+      if (!id) continue
+      const bytes = Buffer.byteLength(JSON.stringify(element)) + 1 // array separator
+      this.slots.set(id, { written: bytes, reserved: bytes, pending: 0 })
+    }
+  }
+
+  needsPageForFinalElement(element: object): boolean {
+    if (this.slots.size <= 1) return false // only the footer has an ID on a blank continuation
+    return this.total + Buffer.byteLength(JSON.stringify(neutralizeMarkdownImagesInCard(element))) + 1 > CONVERSATION_PAGE_BYTES
+  }
+
+  reserve(id: string | undefined, element: object, replayable: boolean) {
+    const bytes = Buffer.byteLength(JSON.stringify(element)) + 1
+    const existing = id ? this.slots.get(id) : undefined
+    const slot = existing ?? { written: 0, reserved: 0, pending: 0 }
+    const growth = Math.max(0, bytes - slot.reserved)
+    // Don't let a small, later tool jump ahead of one already moving to the
+    // next page. Existing placeholders can still finish on their own page.
+    const full = growth > 0 && this.total + growth > CONVERSATION_PAGE_BYTES
+    if (id && replayable && (full || (this.forwarding && !existing)) && this.deferOverflow(id, this.slots.keys())) {
+      this.forwarding = true
+      return false
+    }
+    if (id) this.slots.set(id, slot)
+    this.total += growth
+    slot.reserved += growth
+    slot.pending++
+    return (landed: boolean) => {
+      if (landed) slot.written = bytes
+      if (--slot.pending > 0) return
+      this.total += slot.written - slot.reserved
+      slot.reserved = slot.written
+      if (id && !slot.written) this.slots.delete(id)
+    }
+  }
+
+  remove(id: string): void {
+    const slot = this.slots.get(id)
+    if (!slot) return
+    slot.written = 0
+    if (slot.pending) return
+    this.total -= slot.reserved
+    this.slots.delete(id)
+  }
+}
+
 interface CardState {
   sequence: number
   queue: Promise<void>
+  page?: PageBudget
   /** Live count of elements on the card. Initialised by
-   * `recordCardCreated` (session passes the body.elements.length of the
-   * just-sent card), then incremented in addElement's success branch and
+   * `recordCardCreated` from the initial body, then incremented in addElement's success branch and
    * decremented in deleteElement's. Used by session to pre-empt the
    * Card Kit component-count ceiling (300305, sometimes nested in 300315)
    * — once
@@ -285,30 +357,17 @@ export function isDisposed(cardId: string): boolean {
   return !cards.has(cardId)
 }
 
-/** Session calls this once right after sendCard + convertMessageToCard,
- * passing the number of elements that were in the card's initial body
- * (banner + userInputPanel + footer = 1–3 depending on turn
- * kind). Without this, the element-count tracker only sees adds/deletes
- * that happen *after* card creation, and session can't reliably decide
- * "is this card close to the limit?" — that's the data point that
- * triggers a mid-turn rotate before a confirmed `300305` capacity error.
- *
- * 新生命周期开始:同 id 重建(测试复用固定 card id / 飞书同 id 再开卡)时
- * 整体丢弃旧 state(deadElements/writeDead/closing/uncertainAdds 不跨生命
- * 周期残留),恢复可写。
- *
- * `onSuccess` is optional: only real content writes (addElement) fire it;
- * session uses it to clear the failure-rotate streak after recovery. */
 export function recordCardCreated(
   cardId: string,
-  initialElementCount: number,
+  initial: number | ConversationPage,
   onFailure?: CardWriteFailureHandler,
   onSuccess?: () => void,
 ): void {
   cards.set(cardId, {
     sequence: 0,
     queue: Promise.resolve(),
-    elementCount: initialElementCount,
+    elementCount: typeof initial === 'number' ? initial : initial.card.body.elements.length,
+    page: typeof initial === 'number' ? undefined : new PageBudget(initial),
     contentFingerprints: new Map(),
     deadElements: new Set(),
     failedAdds: new Map(),
@@ -328,10 +387,16 @@ export function getElementCount(cardId: string): number {
   return cards.get(cardId)?.elementCount ?? 0
 }
 
+/** A turn can end without a block-stop event. Check its buffered final
+ * paragraph before close takes a fixed card ID for the terminal transaction. */
+export function needsPageForFinalElement(cardId: string, element: object): boolean {
+  const s = cards.get(cardId)
+  return !s?.closing && !!s?.page?.needsPageForFinalElement(element)
+}
+
 /** Body elements whose latest content actually landed (上游 378f4a4). Session
- * uses these ids to distinguish completed output left on an old page from live
- * content that has to be rebuilt on every replacement card. Unknown cards
- * return an empty list. */
+ * uses these IDs to distinguish completed output left on an old page from live
+ * content that is rebuilt on every replacement card. Unknown cards return an empty list. */
 export function getWrittenContentElementIds(cardId: string): string[] {
   const s = cards.get(cardId)
   return s ? [...s.contentFingerprints.keys()].filter(id => !s.deadElements.has(id)) : []
@@ -809,7 +874,6 @@ export function addElement(
   if (s.closing || s.writeDead) return Promise.resolve()
   const safeElement = neutralizeMarkdownImagesInCard(element)
   const elementId = (safeElement as { element_id?: string }).element_id
-  const fingerprint = contentFingerprint(safeElement)
   // 失败可恢复(上游 378f4a4):保留原始 placement,后续同 id 的更新才能用
   // 最新内容在原位重建,而不是 PUT 一个远端不存在的幽灵元素。
   const missing = () => {
@@ -817,14 +881,26 @@ export function addElement(
     markElementDead(s, elementId)
     s.failedAdds.set(elementId, opts)
   }
+  const settle = s.page?.reserve(elementId, safeElement, true)
+  if (settle === false) {
+    // Keep the original queue position for migration and later tool results.
+    // No HTTP request was made, so do not consume a sequence or report an API error.
+    s.queue = s.queue.then(missing)
+    return s.queue
+  }
+  const fingerprint = contentFingerprint(safeElement)
   s.queue = s.queue.then(() => withReopenOnStreamingClosed(
     cardId,
     `addElement`,
     async recovery => {
-      if (s.writeDead) return
+      if (s.writeDead) {
+        settle?.(false)
+        return
+      }
       // The mutation confirms the POST or reconciliation before recording
       // either the element count or its latest content (上游 4185808).
       await addElementMutation(cardId, s, safeElement, opts, recovery)
+      settle?.(true)
       // 正文指纹只登记真正落地的 body 元素(键=元素 id,不含卡内序号);
       // footer 每秒重写,登记进去「同一内容」就永不稳定(上游 378f4a4)。
       if (elementId !== FOOTER_ELEMENT_ID) s.contentFingerprints.set(elementId ?? `#${s.sequence}`, fingerprint)
@@ -839,6 +915,8 @@ export function addElement(
       s.onSuccess?.()
     },
     (code, meta) => {
+      // Retain the missing add's placement. A later tool result must create
+      // its latest content rather than PUT a phantom ID or be discarded.
       // Add rejected ⇒ this element_id does not exist on Feishu's side.
       // Mark it dead so subsequent replace/delete aimed at it
       // short-circuit instead of spraying 300313/300121, but keep its
@@ -846,6 +924,7 @@ export function addElement(
       // Then forward the structured failure: session rotates only a
       // confirmed capacity error; validation/content failures keep the
       // current card (上游 4185808).
+      settle?.(false)
       missing()
       onFailure?.(code, meta)
     },
@@ -887,24 +966,31 @@ export function replaceElement(
     return Promise.resolve()
   }
   const safeElement = neutralizeMarkdownImagesInCard(element)
-  const fingerprint = contentFingerprint(safeElement)
   // 失败可恢复(上游 378f4a4 三态):记 failedReplacements,同 id 的后续写入
   // 可重试;被显式删除的元素不会被这条误放行(isElementDeleted 仍为真)。
   const rejected = () => {
     markElementDead(s, elementId)
     s.failedReplacements.add(elementId)
   }
+  const settle = s.page?.reserve(elementId, safeElement, elevateCardFailure)
+  if (settle === false) {
+    s.queue = s.queue.then(rejected)
+    return s.queue
+  }
+  const fingerprint = contentFingerprint(safeElement)
   s.queue = s.queue.then(() => withReopenOnStreamingClosed(
     cardId,
     `replaceElement ${elementId}`,
     async recovery => {
       if (s.writeDead) {
+        settle?.(false)
         onFailure?.()
         return
       }
       // 失败过的 add 用最新内容在原 placement 重建(POST),其余走 PUT;
       // 显式删除过的元素到这里短路。
       if (isElementDeleted(s, elementId)) {
+        settle?.(false)
         onFailure?.()
         return
       }
@@ -916,6 +1002,7 @@ export function replaceElement(
           element: JSON.stringify(safeElement),
         }, recovery)
       }
+      settle?.(true)
       s.deadElements.delete(elementId)
       s.failedAdds.delete(elementId)
       s.uncertainAdds.delete(elementId)
@@ -927,6 +1014,7 @@ export function replaceElement(
       // (上游 378f4a4 三态):换卡时把最新结果搬到新卡,同时允许同 id 重试;
       // footer tick 与隔离 PUT(notifyCardFailure:false,公式增强)保留原元素
       // 可写,raw LaTeX 继续可见(上游 9493684 判定拆分)。
+      settle?.(false)
       if (elevateCardFailure) rejected()
       onFailure?.(code, meta)
     },
@@ -962,7 +1050,7 @@ export async function replaceElementChecked(
     // 特化覆盖掉(replaceElementResult 走的就是显式 true 通道)。
     { notifyCardFailure: opts.notifyCardFailure },
   )
-  return !failed && !s.writeDead && !isElementDeleted(s, elementId)
+  return !failed && !s.writeDead && !s.deadElements.has(elementId)
 }
 
 /** Preserve failure classification for callers that rotate only on capacity. */
@@ -978,7 +1066,7 @@ export async function replaceElementResult(cardId: string, elementId: string, el
   await replaceElement(cardId, elementId, element,
     (_code, meta) => { failure = meta?.failure },
     { notifyCardFailure: true })
-  return { landed: !failure && !s.writeDead && !isElementDeleted(s, elementId), ...(failure ? { failure } : {}) }
+  return { landed: !failure && !s.writeDead && !s.deadElements.has(elementId), ...(failure ? { failure } : {}) }
 }
 
 export async function addElementChecked(
@@ -1005,7 +1093,7 @@ export async function addElementResult(
   return {
     // 失败可恢复的元素不算永久 false:真实结果由 failure / 三态决定
     // (上游 378f4a4)。
-    landed: !failure && !s.writeDead && !(elementId && isElementDeleted(s, elementId)),
+    landed: !failure && !s.writeDead && !(elementId && s.deadElements.has(elementId)),
     ...(failure ? { failure } : {}),
   }
 }
@@ -1027,6 +1115,16 @@ export function deleteElement(
     `deleteElement ${elementId}`,
     async recovery => {
       if (s.writeDead || isElementDeleted(s, elementId)) return
+      // 插入被明确拒绝、远端从未创建过的元素没有可删的对象：只在本地记为已删除。发 DELETE 必然失败并占住本卡队列
+      // 整个恢复窗口，保留 failedAdds 又会让之后的更新把它重新插入。结果未知的插入（uncertainAdds）可能已落地，照常删除。
+      if (s.failedAdds.has(elementId) && !s.uncertainAdds.has(elementId)) {
+        s.page?.remove(elementId)
+        s.failedAdds.delete(elementId)
+        s.failedReplacements.delete(elementId)
+        s.contentFingerprints.delete(elementId)
+        markElementDead(s, elementId)
+        return
+      }
       const seq = nextSeq(cardId)
       await call('DELETE', `/cards/${cardId}/elements/${elementId}`, {
         sequence: seq,
@@ -1034,6 +1132,7 @@ export function deleteElement(
       s.elementCount = Math.max(0, s.elementCount - 1)
       // 删除 = 与指纹/失败标记彻底脱钩:迟到的 replace/add 不得复活该元素
       // (上游 378f4a4)。
+      s.page?.remove(elementId)
       s.contentFingerprints.delete(elementId)
       s.failedAdds.delete(elementId)
       s.uncertainAdds.delete(elementId)
@@ -1206,4 +1305,16 @@ export async function dispose(cardId: string): Promise<void> {
   cancelSummary(cardId)
   await s.queue
   cards.delete(cardId)
+}
+
+/** 终态写入失败的卡先保留状态（失败后仍可补写、诊断），但不能永久驻留：它的 onFailure 闭包还引着轮次与 Session。
+ *  到期后照常 dispose（飞书自己的 streaming 也在 10 分钟后关闭）；期间同 id 重新登记的卡不受影响。 */
+export const RETAINED_CARD_TTL_MS = 30 * 60_000
+export function disposeLater(cardId: string, delayMs = RETAINED_CARD_TTL_MS): void {
+  const s = cards.get(cardId)
+  if (!s) return
+  const timer = setTimeout(() => {
+    if (cards.get(cardId) === s) void dispose(cardId).catch(error => logError('cardkit retained card dispose failed', error))
+  }, delayMs)
+  timer.unref?.()
 }

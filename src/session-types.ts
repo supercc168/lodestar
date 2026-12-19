@@ -1,6 +1,6 @@
 /** Session 与 session-*.ts helper 共用的类型定义，不包含运行时导入。 */
 
-import type { AgentProvider, AgentReasoningEffort, AgentUsageSource } from './agent-process'
+import type { AgentProvider, AgentReasoningEffort, AgentTurnTrigger, AgentUsageSource } from './agent-process'
 import type { ConversationBranchBase, ConversationLaunch, ConversationRouting } from './conversation'
 import type { TurnAnchor } from './feishu'
 import type { FileDeliveryHandle } from './file-delivery-types'
@@ -12,7 +12,7 @@ import type { FileDeliveryHandle } from './file-delivery-types'
  *   'watchdog_resume' — watchdog 自动恢复轮(本地独有)
  *   'scheduled_wakeup' — Claude SDK Cron 定时唤醒轮(上游 7c14677)
  */
-export type TurnTrigger = 'user_message' | 'bg_task_resume' | 'watchdog_resume' | 'scheduled_wakeup'
+export type TurnTrigger = AgentTurnTrigger
 
 export interface TurnState {
   cardId: string

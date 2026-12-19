@@ -6,18 +6,24 @@ import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 
 import * as codexProcess from './codex-process'
+import * as dshProcess from './dsh-process'
 import { claudeTranscriptPath } from './claude-agent-process'
 import type { TokenSource } from './token-source'
 import './token-source-openrouter'
 
-// codex-process 在本文件被 mock.module 顶替(构造期替身,见下)。prototype 级单测
-// (threadParams 线格式)需要真实类,故在 mock 注册前捕获原始引用。
+// codex-process / dsh-process 在本文件被 mock.module 顶替(构造期替身,见下)。
+// 保存原始模块与真实类，文件结束后还原并按 fakeBackendSpawn 透传，避免跨文件泄漏。
 const RealCodexProcess = codexProcess.CodexProcess
-// mock.module 是进程级作用域。本文件只应在自己的用例里接管 spawn；文件结束后把替身
-// 交给真实 child_process，否则后面文件的 agy / DSH / git 子进程都会拿到 pid=4242 的假进程。
+const RealDshProcess = dshProcess.DshProcess
+const realCodexProcessModule = { ...codexProcess }
+const realDshProcessModule = { ...dshProcess }
 let fakeBackendSpawn = true
 const realChildProcess = require('node:child_process') as typeof import('node:child_process')
-afterAll(() => { fakeBackendSpawn = false })
+afterAll(() => {
+  fakeBackendSpawn = false
+  mock.module('./codex-process', () => realCodexProcessModule)
+  mock.module('./dsh-process', () => realDshProcessModule)
+})
 
 
 // ── 子进程替身 ─────────────────────────────────────────────────────────
@@ -43,34 +49,41 @@ mock.module('node:child_process', () => {
 
 // CodexProcess 构造即拉起 app-server,且测试树内没有 codex runtime(resolveCodexBin
 // 会抛):同上游用例的子进程替身只顶掉构造函数,其余导出(CODEX_* 常量)保持真实。
-// 注意:bun 的 mock.module 在同 worker 内跨文件可见(session.test.ts 同 worker 时
-// 其 listCodexConversations 用例会 spy 原型),Fake 需带同名方法面供 spyOn 正常钉。
+// 原型链继承 RealCodexProcess 并在 !fakeBackendSpawn 时直接返回真实实例。
+function FakeCodexProcess(this: any, opts: any): any {
+  if (!fakeBackendSpawn) return new RealCodexProcess(opts)
+  const self = Object.create(FakeCodexProcess.prototype)
+  EventEmitter.call(self)
+  self.provider = 'codex'
+  self.opts = opts
+  self.isAlive = () => false
+  self.listConversations = async () => { throw new Error('listConversations not mocked in agent-launch tests') }
+  self.kill = async () => {}
+  return self
+}
+Object.setPrototypeOf(FakeCodexProcess.prototype, RealCodexProcess.prototype)
+Object.setPrototypeOf(FakeCodexProcess, RealCodexProcess)
+
 mock.module('./codex-process', () => ({
   ...codexProcess,
-  CodexProcess: class FakeCodexProcess extends EventEmitter {
-    readonly provider = 'codex'
-    readonly opts: any
-    constructor(opts: any) { super(); this.opts = opts }
-    isAlive() { return false }
-    async listConversations(): Promise<never> { throw new Error('listConversations not mocked in agent-launch tests') }
-    setModelSettings(model: string, effort: any): Promise<void> {
-      return RealCodexProcess.prototype.setModelSettings.call(this, model, effort)
-    }
-    setModel(model: string): Promise<void> {
-      return RealCodexProcess.prototype.setModel.call(this, model)
-    }
-    async kill(): Promise<void> {}
-  },
+  CodexProcess: FakeCodexProcess as unknown as typeof RealCodexProcess,
 }))
 
 // DSH 后端在构造期就拉起子进程(dsh-runtime 的构造函数即 spawn node):用例只验
 // 接线面,故像 dsh-process.test.ts 的假 runtime 一样用替身顶掉 DshProcess。
+function FakeDshProcess(this: any, opts: any): any {
+  if (!fakeBackendSpawn) return new RealDshProcess(opts)
+  const self = Object.create(FakeDshProcess.prototype)
+  self.provider = 'dsh'
+  self.opts = opts
+  return self
+}
+Object.setPrototypeOf(FakeDshProcess.prototype, RealDshProcess.prototype)
+Object.setPrototypeOf(FakeDshProcess, RealDshProcess)
+
 mock.module('./dsh-process', () => ({
-  DshProcess: class FakeDshProcess {
-    readonly provider = 'dsh'
-    readonly opts: any
-    constructor(opts: any) { this.opts = opts }
-  },
+  ...dshProcess,
+  DshProcess: FakeDshProcess as unknown as typeof RealDshProcess,
 }))
 
 const { createAgentProcess } = await import('./agent-launch')
