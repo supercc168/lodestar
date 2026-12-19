@@ -66,7 +66,7 @@ import { createChatAttachmentDelivery, createFileDelivery, mergeDeliveryVolumes 
 import type { FileDeliveryHandle } from './file-delivery-types'
 import * as sessionWorktree from './session-worktree'
 import * as sessionTemp from './session-temp'
-import { validateConversationLaunch, type ConversationBranchBase, type ConversationCheckpoint, type ConversationLaunch, type ConversationRef, type ConversationRouting, type ConversationSummary, type PendingConversationLaunch } from './conversation'
+import { sameConversationCwd, validateConversationLaunch, type ConversationBranchBase, type ConversationCheckpoint, type ConversationLaunch, type ConversationRef, type ConversationRouting, type ConversationSummary, type PendingConversationLaunch } from './conversation'
 import { liveElapsed, type LiveElapsedMode } from './cards/format'
 import { getTokenSource, getTokenSourceForAccount, listEnabledTokenSourcesByAgent, tokenSourceProcessRevision, tokenSourceRuntimeModel, type TokenSource } from './token-source'
 import { boundCodexAccount, codexAccountInUse, codexAccounts, DEFAULT_CODEX_ACCOUNT, isCodexLoginPending, processCodexAccount } from './codex-accounts'
@@ -1055,7 +1055,7 @@ export class Session {
         const materializedRef = this.lastSessionRef
         const materialized = !stillPending
           && materializedRef?.provider === 'claude'
-          && materializedRef.cwd === this.workDir
+          && sameConversationCwd(materializedRef.cwd, this.workDir)
           && materializedRef.sessionId !== pendingLaunch.launch.source.sessionId
           && materializedRef.sessionId !== pendingLaunch.previousSessionId
         if (!stillPending && !materialized) {
@@ -2409,7 +2409,7 @@ export class Session {
     const materializedRef = this.lastSessionRef
     if (
       materializedRef?.provider === 'claude'
-      && materializedRef.cwd === this.workDir
+      && sameConversationCwd(materializedRef.cwd, this.workDir)
       && materializedRef.sessionId !== pending.launch.source.sessionId
       && materializedRef.sessionId !== pending.previousSessionId
     ) {
@@ -5090,7 +5090,7 @@ export class Session {
     if (
       checkpoint.provider !== proc.provider
       || checkpoint.source.sessionId !== proc.sessionId
-      || checkpoint.source.cwd !== this.workDir
+      || !sameConversationCwd(checkpoint.source.cwd, this.workDir)
     ) {
       const message = `拒绝了与当前会话不匹配的 checkpoint provider=${checkpoint.provider} source=${checkpoint.source.sessionId}`
       logDiagnostic('session: checkpoint ownership mismatch')
@@ -6756,7 +6756,7 @@ export class Session {
     const ref = this.lastSessionRef
     if (
       ref?.provider !== 'claude'
-      || ref.cwd !== this.workDir
+      || !sameConversationCwd(ref.cwd, this.workDir)
       || ref.sessionId === pending.launch.source.sessionId
       || ref.sessionId === pending.previousSessionId
     ) {

@@ -27,6 +27,7 @@ import * as cards from './cards'
 import { claudeTranscriptDir } from './claude-agent-process'
 import { isAgentSession } from './agent-session-registry'
 import {
+  sameConversationCwd,
   validateConversationLaunch,
   type ConversationBranchBase,
   type ConversationLaunch,
@@ -231,7 +232,7 @@ function forkLaunch(checkpoint: feishu.TurnAnchor['checkpoint']): Extract<Conver
  *  锚不可用作当前会话的分叉点)。getTurnAnchors 已是纯 V4。 */
 function eligibleAnchors(s: Session): feishu.TurnAnchor[] {
   return feishu.getTurnAnchors(s.sessionName)
-    .filter(anchor => anchor.checkpoint.provider === s.selectedProvider && anchor.checkpoint.source.cwd === s.workDir)
+    .filter(anchor => anchor.checkpoint.provider === s.selectedProvider && sameConversationCwd(anchor.checkpoint.source.cwd, s.workDir))
 }
 
 function usableBranchBase(s: Session): ConversationBranchBase {

@@ -47,6 +47,7 @@ import type {
   BgTaskUpdatedEvent,
 } from './claude-agent-process'
 import {
+  sameConversationCwd,
   validateConversationLaunch,
   type ConversationLaunch,
   type ConversationRef,
@@ -2042,7 +2043,7 @@ export class CodexProcess extends EventEmitter {
       : typeof res?.cwd === 'string'
         ? res.cwd
         : null
-    if (returnedCwd !== this.opts.workDir) {
+    if (!returnedCwd || !sameConversationCwd(returnedCwd, this.opts.workDir)) {
       throw new Error(`codex app-server ${method} returned cwd=${returnedCwd ?? 'MISS'}, expected ${this.opts.workDir}`)
     }
     if (launch.kind === 'fork' && thread.id === launch.source.sessionId) {
@@ -2135,7 +2136,8 @@ export class CodexProcess extends EventEmitter {
     const thread = res?.thread
     if (
       thread?.id !== sessionId
-      || thread.cwd !== this.opts.workDir
+      || typeof thread.cwd !== 'string'
+      || !sameConversationCwd(thread.cwd, this.opts.workDir)
       || thread.path !== path
       || !Array.isArray(thread.turns)
     ) {
@@ -2402,7 +2404,7 @@ export class CodexProcess extends EventEmitter {
           typeof raw?.id !== 'string' || !raw.id
           || typeof raw.preview !== 'string'
           || typeof raw.updatedAt !== 'number' || !Number.isFinite(raw.updatedAt)
-          || typeof raw.cwd !== 'string' || raw.cwd !== this.opts.workDir
+          || typeof raw.cwd !== 'string' || !sameConversationCwd(raw.cwd, this.opts.workDir)
         ) {
           throw new Error('thread/list returned an invalid thread summary')
         }

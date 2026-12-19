@@ -1,3 +1,4 @@
+import { realpathSync, statSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import type { AgentProvider, AgentReasoningEffort } from './agent-process'
 
@@ -87,6 +88,32 @@ export function conversationLaunchProvider(launch: ConversationLaunch): AgentPro
   return launch.kind === 'fresh' ? null : launch.source.provider
 }
 
+/**
+ * Compare two conversation working directories while treating symlinked
+ * directory aliases and their canonical realpath targets as equivalent.
+ * Fast-paths exact string equality so synthetic unit-test paths do no FS I/O,
+ * and fails closed (returns false) when either path is non-absolute, missing,
+ * dangling, or not a directory.
+ */
+export function sameConversationCwd(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return false
+  if (a === b) return true
+  if (!isAbsolute(a) || !isAbsolute(b)) return false
+  try {
+    const realA = realpathSync(a)
+    const realB = realpathSync(b)
+    if (!statSync(realA).isDirectory()) return false
+    return process.platform === 'win32'
+      ? realA.toLowerCase() === realB.toLowerCase()
+      : realA === realB
+  } catch {
+    return false
+  }
+}
+
 export function validateConversationLaunch(
   launch: ConversationLaunch,
   provider: AgentProvider,
@@ -113,7 +140,7 @@ export function validateConversationLaunch(
     if (launch.source.cwd === null) {
       throw new Error('conversation launch source cwd is missing')
     }
-    if (launch.source.cwd !== expectedCwd) {
+    if (!sameConversationCwd(launch.source.cwd, expectedCwd)) {
       throw new Error(`conversation launch cwd mismatch: source=${launch.source.cwd} target=${expectedCwd}`)
     }
   }
@@ -124,7 +151,7 @@ export function validateConversationLaunch(
   if (launch.through.source.sessionId !== launch.source.sessionId) {
     throw new Error('conversation checkpoint source does not match fork source')
   }
-  if (launch.through.source.cwd !== launch.source.cwd) {
+  if (!sameConversationCwd(launch.through.source.cwd, launch.source.cwd)) {
     throw new Error('conversation checkpoint cwd does not match fork source')
   }
   if (!launch.through.id.trim()) throw new Error('conversation checkpoint id is empty')

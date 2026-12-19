@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from 'bun:test'
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
@@ -22,7 +22,7 @@ import {
 import { resetAgentSessionRegistryForTest } from './agent-session-registry'
 // fork-only helpers under test:
 import { buildCodexAppServerArgs, buildCodexSpawnEnv, buildSpawnPath, codexLoginStatusAuthenticated } from './codex-process'
-import { validateConversationLaunch } from './conversation'
+import { sameConversationCwd, validateConversationLaunch } from './conversation'
 import { prepareCodexInputPolicyCatalog } from './codex-input-policy'
 import * as logModule from './log'
 
@@ -4137,6 +4137,160 @@ describe('validateConversationLaunch 五重校验(上游 ff44afb)', () => {
     expect(() =>
       validateConversationLaunch({ kind: 'fork', source, through: through as any }, 'codex', '/work'),
     ).not.toThrow()
+  })
+})
+
+describe('sameConversationCwd 与软链接工作目录兼容', () => {
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+
+  test('sameConversationCwd 等价匹配软链接目录与 realpath，拒绝无关/失效/非目录路径', () => {
+    const base = mkdtempSync(join(tmpdir(), 'lodestar-symlink-cwd-'))
+    try {
+      const realDir = join(base, 'real-project')
+      const linkDir = join(base, 'link-project')
+      const otherDir = join(base, 'other-project')
+      const brokenDir = join(base, 'broken-link')
+      const filePath = join(base, 'plain-file')
+      mkdirSync(realDir)
+      mkdirSync(otherDir)
+      symlinkSync(realDir, linkDir, linkType)
+      symlinkSync(join(base, 'missing-target'), brokenDir, linkType)
+      writeFileSync(filePath, 'not a dir\n')
+      const canonicalDir = realpathSync(realDir)
+
+      expect(sameConversationCwd('/repo', '/repo')).toBe(true)
+      expect(sameConversationCwd(linkDir, canonicalDir)).toBe(true)
+      expect(sameConversationCwd(canonicalDir, linkDir)).toBe(true)
+      expect(sameConversationCwd(linkDir, otherDir)).toBe(false)
+      expect(sameConversationCwd(join(base, 'missing-a'), join(base, 'missing-b'))).toBe(false)
+      expect(sameConversationCwd(brokenDir, realDir)).toBe(false)
+      expect(sameConversationCwd(filePath, filePath)).toBe(true)
+      expect(sameConversationCwd(filePath, linkDir)).toBe(false)
+      expect(sameConversationCwd('relative/a', 'relative/b')).toBe(false)
+      expect(sameConversationCwd(null, linkDir)).toBe(false)
+      expect(sameConversationCwd(linkDir, undefined)).toBe(false)
+
+      const source = { provider: 'codex' as const, sessionId: 'thread-src', cwd: canonicalDir }
+      const through = {
+        provider: 'codex' as const,
+        kind: 'turn' as const,
+        id: 'turn-1',
+        source: { provider: 'codex' as const, sessionId: 'thread-src', cwd: linkDir },
+      }
+      expect(() =>
+        validateConversationLaunch({ kind: 'resume', source }, 'codex', linkDir),
+      ).not.toThrow()
+      expect(() =>
+        validateConversationLaunch({ kind: 'fork', source, through }, 'codex', linkDir),
+      ).not.toThrow()
+      expect(() =>
+        validateConversationLaunch({ kind: 'resume', source }, 'codex', otherDir),
+      ).toThrow(/cwd mismatch/)
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  test('fresh thread/start 返回软链接 cwd 且 thread/read 返回 realpath 时落盘确认成功', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'lodestar-symlink-mat-'))
+    try {
+      const realDir = join(base, 'real-project')
+      const linkDir = join(base, 'link-project')
+      mkdirSync(realDir)
+      symlinkSync(realDir, linkDir, linkType)
+      const canonicalDir = realpathSync(realDir)
+      const rollout = join(base, 'thread-new.jsonl')
+      writeFileSync(rollout, '{"type":"turn_started"}\n')
+
+      const { proc, events } = launchHarness(linkDir, { launch: { kind: 'fresh' } }, method => {
+        if (method === 'initialize') return {}
+        if (method === 'thread/start') return { thread: { id: 'thread-new', cwd: linkDir, path: rollout } }
+        if (method === 'thread/read') return { thread: { id: 'thread-new', cwd: canonicalDir, path: rollout, turns: [] } }
+        throw new Error(`unexpected request ${method}`)
+      })
+
+      await proc.initializeAndStartThread()
+      expect(proc.isConversationResumable()).toBe(false)
+
+      proc.markConversationMaterialized('turn/started notification')
+      await proc.conversationMaterializationVerification
+
+      expect(proc.isConversationResumable()).toBe(true)
+      expect(events.some(([name, payload]) =>
+        name === 'conversation_materialized'
+        && payload?.session_id === 'thread-new'
+        && payload?.source === 'turn/started notification',
+      )).toBe(true)
+      expect(events.some(([name]) => name === 'conversation_materialization_failed')).toBe(false)
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  test('fork/resume 在软链接 workDir 与 realpath cwd 混用时通过校验并置为可恢复', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'lodestar-symlink-fork-'))
+    try {
+      const realDir = join(base, 'real-project')
+      const linkDir = join(base, 'link-project')
+      mkdirSync(realDir)
+      symlinkSync(realDir, linkDir, linkType)
+      const canonicalDir = realpathSync(realDir)
+      const rollout = join(base, 'thread-forked.jsonl')
+      writeFileSync(rollout, '{"type":"turn_started"}\n')
+
+      const source = { provider: 'codex' as const, sessionId: 'thread-src', cwd: canonicalDir }
+      const through = {
+        provider: 'codex' as const,
+        kind: 'turn' as const,
+        id: 'turn-1',
+        source: { provider: 'codex' as const, sessionId: 'thread-src', cwd: linkDir },
+      }
+      const { proc } = launchHarness(linkDir, { launch: { kind: 'fork', source, through } }, method => {
+        if (method === 'initialize') return {}
+        return { thread: { id: 'thread-forked', cwd: canonicalDir, path: rollout, turns: [] } }
+      })
+
+      await proc.initializeAndStartThread()
+      expect(proc.sessionId).toBe('thread-forked')
+      expect(proc.conversationResumable).toBe(true)
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  test('listConversations 与 readConversationRef 兼容 realpath cwd 并拒绝无关目录', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'lodestar-symlink-list-'))
+    try {
+      const realDir = join(base, 'real-project')
+      const linkDir = join(base, 'link-project')
+      const otherDir = join(base, 'other-project')
+      mkdirSync(realDir)
+      mkdirSync(otherDir)
+      symlinkSync(realDir, linkDir, linkType)
+      const canonicalDir = realpathSync(realDir)
+
+      let listRows: any[] = [
+        { id: 't-link', preview: 'link', updatedAt: 100, cwd: linkDir },
+        { id: 't-real', preview: 'real', updatedAt: 200, cwd: canonicalDir },
+      ]
+      const { proc } = launchHarness(linkDir, {}, method => {
+        if (method === 'thread/list') return { data: listRows, nextCursor: null }
+        if (method === 'thread/read') return { thread: { id: 't-real', cwd: canonicalDir } }
+        throw new Error(`unexpected request ${method}`)
+      })
+      proc.ensureInitialized = () => Promise.resolve()
+
+      const listed = await proc.listConversations()
+      expect(listed.map((row: any) => row.sessionId)).toEqual(['t-link', 't-real'])
+      const ref = await proc.readConversationRef('t-real')
+      expect(ref).toEqual({ provider: 'codex', sessionId: 't-real', cwd: canonicalDir })
+      expect(() => validateConversationLaunch({ kind: 'resume', source: ref }, 'codex', linkDir)).not.toThrow()
+
+      listRows = [{ id: 't-other', preview: 'other', updatedAt: 300, cwd: otherDir }]
+      await expect(proc.listConversations()).rejects.toThrow('thread/list returned an invalid thread summary')
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
   })
 })
 
