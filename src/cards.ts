@@ -43,6 +43,8 @@ export {
   displayToolName,
   summarizeToolInput,
   toolCallElement,
+  compactToolFallbackElement,
+  plainTextToolFallbackSummary,
   readBatchElement,
   editBatchElement,
   toolCallPermissionElement,

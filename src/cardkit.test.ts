@@ -2047,3 +2047,153 @@ describe('disposed card write guard (review #3)', () => {
     expect(cardkit.isDisposed(cardId)).toBe(true)
   })
 })
+
+describe('cardkit 300121 capacity classification and inline replace recovery', () => {
+  test('classifies 300121 wrapping 200860 or 300305 as capacity without misclassifying 300301', () => {
+    expect(cardkit.isCardSizeLimitFailure(300121, { message: 'Failed to replace element: inner code: 200860, card over max size' })).toBe(true)
+    expect(cardkit.isCardCapacityFailure(300121, { message: 'Failed to replace element: card over max size' })).toBe(true)
+    expect(cardkit.isElementLimitFailure(300121, { message: 'Failed to replace element: inner code: 300305' })).toBe(true)
+    expect(cardkit.isCardCapacityFailure(300121, { message: 'number of card components exceeds limit' })).toBe(true)
+    expect(cardkit.isCardCapacityFailure(300121, { message: 'markdown element content exceeds maximum length; code: 300301' })).toBe(false)
+    expect(cardkit.isCardCapacityFailure(300121, { message: 'element does not exist' })).toBe(false)
+    expect(cardkit.isMissingElementFailure(300313, { message: 'delete rejected' })).toBe(true)
+    expect(cardkit.isMissingElementFailure(300121, { message: 'element does not exist' })).toBe(true)
+    expect(cardkit.isMissingElementFailure(300121, { message: 'invalid payload; code: 300301' })).toBe(false)
+  })
+
+  test('replaceElement recovers in place with compactElement and releases PageBudget excess', async () => {
+    const cardId = 'card_compact_recovery'
+    const cardFailures: Array<number | undefined> = []
+    const el = (id: string, len: number) => ({ tag: 'markdown', element_id: id, content: 'x'.repeat(len) })
+    const card = { body: { elements: [el('tool_0', 1_000), el('footer', 10)] } }
+    cardkit.recordCardCreated(cardId, { card, deferOverflow: () => true }, code => cardFailures.push(code))
+    const goodFetch = globalThis.fetch
+    let putAttempts = 0
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace('/open-apis/cardkit/v1', '')
+      const method = String(init?.method ?? 'GET')
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      calls.push({ method, path, body })
+      if (method === 'PUT' && path === `/cards/${cardId}/elements/tool_0` && ++putAttempts === 1) {
+        return Response.json({ code: 300121, msg: 'markdown element content exceeds maximum length; code: 300301' })
+      }
+      return Response.json({ code: 0, data: {} })
+    }) as unknown as typeof fetch
+
+    try {
+      const landed = await cardkit.replaceElementChecked(cardId, 'tool_0', el('tool_0', 22_000), {
+        compactElement: () => el('tool_0', 200),
+      })
+      expect(landed).toBe(true)
+      expect(putAttempts).toBe(2)
+      expect(cardkit.isDeadElement(cardId, 'tool_0')).toBe(false)
+      expect(cardFailures).toEqual([])
+      globalThis.fetch = goodFetch
+      // 精简版仅 ~200B，预算按精简真实字节释放，后续 20KB 元素可直接入卡。
+      expect(await cardkit.addElementChecked(cardId, el('tool_1', 20_000))).toBe(true)
+    } finally {
+      globalThis.fetch = goodFetch
+      await cardkit.dispose(cardId)
+    }
+  })
+
+  test('replaceElement reinserts missing element (300121/300313) without double-counting elementCount', async () => {
+    for (const errBody of [
+      { code: 300121, msg: 'element does not exist' },
+      { code: 300313, msg: 'element not found' },
+    ]) {
+      const cardId = `card_missing_reinsert_${errBody.code}`
+      const cardFailures: Array<number | undefined> = []
+      cardkit.recordCardCreated(cardId, 1, code => cardFailures.push(code))
+      const el = (content: string) => ({ tag: 'markdown', element_id: 'tool_5', content })
+      await cardkit.addElementChecked(cardId, el('pending'))
+      expect(cardkit.getElementCount(cardId)).toBe(2)
+      expect(cardkit.wasConfirmedAdded(cardId, 'tool_5')).toBe(true)
+      calls = []
+      const goodFetch = globalThis.fetch
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input)).pathname.replace('/open-apis/cardkit/v1', '')
+        const method = String(init?.method ?? 'GET')
+        const body = init?.body ? JSON.parse(String(init.body)) : null
+        calls.push({ method, path, body })
+        if (method === 'PUT' && path === `/cards/${cardId}/elements/tool_5`) {
+          return Response.json(errBody)
+        }
+        return Response.json({ code: 0, data: {} })
+      }) as unknown as typeof fetch
+
+      try {
+        const landed = await cardkit.replaceElementChecked(cardId, 'tool_5', el('done'), {
+          reinsertPlacement: { type: 'insert_before', targetElementId: 'footer' },
+        })
+        expect(landed).toBe(true)
+        expect(calls.map(c => c.method)).toEqual(['PUT', 'POST'])
+        expect(calls[1]?.body.target_element_id).toBe('footer')
+        expect(cardkit.getElementCount(cardId)).toBe(2)
+        expect(cardkit.isDeadElement(cardId, 'tool_5')).toBe(false)
+        expect(cardFailures).toEqual([])
+      } finally {
+        globalThis.fetch = goodFetch
+        await cardkit.dispose(cardId)
+      }
+    }
+  })
+
+  test('replaceElement deletes before reinserting when PUTs fail, and aborts reinsert if DELETE fails', async () => {
+    const okCardId = 'card_del_reinsert_ok'
+    cardkit.recordCardCreated(okCardId, 1)
+    const el = (content: string) => ({ tag: 'markdown', element_id: 'tool_2', content })
+    await cardkit.addElementChecked(okCardId, el('pending'))
+    calls = []
+    const goodFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace('/open-apis/cardkit/v1', '')
+      const method = String(init?.method ?? 'GET')
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      calls.push({ method, path, body })
+      if (method === 'PUT') return Response.json({ code: 300121, msg: 'component state corrupted' })
+      return Response.json({ code: 0, data: {} })
+    }) as unknown as typeof fetch
+
+    try {
+      const landed = await cardkit.replaceElementChecked(okCardId, 'tool_2', el('full done'), {
+        compactElement: el('compact done'),
+        reinsertPlacement: { type: 'insert_before', targetElementId: 'footer' },
+        allowDeleteReinsert: true,
+      })
+      expect(landed).toBe(true)
+      expect(calls.map(c => c.method)).toEqual(['PUT', 'PUT', 'DELETE', 'POST'])
+      expect(cardkit.getElementCount(okCardId)).toBe(2)
+    } finally {
+      globalThis.fetch = goodFetch
+      await cardkit.dispose(okCardId)
+    }
+
+    const abortCardId = 'card_del_reinsert_abort'
+    cardkit.recordCardCreated(abortCardId, 1)
+    await cardkit.addElementChecked(abortCardId, el('pending'))
+    calls = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace('/open-apis/cardkit/v1', '')
+      const method = String(init?.method ?? 'GET')
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      calls.push({ method, path, body })
+      if (method === 'PUT') return Response.json({ code: 300121, msg: 'component state corrupted' })
+      if (method === 'DELETE') return Response.json({ code: 300121, msg: 'cannot delete component' })
+      return Response.json({ code: 0, data: {} })
+    }) as unknown as typeof fetch
+
+    try {
+      const landed = await cardkit.replaceElementChecked(abortCardId, 'tool_2', el('full done'), {
+        compactElement: el('compact done'),
+        reinsertPlacement: { type: 'insert_before', targetElementId: 'footer' },
+        allowDeleteReinsert: true,
+      })
+      expect(landed).toBe(false)
+      expect(calls.map(c => c.method)).toEqual(['PUT', 'PUT', 'DELETE'])
+    } finally {
+      globalThis.fetch = goodFetch
+      await cardkit.dispose(abortCardId)
+    }
+  })
+})

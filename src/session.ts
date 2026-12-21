@@ -42,7 +42,7 @@ import { countActiveClaudeSessions } from './session-activity'
 import { withChatMessageOrder } from './chat-message-order'
 import { feishuErrorDetails, formatFeishuError, redactMemberIds, redactPersonIdentifiers } from './feishu-errors'
 import { isTransientFeishuError } from './feishu-retry'
-import { formatLogDiagnostic, log, logError, logDiagnostic } from './log'
+import { errorLogFields, formatLogDiagnostic, log, logError, logDiagnostic } from './log'
 import { MANAGED_CLAUDE_PLUGIN_DIR } from './paths'
 import { captureCodexUsageCache } from './usage'
 import { codexCreditsSummary } from './cards/usage'
@@ -10259,8 +10259,23 @@ export class Session {
     turn.cardWriteFailureNotices.add(noticeKey)
     const operation = failure?.operation ?? 'unknown operation'
     const element = failure?.elementId ? ` element=${failure.elementId}` : ''
+    const diag = failure ? errorLogFields(failure) : {}
+    const diagParts = [`code=${code ?? 'MISS'}`]
+    if (typeof diag.subcode === 'number') diagParts.push(`subcode=${diag.subcode}`)
+    if (typeof diag.reason === 'string' && diag.reason !== 'unknown') diagParts.push(`reason=${diag.reason}`)
+    if (typeof failure?.httpStatus === 'number') diagParts.push(`status=${failure.httpStatus}`)
+    const appSecret = (config as { feishu?: { app_secret?: unknown } }).feishu?.app_secret
+    const safeSecret = typeof appSecret === 'string' && appSecret.length > 0 ? appSecret : null
+    if (typeof failure?.logId === 'string'
+      && /^[A-Za-z0-9_-]{4,64}$/.test(failure.logId)
+      && (!safeSecret || !failure.logId.includes(safeSecret))) {
+      diagParts.push(`log_id=${failure.logId}`)
+    }
+    const fallbackLine = failure?.fallbackText?.trim()
+      ? `\n${redactMemberIds(failure.fallbackText.trim())}`
+      : ''
     void feishu.sendTextRaw(this.chatId,
-      `⚠️ 对话卡片写入失败(${operation}${element})。${handling}同类错误本轮合并提示，完整诊断保留在日志。\ncode=${code ?? 'MISS'}`)
+      `⚠️ 对话卡片写入失败(${operation}${element})。${handling}同类错误本轮合并提示，完整诊断保留在日志。\n${diagParts.join(' ')}${fallbackLine}`)
   }
 
   onCardWriteFailure(
@@ -10682,6 +10697,22 @@ export class Session {
             await Promise.allSettled([...oldInflight])
           }
           await cardkit.flush(oldCardId)
+          // 旧卡上初始 POST 已落地、但终态 replace 失败并完整迁移至新卡的工具槽位，
+          // 在收尾前静默删除旧卡残留 ⏳ 占位，既避免双卡重复，也为终态 footer 释放空间。
+          const staleToolIds = new Set<string>()
+          for (const [useId, meta] of oldToolByUseId) {
+            const oldElId = cards.ELEMENTS.tool(meta.i)
+            if (staleToolIds.has(oldElId)) continue
+            if (!cardkit.wasConfirmedAdded(oldCardId, oldElId) || !cardkit.isDeadElement(oldCardId, oldElId)) continue
+            const batch = oldBatches.get(meta.i)
+            const migrated = batch
+              ? batch.items.every(item => item.output != null && turn.toolByUseId.has(item.toolUseId))
+              : !cards.asTaskToolName(meta.name) && meta.output != null && turn.toolByUseId.has(useId)
+            if (migrated) staleToolIds.add(oldElId)
+          }
+          for (const oldElId of staleToolIds) {
+            await cardkit.deleteElement(oldCardId, oldElId)
+          }
           // 旧卡上已完成的 assistant 段做最终替换。当前迁移中的半段尚未
           // 插入旧卡,直接跳过,避免同一段同时出现在两张卡上。已渲染段
           // 跳过 —— 原文重渲会把渲染版覆盖回 $$…$$ 降级(review #2)。

@@ -13,6 +13,7 @@ import * as cards from './cards'
 import * as feishu from './feishu'
 import { logError, logDiagnostic } from './log'
 import { finalizeAsk } from './session-ask'
+import * as sessionTools from './session-tools'
 
 export async function onPermissionDecision(
   s: Session,
@@ -58,14 +59,18 @@ export async function onPermissionDecision(
       const el = taskName
         ? cards.taskBoardElement(meta.i, s.taskBoard, { name: taskName, status: '❌' }, note)
         : cards.toolCallElement(meta.i, meta.name, meta.input, note, '❌')
-      void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el)
+      void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el, undefined, {
+        reinsertPlacement: () => ({ type: 'insert_before', targetElementId: sessionTools.taskLiveAnchor(turn) }),
+        allowDeleteReinsert: true,
+        fallbackText: () => cards.plainTextToolFallbackSummary(meta.name, meta.input, note, true),
+      })
     } else {
       const label = decision === 'allow_always' ? '始终允许' : '已允许'
       meta.resolvedNote = `✅ **${label}** by ${user || '匿名'}`
       const el = taskName
         ? cards.taskBoardElement(meta.i, s.taskBoard, { name: taskName, status: '⏳' }, meta.resolvedNote)
         : cards.toolCallElement(meta.i, meta.name, meta.input, null, '⏳', meta.resolvedNote)
-      void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el)
+      void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el, undefined, { notifyCardFailure: false })
     }
   }
 
