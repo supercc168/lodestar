@@ -173,7 +173,9 @@ export function errorLogFields(error: unknown): DiagnosticFields {
       : /unauthori[sz]ed|authentication|invalid.*(?:key|token)|未登录|认证/.test(text) ? 'authentication'
       : /forbidden|permission|eacces|eperm|权限/.test(text) ? 'permission'
       : /rate.?limit|too many requests|限流/.test(text) ? 'rate_limit'
-      : fields.code === 200860 || fields.code === 300305 || /capacity|too large|too long|over max size|number of card components[^\n.]{0,60}exceed|code\s*[:=]\s*(?:200860|300305)\b|超限|容量/.test(text) ? 'capacity'
+      : fields.code === 11310 || fields.code === 200860 || fields.code === 300305
+        || fields.subcode === 11310 || fields.subcode === 200860 || fields.subcode === 300305
+        || /capacity|too large|too long|over max size|card table number over limit|number of card components[^\n.]{0,60}exceed|(?:err)?code\s*[:=]\s*(?:11310|200860|300305)\b|超限|容量/.test(text) ? 'capacity'
       : /network|fetch failed|connect|socket|网络/.test(text) ? 'network'
       : fields.code === 300313 || /not found|does not exist|not exist|can'?t find element|code\s*[:=]\s*300313\b|enoent|不存在/.test(text) ? 'not_found'
       : fields.code === 200770 || fields.code === 300317 || /duplicate|conflict|sequence number compare failed|recently consumed|code\s*[:=]\s*(?:200770|300317)\b|重复|冲突/.test(text) ? 'conflict'

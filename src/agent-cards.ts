@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import * as cards from './cards'
 import { isCardCapacityFailure, type CardWriteFailure, type CardWriteResult } from './cardkit'
-import { formatFeishuError } from './feishu-errors'
+import { feishuErrorDetails, formatFeishuError } from './feishu-errors'
 import type { AgentRunSnapshot } from './agent-run-types'
 import type { BgTaskEntry } from './cards/background'
 import type { AgentCardTaskKind } from './cards/task-kind'
@@ -261,6 +261,10 @@ export class AgentCards {
   }
 
   private attach(group: CardGroup, row: TaskRow): void {
+    const detached = this.detached.get(row.chatId)
+    if (detached?.delete(row.key) && detached.size === 0) {
+      this.detached.delete(row.chatId)
+    }
     group.rows.set(row.key, row)
     this.byTask.set(row.key, group)
     if (row.terminal) group.settled.add(row.key)
@@ -280,7 +284,21 @@ export class AgentCards {
       },
       body: { elements: rows.map(item => item.element) },
     }, error => { sendFailure = error })
-    if (!messageId) throw new Error(`agent card creation failed: ${formatFeishuError(sendFailure)}`)
+    if (!messageId) {
+      if (rows.length > 1 && isSendCardCapacity(sendFailure)) {
+        const mid = Math.ceil(rows.length / 2)
+        const head = await this.create(rows.slice(0, mid))
+        const errors: unknown[] = []
+        try { await this.seal(head) }
+        catch (error) { errors.push(error) }
+        let tail: CardGroup
+        try { tail = await this.create(rows.slice(mid)) }
+        catch (error) { throw combinedError([...errors, error]) }
+        if (errors.length) throw combinedError(errors)
+        return tail
+      }
+      throw new Error(`agent card creation failed: ${formatFeishuError(sendFailure)}`)
+    }
     const cardId = await this.deps.convertMessageToCard(messageId)
     this.deps.recordCardCreated(cardId, rows.length)
     const group: CardGroup = {
@@ -480,6 +498,15 @@ function runRow(run: AgentRunSnapshot): TaskRow {
 
 function isCapacity(result: CardWriteResult): boolean {
   return isCardCapacityFailure(result.failure?.code, result.failure)
+}
+
+function isSendCardCapacity(raw: unknown): boolean {
+  if (raw == null) return false
+  const details = feishuErrorDetails(raw)
+  const numericCode = typeof details.code === 'number'
+    ? details.code
+    : (typeof details.code === 'string' && /^-?\d+$/.test(details.code) ? Number(details.code) : undefined)
+  return isCardCapacityFailure(numericCode, { message: details.message })
 }
 
 function isBackgroundProgress(previous: BgTaskEntry, task: BgTaskEntry): boolean {

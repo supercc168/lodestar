@@ -151,6 +151,11 @@ describe('operational log privacy', () => {
       { code: 300121 },
     ))).toBe('cardkit write failed code=300121 reason=conflict')
 
+    expect(formatLogError('agent card creation failed', Object.assign(
+      new Error('agent card creation failed: code=230099 message=Failed to create card content, ext=ErrCode: 11310; ErrMsg: card table number over limit; ErrorValue: table; log_id=abc'),
+      { code: 230099 },
+    ))).toBe('agent card creation failed code=230099 subcode=11310 reason=capacity')
+
     expect(formatLogDiagnostic('cardkit write failed', {
       op: 'replace_element', code: 300121, subcode: 200860, reason: 'capacity',
     })).toBe('cardkit write failed op=replace_element code=300121 subcode=200860 reason=capacity')

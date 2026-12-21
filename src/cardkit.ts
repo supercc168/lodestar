@@ -21,7 +21,7 @@ import { config } from './config'
 import { openApiBaseFor } from './feishu-endpoint'
 import { FeishuRequestError, FeishuRecoveryWindow, isTransientFeishuError, readFeishuResponse, withFeishuRetry } from './feishu-retry'
 import { log, logError, logDiagnostic } from './log'
-import { ELEMENTS, neutralizeMarkdownImagesInCard } from './cards/elements'
+import { ELEMENTS, FEISHU_CARD_MAX_TABLES, countTablesInCardElement, neutralizeMarkdownImagesInCard } from './cards/elements'
 
 const BASE = `${openApiBaseFor(config.feishu.domain)}/cardkit/v1`
 const CARDKIT_FETCH_TIMEOUT_MS = 15_000
@@ -64,49 +64,65 @@ export interface ConversationPage {
  * pagination. Repeated PUTs share a slot; keep its high-water mark until all
  * pending writes settle, then charge only the last confirmed version. */
 class PageBudget {
-  private readonly slots = new Map<string, { written: number; reserved: number; pending: number }>()
+  private readonly slots = new Map<string, { written: number; reserved: number; writtenTables: number; reservedTables: number; pending: number }>()
   private readonly deferOverflow: ConversationPage['deferOverflow']
   private total: number
+  private totalTables: number
   private forwarding = false
 
   constructor(page: ConversationPage) {
     this.deferOverflow = page.deferOverflow
     const card = neutralizeMarkdownImagesInCard(page.card)
     this.total = Buffer.byteLength(JSON.stringify(card))
+    this.totalTables = countTablesInCardElement(card)
     for (const element of card.body.elements) {
       const id = (element as { element_id?: string }).element_id
       if (!id) continue
       const bytes = Buffer.byteLength(JSON.stringify(element)) + 1 // array separator
-      this.slots.set(id, { written: bytes, reserved: bytes, pending: 0 })
+      const tables = countTablesInCardElement(element)
+      this.slots.set(id, { written: bytes, reserved: bytes, writtenTables: tables, reservedTables: tables, pending: 0 })
     }
   }
 
   needsPageForFinalElement(element: object): boolean {
     if (this.slots.size <= 1) return false // only the footer has an ID on a blank continuation
-    return this.total + Buffer.byteLength(JSON.stringify(neutralizeMarkdownImagesInCard(element))) + 1 > CONVERSATION_PAGE_BYTES
+    const safe = neutralizeMarkdownImagesInCard(element)
+    return this.total + Buffer.byteLength(JSON.stringify(safe)) + 1 > CONVERSATION_PAGE_BYTES
+      || (this.totalTables > 0 && this.totalTables + countTablesInCardElement(safe) > FEISHU_CARD_MAX_TABLES)
   }
 
   reserve(id: string | undefined, element: object, replayable: boolean) {
     const bytes = Buffer.byteLength(JSON.stringify(element)) + 1
+    const tables = countTablesInCardElement(element)
     const existing = id ? this.slots.get(id) : undefined
-    const slot = existing ?? { written: 0, reserved: 0, pending: 0 }
+    const slot = existing ?? { written: 0, reserved: 0, writtenTables: 0, reservedTables: 0, pending: 0 }
     const growth = Math.max(0, bytes - slot.reserved)
+    const tableGrowth = Math.max(0, tables - slot.reservedTables)
+    const otherTables = this.totalTables - slot.reservedTables
     // Don't let a small, later tool jump ahead of one already moving to the
     // next page. Existing placeholders can still finish on their own page.
-    const full = growth > 0 && this.total + growth > CONVERSATION_PAGE_BYTES
+    const full = (growth > 0 && this.total + growth > CONVERSATION_PAGE_BYTES)
+      || (tableGrowth > 0 && otherTables > 0 && this.totalTables + tableGrowth > FEISHU_CARD_MAX_TABLES)
     if (id && replayable && (full || (this.forwarding && !existing)) && this.deferOverflow(id, this.slots.keys())) {
       this.forwarding = true
       return false
     }
     if (id) this.slots.set(id, slot)
     this.total += growth
+    this.totalTables += tableGrowth
     slot.reserved += growth
+    slot.reservedTables += tableGrowth
     slot.pending++
-    return (landed: boolean, landedBytes = bytes) => {
-      if (landed) slot.written = landedBytes
+    return (landed: boolean, landedBytes = bytes, landedTables = tables) => {
+      if (landed) {
+        slot.written = landedBytes
+        slot.writtenTables = landedTables
+      }
       if (--slot.pending > 0) return
       this.total += slot.written - slot.reserved
+      this.totalTables = Math.max(0, this.totalTables + slot.writtenTables - slot.reservedTables)
       slot.reserved = slot.written
+      slot.reservedTables = slot.writtenTables
       if (id && !slot.written) this.slots.delete(id)
     }
   }
@@ -115,8 +131,10 @@ class PageBudget {
     const slot = this.slots.get(id)
     if (!slot) return
     slot.written = 0
+    slot.writtenTables = 0
     if (slot.pending) return
     this.total -= slot.reserved
+    this.totalTables = Math.max(0, this.totalTables - slot.reservedTables)
     this.slots.delete(id)
   }
 }
@@ -135,6 +153,10 @@ interface CardState {
    * addElement won't bump it, so the count tracks "elements Feishu
    * believes exist" not "elements we tried to create"). */
   elementCount: number
+  /** Per-element table counts confirmed on this card (Feishu Card 2.0 caps at 5). */
+  elementTables: Map<string, number>
+  /** Tables on initial card elements that carry no element_id. */
+  untrackedInitialTables: number
   /** Hashes of successfully written body elements, without card-local IDs
    * (上游 378f4a4). Used to recognize an unchanged rejected payload across
    * replacement cards: footer timing/status changes do not count as content
@@ -276,10 +298,10 @@ export function isElementLimitFailure(
   code?: number,
   failure?: Pick<CardWriteFailure, 'message'>,
 ): boolean {
-  if (code === 300305) return true
-  if (code !== 300315 && code !== 300121) return false
+  if (code === 300305 || code === 11310) return true
+  if (code !== 300315 && code !== 300121 && code !== 230099) return false
   const message = failure?.message ?? ''
-  return /(?:code\s*[:=]\s*300305\b|number of card components[^\n.]{0,60}exceed)/i.test(message)
+  return /(?:(?:err)?code\s*[:=]\s*(?:300305|11310)\b|number of card components[^\n.]{0,60}exceed|\bcard table number over limit\b)/i.test(message)
 }
 
 /** `300315` 的 Duplicate ID 内嵌形态:元素已存在(可能此前 ACK 丢失)。
@@ -313,9 +335,9 @@ export function isCardSizeLimitFailure(
   failure?: Pick<CardWriteFailure, 'message'>,
 ): boolean {
   if (code === 200860) return true
-  if (code !== 300315 && code !== 300121) return false
+  if (code !== 300315 && code !== 300121 && code !== 230099) return false
   const message = failure?.message ?? ''
-  return /(?:code\s*[:=]\s*200860\b|\bcard over max size\b)/i.test(message)
+  return /(?:(?:err)?code\s*[:=]\s*200860\b|\bcard over max size\b)/i.test(message)
 }
 
 /** Remote target element is gone (direct 300313 or 300121 carrying missing-element diagnostics). */
@@ -385,10 +407,24 @@ export function recordCardCreated(
   onFailure?: CardWriteFailureHandler,
   onSuccess?: () => void,
 ): void {
+  const elementTables = new Map<string, number>()
+  let untrackedInitialTables = 0
+  if (typeof initial !== 'number') {
+    const safeCard = neutralizeMarkdownImagesInCard(initial.card)
+    for (const element of safeCard.body.elements) {
+      const tables = countTablesInCardElement(element)
+      if (tables <= 0) continue
+      const id = (element as { element_id?: string }).element_id
+      if (typeof id === 'string' && id) elementTables.set(id, tables)
+      else untrackedInitialTables += tables
+    }
+  }
   cards.set(cardId, {
     sequence: 0,
     queue: Promise.resolve(),
     elementCount: typeof initial === 'number' ? initial : initial.card.body.elements.length,
+    elementTables,
+    untrackedInitialTables,
     page: typeof initial === 'number' ? undefined : new PageBudget(initial),
     contentFingerprints: new Map(),
     deadElements: new Set(),
@@ -400,6 +436,16 @@ export function recordCardCreated(
     onSuccess,
     closing: false,
   })
+}
+
+function capElementForCardTables<T extends object>(s: CardState, element: T, elementId?: string): T {
+  let used = s.untrackedInitialTables
+  for (const [id, count] of s.elementTables) {
+    if (id !== elementId) used += count
+  }
+  const available = Math.max(0, FEISHU_CARD_MAX_TABLES - used)
+  if (countTablesInCardElement(element) <= available) return element
+  return neutralizeMarkdownImagesInCard(element, { maxTables: available })
 }
 
 /** Read the live element count maintained by addElement/deleteElement.
@@ -934,13 +980,19 @@ export function addElement(
         settle?.(false)
         return
       }
+      const wireElement = capElementForCardTables(s, safeElement, elementId)
+      const wireFingerprint = contentFingerprint(wireElement)
       // The mutation confirms the POST or reconciliation before recording
       // either the element count or its latest content (上游 4185808).
-      await addElementMutation(cardId, s, safeElement, opts, recovery)
-      settle?.(true)
+      await addElementMutation(cardId, s, wireElement, opts, recovery)
+      const landedTables = countTablesInCardElement(wireElement)
+      const tableKey = elementId ?? `#${s.sequence}`
+      if (landedTables > 0) s.elementTables.set(tableKey, landedTables)
+      else s.elementTables.delete(tableKey)
+      settle?.(true, Buffer.byteLength(JSON.stringify(wireElement)) + 1, landedTables)
       // 正文指纹只登记真正落地的 body 元素(键=元素 id,不含卡内序号);
       // footer 每秒重写,登记进去「同一内容」就永不稳定(上游 378f4a4)。
-      if (elementId !== FOOTER_ELEMENT_ID) s.contentFingerprints.set(elementId ?? `#${s.sequence}`, fingerprint)
+      if (elementId !== FOOTER_ELEMENT_ID) s.contentFingerprints.set(elementId ?? `#${s.sequence}`, wireFingerprint)
       // 落地即清 stale dead 标记:同 id 重投成功后,后续 replace/delete
       // 不再被上一次失败的墓碑短路(上游 4185808);失败可恢复标记同步清掉。
       if (elementId) {
@@ -1003,19 +1055,12 @@ export function replaceElement(
     return Promise.resolve()
   }
   const safeElement = neutralizeMarkdownImagesInCard(element)
-  const safeElementJson = JSON.stringify(safeElement)
   const bypassInlineRecovery = (err: unknown): boolean => {
     const reqErr = err as CardKitRequestError
     return isStreamingClosed(err)
       || isNetworkError(err)
       || isCardCapacityFailure(reqErr?.code, reqErr)
       || (err instanceof Error && err.name === 'AbortError')
-  }
-  const resolveCompact = (): object | null => {
-    if (!opts.compactElement) return null
-    const raw = typeof opts.compactElement === 'function' ? opts.compactElement() : opts.compactElement
-    const compact = neutralizeMarkdownImagesInCard(raw)
-    return JSON.stringify(compact) === safeElementJson ? null : compact
   }
   const resolvePlacement = (): ElementPlacement | undefined => {
     if (!opts.reinsertPlacement) return undefined
@@ -1049,14 +1094,22 @@ export function replaceElement(
         onFailure?.()
         return
       }
-      let landedElement = safeElement
+      const wireElement = capElementForCardTables(s, safeElement, elementId)
+      const wireElementJson = JSON.stringify(wireElement)
+      const resolveWireCompact = (): object | null => {
+        if (!opts.compactElement) return null
+        const raw = typeof opts.compactElement === 'function' ? opts.compactElement() : opts.compactElement
+        const compact = capElementForCardTables(s, neutralizeMarkdownImagesInCard(raw), elementId)
+        return JSON.stringify(compact) === wireElementJson ? null : compact
+      }
+      let landedElement = wireElement
       const missing = s.failedAdds.get(elementId)
       if (missing) {
         try {
-          await addElementMutation(cardId, s, safeElement, missing, recovery)
+          await addElementMutation(cardId, s, wireElement, missing, recovery)
         } catch (err) {
           if (bypassInlineRecovery(err)) throw err
-          const safeCompact = resolveCompact()
+          const safeCompact = resolveWireCompact()
           if (!safeCompact) throw err
           try {
             await addElementMutation(cardId, s, safeCompact, missing, recovery)
@@ -1074,7 +1127,7 @@ export function replaceElement(
       } else {
         try {
           await callStateMutation(cardId, 'PUT', `/cards/${cardId}/elements/${elementId}`, {
-            element: safeElementJson,
+            element: wireElementJson,
           }, recovery)
         } catch (err) {
           if (bypassInlineRecovery(err)) throw err
@@ -1085,7 +1138,7 @@ export function replaceElement(
           const getCompact = (): object | null => {
             if (!compactResolved) {
               compactResolved = true
-              cachedCompact = resolveCompact()
+              cachedCompact = resolveWireCompact()
             }
             return cachedCompact
           }
@@ -1096,8 +1149,8 @@ export function replaceElement(
             s.failedAdds.set(elementId, placement)
             if (allowFull) {
               try {
-                await addElementMutation(cardId, s, safeElement, placement, recovery)
-                landedElement = safeElement
+                await addElementMutation(cardId, s, wireElement, placement, recovery)
+                landedElement = wireElement
                 return true
               } catch (addErr) {
                 if (bypassInlineRecovery(addErr)) throw addErr
@@ -1161,7 +1214,10 @@ export function replaceElement(
           })
         }
       }
-      settle?.(true, Buffer.byteLength(JSON.stringify(landedElement)) + 1)
+      const landedTables = countTablesInCardElement(landedElement)
+      if (landedTables > 0) s.elementTables.set(elementId, landedTables)
+      else s.elementTables.delete(elementId)
+      settle?.(true, Buffer.byteLength(JSON.stringify(landedElement)) + 1, landedTables)
       s.deadElements.delete(elementId)
       s.failedAdds.delete(elementId)
       s.uncertainAdds.delete(elementId)
@@ -1279,6 +1335,7 @@ export function deleteElement(
       // 整个恢复窗口，保留 failedAdds 又会让之后的更新把它重新插入。结果未知的插入（uncertainAdds）可能已落地，照常删除。
       if (s.failedAdds.has(elementId) && !s.uncertainAdds.has(elementId)) {
         s.page?.remove(elementId)
+        s.elementTables.delete(elementId)
         s.failedAdds.delete(elementId)
         s.failedReplacements.delete(elementId)
         s.contentFingerprints.delete(elementId)
@@ -1293,6 +1350,7 @@ export function deleteElement(
       // 删除 = 与指纹/失败标记彻底脱钩:迟到的 replace/add 不得复活该元素
       // (上游 378f4a4)。
       s.page?.remove(elementId)
+      s.elementTables.delete(elementId)
       s.contentFingerprints.delete(elementId)
       s.failedAdds.delete(elementId)
       s.uncertainAdds.delete(elementId)
