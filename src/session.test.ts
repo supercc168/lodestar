@@ -16249,6 +16249,121 @@ describe('Session optional progress presentation', () => {
     }
   })
 
+  test('completeTaskTool recovers silently from transient and persistent opaque 300121 Failed to replace element', async () => {
+    const normalFetch = globalThis.fetch
+
+    // 1. Transient opaque 300121: retries full PUT once and keeps full task board panel.
+    const transientSession = new Session('task-opaque-transient', 'chat_id') as any
+    transientSession.proc = new FakeAgentProc('claude', 'claude-task-opaque-transient')
+    const transientTurn = turnState('card_task_opaque_transient')
+    transientTurn.userOpenId = ''
+    transientSession.currentTurn = transientTurn
+    cardkit.recordCardCreated(transientTurn.cardId, 2, (code, meta) => {
+      transientSession.onCardWriteFailure(transientTurn.cardId, code, meta)
+    })
+    let transientPuts = 0
+    const transientPutBodies: string[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace('/open-apis/cardkit/v1', '')
+      const method = String(init?.method ?? 'GET')
+      if (method === 'PUT' && path === `/cards/${transientTurn.cardId}/elements/tool_1`) {
+        transientPuts++
+        transientPutBodies.push(String(init?.body ?? ''))
+        if (transientPuts === 1) return Response.json({ code: 300121, msg: 'Failed to replace element' })
+      }
+      return Response.json({ code: 0, data: {} })
+    }) as typeof fetch
+
+    try {
+      sessionTools.addTool(transientSession, transientSession.proc, 'tc-1', 'TaskCreate', { subject: '验证瞬态重试' })
+      sessionTools.completeTool(
+        transientSession,
+        transientSession.proc,
+        'tc-1',
+        JSON.stringify({ task: { id: '1', subject: '验证瞬态重试', status: 'pending' } }),
+        false,
+      )
+      await cardkit.flush(transientTurn.cardId)
+      sessionTools.addTool(transientSession, transientSession.proc, 'tu-1', 'TaskUpdate', { taskId: '1', status: 'in_progress' })
+      await cardkit.flush(transientTurn.cardId)
+      sessionTools.completeTool(
+        transientSession,
+        transientSession.proc,
+        'tu-1',
+        JSON.stringify({ task: { id: '1', subject: '验证瞬态重试', status: 'in_progress' } }),
+        false,
+      )
+      await cardkit.flush(transientTurn.cardId)
+      expect(transientPuts).toBe(2)
+      expect(transientPutBodies[1]).toContain('验证瞬态重试')
+      expect(transientPutBodies[1]).not.toContain('完整任务列表见卡片底部实时总览')
+      expect(sentRawTexts).toHaveLength(0)
+      expect(cardkit.isDeadElement(transientTurn.cardId, 'tool_1')).toBe(false)
+    } finally {
+      transientSession.stopFooterStatus(transientTurn)
+      await cardkit.dispose(transientTurn.cardId)
+      transientSession.dispose()
+      globalThis.fetch = normalFetch
+    }
+
+    // 2. Persistent opaque 300121 on PUT: falls through compact PUT then DELETE+POST reinsert with zero alert.
+    sentRawTexts.length = 0
+    const persistSession = new Session('task-opaque-persist', 'chat_id') as any
+    persistSession.proc = new FakeAgentProc('claude', 'claude-task-opaque-persist')
+    const persistTurn = turnState('card_task_opaque_persist')
+    persistTurn.userOpenId = ''
+    persistSession.currentTurn = persistTurn
+    cardkit.recordCardCreated(persistTurn.cardId, 2, (code, meta) => {
+      persistSession.onCardWriteFailure(persistTurn.cardId, code, meta)
+    })
+    const persistMethods: string[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace('/open-apis/cardkit/v1', '')
+      const method = String(init?.method ?? 'GET')
+      if (path.startsWith(`/cards/${persistTurn.cardId}/elements`)) {
+        const bodyStr = String(init?.body ?? '')
+        if (path.endsWith('/tool_1') || bodyStr.includes('tool_1')) {
+          persistMethods.push(method)
+        }
+        if (method === 'PUT' && path.endsWith('/tool_1')) {
+          return Response.json({ code: 300121, msg: 'Failed to replace element' })
+        }
+      }
+      return Response.json({ code: 0, data: {} })
+    }) as typeof fetch
+
+    try {
+      sessionTools.addTool(persistSession, persistSession.proc, 'tc-2', 'TaskCreate', { subject: '验证删后重插' })
+      sessionTools.completeTool(
+        persistSession,
+        persistSession.proc,
+        'tc-2',
+        JSON.stringify({ task: { id: '2', subject: '验证删后重插', status: 'pending' } }),
+        false,
+      )
+      await cardkit.flush(persistTurn.cardId)
+      sessionTools.addTool(persistSession, persistSession.proc, 'tu-2', 'TaskUpdate', { taskId: '2', status: 'in_progress' })
+      await cardkit.flush(persistTurn.cardId)
+      persistMethods.length = 0
+      sessionTools.completeTool(
+        persistSession,
+        persistSession.proc,
+        'tu-2',
+        JSON.stringify({ task: { id: '2', subject: '验证删后重插', status: 'in_progress' } }),
+        false,
+      )
+      await cardkit.flush(persistTurn.cardId)
+      expect(persistMethods).toEqual(['PUT', 'PUT', 'PUT', 'DELETE', 'POST'])
+      expect(sentRawTexts).toHaveLength(0)
+      expect(cardkit.isDeadElement(persistTurn.cardId, 'tool_1')).toBe(false)
+    } finally {
+      persistSession.stopFooterStatus(persistTurn)
+      await cardkit.dispose(persistTurn.cardId)
+      persistSession.dispose()
+      globalThis.fetch = normalFetch
+    }
+  })
+
   test('non-critical intermediate tool batch and Task placeholder updates stay silent on 300121', async () => {
     const session = new Session('tool-intermediate-silent', 'chat_id') as any
     session.proc = new FakeAgentProc('claude', 'claude-intermediate-silent')

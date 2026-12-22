@@ -28,7 +28,9 @@ export function paintPermission(s: Session, requestId: string, insertBefore?: st
   void (async () => {
     const landed = insertBefore
       ? await cardkit.addElementChecked(cardId, el, { type: 'insert_before', targetElementId: insertBefore })
-      : await cardkit.replaceElementChecked(cardId, cards.ELEMENTS.tool(meta.i), el)
+      : await cardkit.replaceElementChecked(cardId, cards.ELEMENTS.tool(meta.i), el, {
+          reinsertPlacement: () => ({ type: 'insert_before', targetElementId: sessionTools.taskLiveAnchor(turn) }),
+        })
     if (landed) {
       pending.displayed = true
       return

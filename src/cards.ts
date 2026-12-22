@@ -160,6 +160,7 @@ export {
   summarizeTaskBoard,
   TASK_LIST_STALE_TURNS,
   TASK_LIVE_VISIBLE_LIMIT,
+  compactTaskBoardFallbackElement,
   taskBoardElement,
   taskBoardLiveElement,
   taskListHasIncomplete,

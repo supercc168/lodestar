@@ -2185,6 +2185,95 @@ describe('cardkit 300121 capacity classification and inline replace recovery', (
     expect(cardkit.isMissingElementFailure(300313, { message: 'delete rejected' })).toBe(true)
     expect(cardkit.isMissingElementFailure(300121, { message: 'element does not exist' })).toBe(true)
     expect(cardkit.isMissingElementFailure(300121, { message: 'invalid payload; code: 300301' })).toBe(false)
+    expect(cardkit.isOpaqueReplaceFailure(300121, { message: 'Failed to replace element', apiMessage: 'Failed to replace element' })).toBe(true)
+    expect(cardkit.isOpaqueReplaceFailure(300121, { message: 'Failed to replace component.', apiMessage: 'Failed to replace component.' })).toBe(true)
+    expect(cardkit.isOpaqueReplaceFailure(300121, { message: '替换元素失败', apiMessage: '替换元素失败' })).toBe(true)
+    expect(cardkit.isOpaqueReplaceFailure(300121, { message: '替换组件失败!', apiMessage: '替换组件失败!' })).toBe(true)
+    expect(cardkit.isOpaqueReplaceFailure(300121, { message: 'replaceElement tool_24 HTTP 200: code=300121 message=Failed to replace element log_id=abc' })).toBe(true)
+    expect(cardkit.isOpaqueReplaceFailure(300121, { message: 'MISS' })).toBe(true)
+    expect(cardkit.isOpaqueReplaceFailure(300121, { message: '' })).toBe(true)
+    expect(cardkit.isOpaqueReplaceFailure(300121, { message: 'Failed to replace element: inner code: 200860, card over max size', apiMessage: 'Failed to replace element: inner code: 200860, card over max size' })).toBe(false)
+    expect(cardkit.isOpaqueReplaceFailure(300121, { message: 'Failed to replace element: inner code: 300305', apiMessage: 'Failed to replace element: inner code: 300305' })).toBe(false)
+    expect(cardkit.isOpaqueReplaceFailure(300121, { message: 'Failed to replace element: ErrCode: 11310; ErrMsg: card table number over limit;', apiMessage: 'Failed to replace element: ErrCode: 11310; ErrMsg: card table number over limit;' })).toBe(false)
+    expect(cardkit.isOpaqueReplaceFailure(300121, { message: 'element does not exist', apiMessage: 'element does not exist' })).toBe(false)
+    expect(cardkit.isOpaqueReplaceFailure(300121, { message: 'markdown element content exceeds maximum length; code: 300301', apiMessage: 'markdown element content exceeds maximum length; code: 300301' })).toBe(false)
+    expect(cardkit.isOpaqueReplaceFailure(300121, { message: 'snapshot rejected', apiMessage: 'snapshot rejected' })).toBe(false)
+    expect(cardkit.isOpaqueReplaceFailure(300121, { message: 'component state corrupted', apiMessage: 'component state corrupted' })).toBe(false)
+    expect(cardkit.isOpaqueReplaceFailure(300315, { message: 'Failed to replace element', apiMessage: 'Failed to replace element' })).toBe(false)
+  })
+
+  test('replaceElement retries full PUT once on opaque 300121 without degrading to compactElement', async () => {
+    const cardId = 'card_opaque_retry_ok'
+    const cardFailures: Array<number | undefined> = []
+    cardkit.recordCardCreated(cardId, 1, code => cardFailures.push(code))
+    const el = (content: string) => ({ tag: 'markdown', element_id: 'tool_24', content })
+    const goodFetch = globalThis.fetch
+    let putAttempts = 0
+    const putBodies: string[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace('/open-apis/cardkit/v1', '')
+      const method = String(init?.method ?? 'GET')
+      if (method === 'PUT' && path === `/cards/${cardId}/elements/tool_24`) {
+        putAttempts++
+        putBodies.push(String(init?.body ?? ''))
+        if (putAttempts === 1) {
+          return Response.json({ code: 300121, msg: 'Failed to replace element' })
+        }
+      }
+      return Response.json({ code: 0, data: {} })
+    }) as unknown as typeof fetch
+
+    try {
+      const landed = await cardkit.replaceElementChecked(cardId, 'tool_24', el('full content'), {
+        compactElement: () => el('compact content'),
+        reinsertPlacement: { type: 'insert_before', targetElementId: 'footer' },
+      })
+      expect(landed).toBe(true)
+      expect(putAttempts).toBe(2)
+      expect(putBodies[1]).toContain('full content')
+      expect(putBodies[1]).not.toContain('compact content')
+      expect(cardkit.isDeadElement(cardId, 'tool_24')).toBe(false)
+      expect(cardFailures).toEqual([])
+    } finally {
+      globalThis.fetch = goodFetch
+      await cardkit.dispose(cardId)
+    }
+  })
+
+  test('replaceElement falls through to compact PUT and delete+reinsert on persistent opaque 300121', async () => {
+    const cardId = 'card_opaque_del_reinsert'
+    const cardFailures: Array<number | undefined> = []
+    cardkit.recordCardCreated(cardId, 1, code => cardFailures.push(code))
+    const el = (content: string) => ({ tag: 'markdown', element_id: 'tool_24', content })
+    await cardkit.addElementChecked(cardId, el('pending'))
+    calls = []
+    const goodFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace('/open-apis/cardkit/v1', '')
+      const method = String(init?.method ?? 'GET')
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      calls.push({ method, path, body })
+      if (method === 'PUT') return Response.json({ code: 300121, msg: 'Failed to replace element' })
+      return Response.json({ code: 0, data: {} })
+    }) as unknown as typeof fetch
+
+    try {
+      const landed = await cardkit.replaceElementChecked(cardId, 'tool_24', el('full done'), {
+        compactElement: () => el('compact done'),
+        reinsertPlacement: { type: 'insert_before', targetElementId: 'footer' },
+      })
+      expect(landed).toBe(true)
+      expect(calls.map(c => c.method)).toEqual(['PUT', 'PUT', 'PUT', 'DELETE', 'POST'])
+      expect(calls[1]?.body.element).toContain('full done')
+      expect(calls[2]?.body.element).toContain('compact done')
+      expect(calls[4]?.body.elements).toContain('full done')
+      expect(cardkit.getElementCount(cardId)).toBe(2)
+      expect(cardkit.isDeadElement(cardId, 'tool_24')).toBe(false)
+      expect(cardFailures).toEqual([])
+    } finally {
+      globalThis.fetch = goodFetch
+      await cardkit.dispose(cardId)
+    }
   })
 
   test('replaceElement recovers in place with compactElement and releases PageBudget excess', async () => {

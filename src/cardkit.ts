@@ -30,6 +30,7 @@ const MAX_CARD_REQUESTS_PER_SECOND = 10
 // upstream service is still recovering. Keep confirmation in the same queue
 // slot, and give the upstream time to recover before confirming the state.
 const MUTATION_CONFIRM_DELAY_MS = 5_000
+const OPAQUE_REPLACE_RETRY_DELAY_MS = 250
 
 const ID_CONVERT_RETRY_DELAYS_MS = [0, 250, 750, 1500]
 /** Transient transport failures (TypeError: fetch failed / ECONNRESET / …)
@@ -354,6 +355,24 @@ export function isMissingElementFailure(
   if (code !== 300121) return false
   const combined = `${failure?.apiMessage ?? ''}\n${failure?.message ?? ''}`
   return /(?:code\s*[:=]\s*300313\b|\belement(?:_id)?\b[^\n.]{0,40}\b(?:does not exist|not exist|not found|missing)\b|\bcan'?t find element\b)/i.test(combined)
+}
+
+/** Feishu's generic 300121 ("Failed to replace element" / "Failed to replace component")
+ * carries no inner subcode or specific validation message and often fires on rapid
+ * POST -> PUT transitions right after element insertion. Specific diagnostics
+ * (capacity, missing element, 300301/length/schema validation, corruption) return false. */
+export function isOpaqueReplaceFailure(
+  code?: number,
+  failure?: Pick<CardWriteFailure, 'message' | 'apiMessage'>,
+): boolean {
+  if (code !== 300121) return false
+  if (isCardCapacityFailure(code, failure) || isMissingElementFailure(code, failure)) return false
+  const extracted = failure?.apiMessage?.trim()
+    ?? /\bmessage=(.*?)(?:\s+log_id=\S+)?$/i.exec(failure?.message ?? '')?.[1]?.trim()
+    ?? failure?.message?.trim()
+    ?? ''
+  if (!extracted || extracted === 'MISS') return true
+  return /^(?:failed to replace (?:element|component)s?|替换(?:元素|组件)失败)[.!]?$/i.test(extracted)
 }
 
 /** Confirmed card-full: component ceiling or payload ceiling, including
@@ -1194,83 +1213,107 @@ export function replaceElement(
           }, recovery)
         } catch (err) {
           if (bypassInlineRecovery(err)) throw err
-          const reqErr = err as CardKitRequestError
+          let activeErr: unknown = err
+          let reqErr = activeErr as CardKitRequestError
           let recovered = false
-          let compactResolved = false
-          let cachedCompact: object | null = null
-          const getCompact = (): object | null => {
-            if (!compactResolved) {
-              compactResolved = true
-              cachedCompact = resolveWireCompact()
+          if (isOpaqueReplaceFailure(reqErr?.code, reqErr)
+            && recovery.remainingMs() > OPAQUE_REPLACE_RETRY_DELAY_MS) {
+            await sleep(OPAQUE_REPLACE_RETRY_DELAY_MS)
+            if (isDisposed(cardId) || s.closing || s.writeDead || isElementDeleted(s, elementId)) {
+              settle?.(false)
+              onFailure?.()
+              return
             }
-            return cachedCompact
-          }
-          const reinsert = async (placement: ElementPlacement, allowFull: boolean): Promise<boolean> => {
-            if (s.confirmedAdds.delete(elementId)) {
-              s.elementCount = Math.max(0, s.elementCount - 1)
-            }
-            s.failedAdds.set(elementId, placement)
-            if (allowFull) {
-              try {
-                await addElementMutation(wireElement, placement, recovery)
-                landedElement = wireElement
-                return true
-              } catch (addErr) {
-                if (bypassInlineRecovery(addErr)) throw addErr
-              }
-            }
-            const safeCompact = getCompact()
-            if (!safeCompact) return false
             try {
-              await addElementMutation(safeCompact, placement, recovery)
-              landedElement = safeCompact
-              return true
-            } catch (e2) {
-              if (bypassInlineRecovery(e2)) throw e2
-              return false
+              await callStateMutation('PUT', `/cards/${cardId}/elements/${elementId}`, {
+                element: wireElementJson,
+              }, recovery)
+              landedElement = wireElement
+              recovered = true
+            } catch (retryErr) {
+              if (bypassInlineRecovery(retryErr)) throw retryErr
+              activeErr = retryErr
+              reqErr = retryErr as CardKitRequestError
             }
           }
-          if (isMissingElementFailure(reqErr?.code, reqErr)) {
-            const placement = resolvePlacement()
-            if (placement) recovered = await reinsert(placement, true)
-          } else {
-            const safeCompact = getCompact()
-            if (safeCompact) {
-              try {
-                await callStateMutation('PUT', `/cards/${cardId}/elements/${elementId}`, {
-                  element: JSON.stringify(safeCompact),
-                }, recovery)
-                landedElement = safeCompact
-                recovered = true
-              } catch (compactPutErr) {
-                if (bypassInlineRecovery(compactPutErr)) throw compactPutErr
-                const compactErr = compactPutErr as CardKitRequestError
-                if (isMissingElementFailure(compactErr?.code, compactErr)) {
-                  const placement = resolvePlacement()
-                  if (placement) recovered = await reinsert(placement, false)
+          if (!recovered) {
+            let compactResolved = false
+            let cachedCompact: object | null = null
+            const getCompact = (): object | null => {
+              if (!compactResolved) {
+                compactResolved = true
+                cachedCompact = resolveWireCompact()
+              }
+              return cachedCompact
+            }
+            const reinsert = async (placement: ElementPlacement, allowFull: boolean): Promise<boolean> => {
+              if (s.confirmedAdds.delete(elementId)) {
+                s.elementCount = Math.max(0, s.elementCount - 1)
+              }
+              s.failedAdds.set(elementId, placement)
+              if (allowFull) {
+                try {
+                  await addElementMutation(wireElement, placement, recovery)
+                  landedElement = wireElement
+                  return true
+                } catch (addErr) {
+                  if (bypassInlineRecovery(addErr)) throw addErr
                 }
               }
+              const safeCompact = getCompact()
+              if (!safeCompact) return false
+              try {
+                await addElementMutation(safeCompact, placement, recovery)
+                landedElement = safeCompact
+                return true
+              } catch (e2) {
+                if (bypassInlineRecovery(e2)) throw e2
+                return false
+              }
             }
-            if (!recovered && opts.allowDeleteReinsert) {
+            if (isMissingElementFailure(reqErr?.code, reqErr)) {
               const placement = resolvePlacement()
-              if (placement) {
-                let deletedOrMissing = false
+              if (placement) recovered = await reinsert(placement, true)
+            } else {
+              const safeCompact = getCompact()
+              if (safeCompact) {
                 try {
-                  await call('DELETE', `/cards/${cardId}/elements/${elementId}`, { sequence: recovery.nextSeq() }, recovery)
-                  deletedOrMissing = true
-                } catch (delErr) {
-                  if (isStreamingClosed(delErr)) throw delErr
-                  if (isMissingElementFailure((delErr as CardKitRequestError)?.code, delErr as CardKitRequestError)) {
-                    deletedOrMissing = true
+                  await callStateMutation('PUT', `/cards/${cardId}/elements/${elementId}`, {
+                    element: JSON.stringify(safeCompact),
+                  }, recovery)
+                  landedElement = safeCompact
+                  recovered = true
+                } catch (compactPutErr) {
+                  if (bypassInlineRecovery(compactPutErr)) throw compactPutErr
+                  activeErr = compactPutErr
+                  reqErr = compactPutErr as CardKitRequestError
+                  if (isMissingElementFailure(reqErr?.code, reqErr)) {
+                    const placement = resolvePlacement()
+                    if (placement) recovered = await reinsert(placement, false)
                   }
                 }
-                if (deletedOrMissing) {
-                  recovered = await reinsert(placement, true)
+              }
+              if (!recovered && (opts.allowDeleteReinsert || isOpaqueReplaceFailure(reqErr?.code, reqErr))) {
+                const placement = resolvePlacement()
+                if (placement) {
+                  let deletedOrMissing = false
+                  try {
+                    await call('DELETE', `/cards/${cardId}/elements/${elementId}`, { sequence: recovery.nextSeq() }, recovery)
+                    deletedOrMissing = true
+                  } catch (delErr) {
+                    if (isStreamingClosed(delErr)) throw delErr
+                    if (isMissingElementFailure((delErr as CardKitRequestError)?.code, delErr as CardKitRequestError)) {
+                      deletedOrMissing = true
+                    }
+                  }
+                  if (deletedOrMissing) {
+                    recovered = await reinsert(placement, true)
+                  }
                 }
               }
             }
           }
-          if (!recovered) throw err
+          if (!recovered) throw activeErr
           logDiagnostic('cardkit replace recovered', {
             op: 'replace_element',
             ...(typeof reqErr?.code === 'number' ? { code: reqErr.code } : {}),

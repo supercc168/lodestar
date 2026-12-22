@@ -560,8 +560,12 @@ function completeTaskTool(
   if (!turn) return
   const previousBoard = s.taskBoard
   applyTaskResult(s, { name: taskName, input: meta.input, output, structured, isError })
-  const el = cards.taskBoardElement(meta.i, s.taskBoard, { name: taskName, status: isError ? '❌' : '✅' }, meta.resolvedNote)
+  const status = isError ? '❌' : '✅'
+  const el = cards.taskBoardElement(meta.i, s.taskBoard, { name: taskName, status }, meta.resolvedNote)
   void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el, undefined, {
+    compactElement: () => cards.compactTaskBoardFallbackElement(
+      meta.i, s.taskBoard, { name: taskName, status }, meta.resolvedNote,
+    ),
     reinsertPlacement: () => ({ type: 'insert_before', targetElementId: taskLiveAnchor(turn) }),
     fallbackText: () => cards.plainTextToolFallbackSummary(taskName, meta.input, output, isError),
   })
