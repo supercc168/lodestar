@@ -12,6 +12,7 @@ import type { ClaudeProviderUsageSnapshot } from '../claude-provider-usage'
 import type { UsageSnapshotUnified, TokenSourceModelCatalogState } from '../token-source'
 import type { AgentProvider, AgentUsageSource } from '../agent-process'
 import { ELEMENTS } from './elements'
+import { diagnosticPreview } from './task-content'
 import { formatDuration } from './duration'
 import { codexCreditsSummary, fmtCountdown, fmtResetIn } from './usage'
 import type { AccountUsage } from '../account-usage'
@@ -520,7 +521,7 @@ export function consoleProjectContent(opts: ConsoleOpts): string {
     : opts.status === 'stopped' ? '未启动' : '未确定'
   return [
     `**状态**　${sessionStatusText(opts.status)}${workload ? ` · ${workload}` : ''}${uptime}`,
-    `**模型**　${agent}\`${model}\``,
+    `**模型**　${agent}${inlineCode(model)}`,
     `**账号**　${account}`,
     ...(opts.worktreeInstructionNotice ? [opts.worktreeInstructionNotice] : []),
   ].join('\n')
@@ -603,7 +604,7 @@ export function consoleUsageElement(opts: ConsoleOpts): object {
     elements: [
       { tag: 'markdown', content },
       // 失败原因默认折叠，行内只留 MISS。
-      ...(reason ? [errorDetailsElement('额度读取失败', [escapeInlineMarkdown(reason)])] : []),
+      ...(reason ? [errorDetailsElement('额度读取失败', [diagnosticPreview(reason, 18_000, escapeInlineMarkdown)])] : []),
     ],
   }
 }
@@ -750,9 +751,11 @@ function providerChoiceElement(p: ProviderChoice, panelId: string): object {
       ],
     }
   }
-  const catalog = p.catalogStatus === 'failed' ? `模型目录 MISS${p.catalogError ? `：${p.catalogError}` : ''}`
+  // 目录错误可含上游接口（中转站等）返回的原文。
+  const catalogError = p.catalogError ? diagnosticPreview(p.catalogError, 800, escapeMarkdown) : ''
+  const catalog = p.catalogStatus === 'failed' ? `模型目录 MISS${catalogError ? `：${catalogError}` : ''}`
     : p.catalogStatus === 'loading' || p.catalogStatus === 'idle' ? '模型目录加载中'
-    : `${p.modelCount} 个模型${p.catalogError ? ` · 刷新 MISS：${p.catalogError}` : ''}`
+    : `${p.modelCount} 个模型${catalogError ? ` · 刷新 MISS：${catalogError}` : ''}`
   const flags = [p.selected ? '当前账号' : '', catalog].filter(Boolean).join(' · ')
   return {
     tag: 'column_set',
@@ -796,7 +799,7 @@ export function modelChangeStatusPanelElement(pending: boolean, message: string)
   return {
     tag: 'collapsible_panel', element_id: ELEMENTS.modelPanel, expanded: true,
     header: { title: { tag: 'plain_text', content: pending ? '模型设置确认中' : '模型设置未完成' } },
-    elements: [{ tag: 'markdown', content: escapeMarkdown(message) }],
+    elements: [{ tag: 'markdown', content: diagnosticPreview(message, 20_000, escapeMarkdown) }],
   }
 }
 
@@ -938,8 +941,8 @@ export function modelCustomResultPanelElement(
     elements: [{
       tag: 'markdown',
       content: ok
-        ? `✅ \`${model}\` 已加入列表${reason ? `\n${reason}` : ''}`
-        : `❌ \`${model}\` 未加入 — ${reason}`,
+        ? `✅ ${inlineCode(model)} 已加入列表${reason ? `\n${diagnosticPreview(reason, 16_000, escapeMarkdown)}` : ''}`
+        : `❌ ${inlineCode(model)} 未加入 — ${diagnosticPreview(reason, 16_000, escapeMarkdown)}`,
     }],
   }
 }

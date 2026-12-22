@@ -297,6 +297,17 @@ describe('card action identity', () => {
       .not.toBe(cardActionDedupeKey(data({ kind: 'agent_run_cancel', run_id: 'run_2' })))
   })
 
+  test('refuses malformed action and notification identifiers without coercion', () => {
+    expect(validateCardActionAdmission(data({ kind: ['menu'] }))).toContain('无效')
+    expect(validateCardActionAdmission(data({ kind: 'permission', decision: ['allow'] }))).toContain('权限决定')
+    expect(validateCardActionAdmission({ ...data({ kind: 'menu' }),
+      context: { open_chat_id: 'chat', open_message_id: '   ' },
+    })).toContain('message_id')
+    expect(validateCardActionAdmission(data({ kind: 'notify_reply_cancel', notify_id: 'nf' }))).toContain('通知按钮')
+    expect(validateCardActionAdmission(data({ kind: 'notify_callback', notify_id: 'nf', button_id: {} }))).toContain('通知按钮')
+    expect(validateCardActionAdmission({ action: { value: { kind: 'notify_reply', notify_id: 'nf' } } })).toBeNull()
+  })
+
   test('defers work beyond the current microtask checkpoint', async () => {
     let ran = false
     const deferred = afterCardActionAck().then(() => { ran = true })
@@ -893,7 +904,7 @@ describe('notify reply 卡动作(上游 ae411a6)', () => {
   })
 
   test('三类 notify kind 缺 chat/message context 仍准入;其它 kind 保持原有校验', () => {
-    expect(validateCardActionAdmission(bare({ kind: 'notify_callback', notify_id: 'nf_1' }))).toBeNull()
+    expect(validateCardActionAdmission(bare({ kind: 'notify_callback', notify_id: 'nf_1', button_id: 'ok' }))).toBeNull()
     expect(validateCardActionAdmission(bare({ kind: 'notify_reply', notify_id: 'nf_1' }))).toBeNull()
     expect(validateCardActionAdmission(bare({ kind: 'notify_reply_cancel', notify_id: 'nf_1', reply_id: 'r_1' }))).toBeNull()
     // 对照:非 notify kind 缺 context 仍被拒(chat_id 与 open_message_id 两道)

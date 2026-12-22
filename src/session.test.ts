@@ -92,6 +92,7 @@ interface FetchCall {
 const originalFetch = globalThis.fetch
 let calls: FetchCall[] = []
 let failureNotificationWait: { mockRestore(): void }
+let cardRateWait: { mockRestore(): void }
 let existingSessions: typeof Session.all
 
 beforeEach(() => {
@@ -99,6 +100,8 @@ beforeEach(() => {
   // These tests cover UI state and callbacks; the full recovery deadline is
   // exercised with a virtual clock in cardkit-retry.test.ts.
   failureNotificationWait = spyOn(FeishuRecoveryWindow.prototype, 'waitUntilDeadline').mockResolvedValue(undefined)
+  // Session timing tests model immediate network replies. The per-card request budget is tested with a virtual clock.
+  cardRateWait = spyOn(cardkit.CardKitRateLimit.prototype, 'waitForSlot').mockResolvedValue(undefined)
   calls = []
   resetFeishuMock()
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -341,6 +344,7 @@ afterEach(() => {
   for (const source of retained) registerTokenSource(source)
   globalThis.fetch = originalFetch
   failureNotificationWait.mockRestore()
+  cardRateWait.mockRestore()
 })
 
 function turnState(
@@ -9231,7 +9235,7 @@ describe('session-tools tool-stage chat-list preview (upstream 8de138c)', () => 
       session.currentTurn = turn
       cardkit.recordCardCreated(turn.cardId, 1)
       sessionTools.addTool(session, proc as any, 'ask-preview-1', 'AskUserQuestion', {
-        questions: [{ question: 'Pick?', options: ['A', 'B'] }],
+        questions: [{ question: 'Pick?', options: [{ label: 'A' }, { label: 'B' }] }],
       })
       expect(previews).toEqual([])
       await waitFor(() => urgentPushes.length >= 1)
@@ -13779,6 +13783,38 @@ describe('Session rotate cap counts only failure-triggered rotations', () => {
     }
   })
 
+  test('a failed continuation sends only paragraphs missing from the previous card as text', async () => {
+    const session = new Session('rotate-no-duplicate', 'chat_id') as any
+    const turn = turnState('card_rotate_no_duplicate')
+    session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
+    const send = spyOn(feishu, 'sendCard').mockResolvedValue(null)
+    const baseFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(init.body).includes('没有写入')) {
+        return Response.json({ code: 300121, msg: 'rejected' })
+      }
+      return baseFetch(input, init)
+    }) as typeof fetch
+    try {
+      for (const text of ['已经写入', '没有写入']) {
+        session.appendAssistant(text)
+        session.finalizeCurrentAssistantSegment()
+      }
+      await cardkit.flush(turn.cardId)
+      session.startMidTurnRotate(turn)
+      await turn.rotating
+      expect(turn.cardRotationFailed).toBe(true)
+      await session.closeTurnCard('测试收尾')
+      expect(sentTexts).toHaveLength(1)
+      expect(sentTexts[0]).toContain('没有写入')
+    } finally {
+      send.mockRestore()
+      globalThis.fetch = baseFetch
+      await cardkit.dispose(turn.cardId)
+    }
+  })
+
   test('replacement-card send failure pauses the footer without poisoning the current card', async () => {
     const session = new Session('probe', 'chat_id') as any
     session.proc = new FakeAgentProc('claude', 'claude-session-1')
@@ -15409,6 +15445,26 @@ describe('Session usage cache cross-backend isolation', () => {
   })
 
 
+  test('hi sends the same project snapshot as text when the console card is rejected', async () => {
+    const session = new Session('console-text', 'chat_id') as any
+    session.buildConsoleOpts = async () => ({
+      sessionName: 'console-text', status: 'working', provider: 'claude', model: 'm', effort: 'high',
+      account: { id: 'a', label: 'DeepSeek', usage: { state: 'ok', kind: 'balance', balance: { remaining: 12.34, currency: 'CNY' }, windows: [] } },
+    })
+    const send = spyOn(feishu, 'sendCard').mockImplementation(async (_chatId, _card, onFailure) => {
+      onFailure?.({ code: 230001, msg: 'card rejected', log_id: 'console-log' })
+      return null
+    })
+    try {
+      await session.showConsole()
+      expect(sentRawTexts).toHaveLength(1)
+      expect(sentRawTexts[0]).toContain('工作中')
+      expect(sentRawTexts[0]).toContain('m/high')
+      expect(sentRawTexts[0]).toContain('DeepSeek')
+      expect(sentRawTexts[0]).toContain('余额 ¥12.34')
+      expect(sentRawTexts[0]).toContain('code=230001 message=card rejected log_id=console-log')
+    } finally { send.mockRestore() }
+  })
 
   test('Claude 收尾查询等待期间切换模型，不改变旧回复的专属周额度', async () => {
     const { claudeUsageSnapshot } = await import('./claude-usage')
@@ -16797,6 +16853,34 @@ describe('Session card outage backpressure', () => {
     }
   })
 
+  test('a status card with no card_id is closed by message ID and the original diagnostic is preserved', async () => {
+    const session = new Session('status-convert', 'chat_id')
+    const convert = spyOn(cardkit, 'convertMessageToCard').mockRejectedValue(new Error('convert rejected'))
+    try {
+      expect(await session.openStatusCard('hi', '启动')).toBeNull()
+      expect(updatedCards).toHaveLength(1)
+      expect(updatedCards[0]).toMatchObject(['om_status_1', { config: { streaming_mode: false } }])
+      expect(sentRawTexts[0]).toContain('convert rejected')
+    } finally { convert.mockRestore() }
+  })
+
+  test('a thrown start still stops the hi timer and an unconfirmed close retains state only temporarily', async () => {
+    const session = new Session('status-close', 'chat_id') as any
+    session.start = async () => { throw new Error('backend failed') }
+    const close = spyOn(cardkit, 'patchSettingsChecked').mockResolvedValue(false)
+    const retain = spyOn(cardkit, 'disposeLater')
+    try {
+      await session.runCommand('hi')
+      expect(retain).toHaveBeenCalledTimes(1)
+      expect(sentRawTexts.join('\n')).toContain('启动失败：backend failed')
+      expect(sentRawTexts.join('\n')).toContain('settings=MISS')
+    } finally {
+      for (const [id] of retain.mock.calls) await cardkit.dispose(id)
+      close.mockRestore()
+      retain.mockRestore()
+    }
+  })
+
   test('status card clocks pause silently after failure but still commit the final status', async () => {
     const session = new Session('status-footer-outage', 'chat_id') as any
     const baseFetch = globalThis.fetch
@@ -17794,6 +17878,21 @@ describe('Session lifecycle reliability', () => {
     await expect(session.runCommand(command)).rejects.toThrow('restart exploded')
   })
 
+  test('a card failure after backend init warns about prior submission instead of asking for a blind resend', async () => {
+    const session = new Session('started-before-open', 'chat_id') as any
+    const owner = session.beginTurnOpen(null, 0, true)
+    const send = spyOn(feishu, 'sendCard').mockResolvedValue(null)
+    try {
+      expect(await session.openTurnCard(owner, '', 'user_message')).toMatchObject({ kind: 'failed', stage: 'send' })
+      expect(sentRawTexts.join('\n')).toContain('已开始处理')
+      expect(sentRawTexts.join('\n')).not.toContain('尚未送给')
+      expect(sentRawTexts.join('\n')).not.toContain('请稍后重发')
+    } finally {
+      send.mockRestore()
+      session.releaseTurnOpen(owner)
+    }
+  })
+
   test('opens a mid-turn card before feeding the buffered batch and drops input on card init failure', async () => {
     const session = new Session('midturn-card-first', 'chat_id') as any
     const proc = new FakeAgentProc('claude', 'session-1')
@@ -17884,6 +17983,63 @@ describe('Session lifecycle reliability', () => {
     }
   })
 
+  test('a stop after the group is gone only cleans up locally: no card ending or notice is attempted or waited for', async () => {
+    const session = new Session('gone-chat-stop', 'chat_id') as any
+    const proc = new FakeAgentProc('codex', 'thread-gone')
+    session.proc = proc
+    session.status = 'working'
+    const turn = turnState('card_gone_chat')
+    session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
+    // A dissolved group: anything that waited on Feishu output here would never finish.
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ method: String(init?.method ?? 'GET'), path: new URL(String(input)).pathname, body: null })
+      return await new Promise<Response>(() => {})
+    }) as typeof fetch
+    try {
+      const outcome = await Promise.race([
+        session.stop('群已解散', { announce: true, chatGone: true }).then(() => 'stopped'),
+        new Promise(resolve => setTimeout(() => resolve('waiting on Feishu'), 2_000)),
+      ])
+      expect(outcome).toBe('stopped')
+      expect(calls).toEqual([])
+      expect(sentTexts).toEqual([])
+      expect(sentRawTexts).toEqual([])
+      expect(session.currentTurn).toBeNull()
+      expect(session.status).toBe('stopped')
+      expect(proc.killCalls).toBe(1)
+      expect(session.proc).toBeNull()
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(cardkit.isDisposed(turn.cardId)).toBe(true)
+    } finally { session.dispose() }
+  })
+
+  test('size rejections use short terminal writes, close streaming and preserve the full status in chat', async () => {
+    const session = new Session('terminal-short', 'chat_id') as any
+    const turn = turnState('card_terminal_short')
+    session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
+    const writes: Record<string, any[]> = { PUT: [], PATCH: [] }
+    const baseFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = init?.method ?? ''
+      if (!String(input).includes(`/cards/${turn.cardId}/`) || !writes[method]) return baseFetch(input, init)
+      const body = JSON.parse(String(init?.body))
+      writes[method]!.push(JSON.parse(body.element ?? body.settings))
+      return Response.json(writes[method]!.length === 1 ? { code: 200860, msg: 'card too large' } : { code: 0, data: {} })
+    }) as typeof fetch
+    try {
+      await session.closeTurnCard('🛑 用户已取消任务')
+      expect(writes.PUT).toHaveLength(2)
+      expect(writes.PATCH).toHaveLength(2)
+      expect(writes.PUT![1].content).toBe('结果见消息')
+      expect(writes.PATCH![1].config.streaming_mode).toBe(false)
+      expect(cardkit.isDisposed(turn.cardId)).toBe(true)
+      expect(sentRawTexts).toHaveLength(1)
+      expect(sentRawTexts[0]).toContain('🛑 用户已取消任务')
+      expect(sentRawTexts[0]).toContain('gpt-5.6-sol/max')
+    } finally { globalThis.fetch = baseFetch }
+  })
   test('keeps CardKit state and sends fallback when the terminal footer transaction misses', async () => {
     const session = new Session('terminal-miss', 'chat_id') as any
     const turn = turnState('card_terminal_miss')

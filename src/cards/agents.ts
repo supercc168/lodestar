@@ -24,7 +24,10 @@ import {
   agentCardTaskKindShortLabel,
   type AgentCardTaskKind,
 } from './task-kind'
-import { boundedResultContent, compactTaskContent } from './task-content'
+import {
+  boundedResultBytes, cardJsonBytes, compactTaskContent, diagnosticPreview,
+  TASK_ERROR_PREVIEW_BYTES, TASK_MIN_PREVIEW_BYTES, TASK_PANEL_MAX_BYTES, TASK_RESULT_PREVIEW_BYTES,
+} from './task-content'
 
 export type { AgentCardTaskKind } from './task-kind'
 
@@ -60,7 +63,7 @@ export function agentIdentityListCard(opts: AgentIdentityListCardOpts): object {
       expanded: false,
       elements: [{
         tag: 'markdown',
-        content: opts.failures.map(failure => `- **${escapeMarkdown(failure.display)}**：${escapeMarkdown(failure.reason)}`).join('\n'),
+        content: boundedResultBytes(opts.failures.map(failure => `- **${escapeMarkdown(failure.display)}**：${escapeMarkdown(failure.reason)}`).join('\n'), 8_000, undefined, '错误列表过长，已截断。'),
       }],
     })
   }
@@ -110,6 +113,23 @@ export function agentRunCard(run: AgentRunSnapshot): object {
 export function agentRunElement(run: AgentRunSnapshot): object {
   const project = run.owner?.kind === 'project'
   const context = runDisplayContext(run)
+  const panel = (previewBytes: number) => [
+    `**${escapeMarkdown(context.description)}**`,
+    ...(project ? [`项目 ${inlineCode(run.owner!.name)} · ${inlineCode(run.runId)}`] : []),
+    elementFooterContent(run),
+    `**任务说明**\n${sanitizeMarkdownForCardKit(compactTaskContent(context.prompt))}`,
+    ...run.workers.map(worker => inlineWorkerContent(worker, previewBytes, project)),
+  ].join('\n\n')
+  const previewBytes = agentWorkerPreviewBytes(run.workers.length)
+  let content = panel(previewBytes)
+  // Steps and questions sit outside the preview budget; when they take more room than usual,
+  // every worker's previews give up an equal share of the overshoot.
+  const over = cardJsonBytes(content) - TASK_PANEL_MAX_BYTES
+  if (over > 0 && previewBytes > TASK_MIN_PREVIEW_BYTES) {
+    content = panel(Math.max(TASK_MIN_PREVIEW_BYTES, previewBytes - Math.ceil(over / run.workers.length)))
+  }
+  // One row can also overflow from many workers, questions or steps alone.
+  content = boundedResultBytes(content, TASK_PANEL_MAX_BYTES, undefined, '任务详情过长，已截断。')
   return {
     tag: 'collapsible_panel',
     element_id: agentRunElementId(run.runId),
@@ -117,13 +137,7 @@ export function agentRunElement(run: AgentRunSnapshot): object {
     expanded: false,
     elements: [{
       tag: 'markdown',
-      content: [
-        `**${escapeMarkdown(context.description)}**`,
-        ...(project ? [`项目 ${inlineCode(run.owner!.name)} · ${inlineCode(run.runId)}`] : []),
-        elementFooterContent(run),
-        `**任务说明**\n${sanitizeMarkdownForCardKit(compactTaskContent(context.prompt))}`,
-        ...run.workers.map(worker => inlineWorkerContent(worker, WORKER_MAX_PREVIEW_CHARS, project)),
-      ].join('\n\n'),
+      content,
     }, ...(project && !isTerminal(run.status) ? [{
       tag: 'button', text: { tag: 'plain_text', content: '停止本次任务' }, type: 'danger',
       behaviors: [{ type: 'callback', value: { kind: 'agent_project_cancel', run_id: run.runId } }],
@@ -260,8 +274,8 @@ export function agentRunFooterElement(run: AgentRunSnapshot): object {
   const lines = [
     `**${runStatusLabel(run)}** · 完成 ${completed}/${run.workers.length}`,
     ...(counts.length ? [counts.join(' · ')] : []),
-    ...(duration != null && Number.isFinite(duration) ? [`⏱ 用时 ${durationLabel(duration)}`] : []),
-    ...(run.error ? [escapeMarkdown(run.error)] : []),
+    ...(duration != null && Number.isFinite(duration) ? [`⏱ 用时 ${formatDuration(duration / 1000)}`] : []),
+    ...(run.error ? [diagnosticPreview(run.error, TASK_ERROR_PREVIEW_BYTES, escapeMarkdown)] : []),
   ]
   return {
     tag: 'markdown',
@@ -280,6 +294,11 @@ export function agentWorkerPreviewChars(workerCount: number): number {
   return Math.min(WORKER_MAX_PREVIEW_CHARS, Math.max(WORKER_MIN_PREVIEW_CHARS, Math.floor(WORKER_TOTAL_PREVIEW_CHARS / count)))
 }
 
+function agentWorkerPreviewBytes(workerCount: number): number {
+  const count = Math.max(1, Math.floor(workerCount))
+  return Math.max(TASK_MIN_PREVIEW_BYTES, Math.floor(TASK_RESULT_PREVIEW_BYTES / count))
+}
+
 export function agentRunSummary(run: AgentRunSnapshot): string {
   const done = run.workers.filter(item => item.status === 'completed').length
   return `${runStatusLabel(run)} · ${done}/${run.workers.length}`
@@ -291,8 +310,8 @@ function identityRow(identity: AgentIdentity): object {
   return {
     tag: 'markdown',
     content: [
-      `**${escapeMarkdown(identity.displayName)}** ${identity.sourceDefault ? '· default' : ''}`,
-      `${inlineCode(identity.id)}\n${inlineCode(identity.model)} · 默认 ${inlineCode(identity.defaultEffort ?? 'MISS')} · ${escapeMarkdown(detail)}`,
+      `**${escapeMarkdown(identity.displayName)}** ${identity.sourceDefault ? '· 默认' : ''}`,
+      `${inlineCode(identity.id)}\n${inlineCode(identity.model)} · 默认 ${inlineCode(identity.defaultEffort ?? 'MISS')} · ${diagnosticPreview(detail, 1_400, escapeMarkdown)}`,
     ].join('\n'),
   }
 }
@@ -398,12 +417,12 @@ function elementFooterContent(run: AgentRunSnapshot): string {
     `**${elementStatusLabel(run)}** · 完成 ${completed}/${run.workers.length}`,
     ...(counts.length ? [counts.join(' · ')] : []),
     ...(duration != null && Number.isFinite(duration) ? [`⏱ 用时 ${formatDuration(duration / 1000)}`] : []),
-    ...(run.error ? [escapeMarkdown(run.error)] : []),
+    ...(run.error ? [diagnosticPreview(run.error, TASK_ERROR_PREVIEW_BYTES, escapeMarkdown)] : []),
   ].join('\n')
 }
 
-/** 共享任务卡行内联的单个 worker 正文(上游口径:模型行 + bounded 结果 + 3 条最近动作)。 */
-function inlineWorkerContent(worker: AgentWorkerResult, outputPreviewChars: number, project: boolean): string {
+/** 共享任务卡行内联的单个 worker 正文(上游口径:模型行 + 按字节预算 bounded 结果 + 3 条最近动作)。 */
+function inlineWorkerContent(worker: AgentWorkerResult, outputPreviewBytes: number, project: boolean): string {
   const status = workerStatusLabel(worker)
   const output = worker.output
   const pendingInput = worker.pendingInput
@@ -417,8 +436,9 @@ function inlineWorkerContent(worker: AgentWorkerResult, outputPreviewChars: numb
       if (question.options.length) body.push(`  选项：${question.options.map(option => inlineCode(option.label)).join(' / ')}`)
     }
   }
-  if (worker.error) body.push('', worker.status === 'cancelled' ? '**停止原因**' : '**失败原因**', sanitizeMarkdownForCardKit(worker.error))
-  if (output) body.push('', worker.status === 'failed' || worker.status === 'cancelled' ? '**已生成的内容**' : '**结果**', sanitizeMarkdownForCardKit(boundedResultContent(output, outputPreviewChars)))
+  const error = worker.error ? diagnosticPreview(worker.error, TASK_ERROR_PREVIEW_BYTES, sanitizeMarkdownForCardKit) : ''
+  if (error) body.push('', worker.status === 'cancelled' ? '**停止原因**' : '**失败原因**', error)
+  if (output) body.push('', worker.status === 'failed' || worker.status === 'cancelled' ? '**已生成的内容**' : '**结果**', boundedResultBytes(output, Math.max(TASK_MIN_PREVIEW_BYTES, outputPreviewBytes), sanitizeMarkdownForCardKit))
   if (!worker.output && !worker.error && !worker.pendingInput) {
     body.push('', worker.status === 'completed'
       ? '_任务已完成，没有正文输出。_'

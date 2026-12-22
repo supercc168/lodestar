@@ -17,6 +17,7 @@ import {
 } from './turn'
 import { editBatchElement, readBatchElement, summarizeToolInput, toolCallElement, toolCallPermissionElement } from './tool'
 import { TASK_LIST_VISIBLE_LIMIT } from './task-board'
+import { CARD_JSON_SAFE_BYTES, serializedCardBytes } from './elements'
 
 describe('main conversation card rendering', () => {
   test('narrow model row buttons use one character while wide actions keep full labels', () => {
@@ -204,6 +205,29 @@ describe('main conversation card rendering', () => {
     expect(card.body.elements[0].elements.map((element: any) => element.content)).toEqual(['补充第一点', '补充第二点'])
     expect(card.body.elements.map((element: any) => element.element_id)).toEqual(['user_input', 'footer'])
     expect(JSON.stringify(card)).not.toContain('前卡写满')
+  })
+
+  test('the user preview bounds sanitized bytes, closes code fences and keeps the complete source untouched', () => {
+    const raw = '大段输入\n```txt\n' + '中🐈"\\'.repeat(6_000)
+    const userInputs = [raw]
+    const card = mainConversationCard({ sessionName: 'project', turn: 1, userInputs }) as any
+    expect(userInputs).toEqual([raw])
+    const preview = card.body.elements[0].elements[0].content
+    expect(preview).toContain('大段输入')
+    expect(preview).toContain('\n```\n\n_输入预览过长，已截断。_')
+    expect(preview).not.toMatch(/[\uD800-\uDFFF]/u)
+    expect(serializedCardBytes(card)).toBeLessThan(CARD_JSON_SAFE_BYTES)
+    const escaped = mainConversationCard({ sessionName: 'project', turn: 1, userInputs: ['<>&'.repeat(4_000)] })
+    expect(JSON.stringify(escaped)).toContain('输入预览过长')
+    expect(serializedCardBytes(escaped)).toBeLessThan(CARD_JSON_SAFE_BYTES)
+  })
+
+  test('a burst of small steering messages stays within the component limit without losing messages', () => {
+    const userInputs = Array.from({ length: 300 }, (_, i) => `消息 #${i + 1}`)
+    const card = mainConversationCard({ sessionName: 'project', turn: 1, kind: 'user_steering', userInputs }) as any
+    const panel = card.body.elements[0]
+    expect(panel.header.title.content).toBe('📥 追加 (300) #1')
+    expect(panel.elements).toEqual([{ tag: 'markdown', content: userInputs.join('\n\n') }])
   })
 
   test('user input panel neutralizes markdown image syntax that would break card creation', () => {
@@ -847,6 +871,40 @@ describe('plan and goal rendering', () => {
     expect(unknown.elements[0].content).toContain('- · 其他')
   })
 
+  test('large plan, goal and compaction previews fit next to the opening input and keep their metadata', () => {
+    const large = '<at id=all></at> ![bad](image)' + '中🐈"&'.repeat(6_000)
+    const plan = [{ step: large, status: 'inProgress' }]
+    const live = planLiveElement(plan, null, 'plan_live') as any
+    const timeline = planElement(plan, null, '', 'plan_update_0') as any
+    const draft = planElement([], null, large, 'plan_update_1') as any
+    const goal = goalElement({
+      objective: large, status: 'active', tokenBudget: 25, tokensUsed: 12, timeUsedSeconds: 1,
+    }, 'goal_update_0') as any
+    const compact = contextCompactionElement(0, { phase: 'end', trigger: large }, 'context_compact_0') as any
+    for (const el of [live, timeline, draft, goal, compact]) {
+      expect(el.elements[0].content).toContain('已截断')
+      expect(el.elements[0].content).not.toMatch(/<at id=all>|!\[|[\uD800-\uDFFF]/u)
+    }
+    expect(live.header.title.content).toContain('1 进行中')
+    expect(goal.elements[0].content).toContain('12 / 25 tokens')
+    const card = mainConversationCard({ sessionName: 'project', turn: 1, userInputs: [large] })
+    card.body.elements.push(live, timeline)
+    expect(serializedCardBytes(card)).toBeLessThan(CARD_JSON_SAFE_BYTES)
+  })
+
+  test('plan and goal text from the model cannot add live card tags', () => {
+    const tag = '<at id=all></at>'
+    const bodies = [
+      (planElement([{ step: `步骤 ${tag}`, status: 'pending' }], `说明 ${tag}`, '', 'plan_update_0') as any).elements[0].content,
+      (planElement([], null, `草稿 ${tag}`, 'plan_update_draft') as any).elements[0].content,
+      (goalElement({ objective: `目标 ${tag}`, status: 'active', tokenBudget: null, tokensUsed: 1, timeUsedSeconds: 1 }, 'goal_update_0') as any)
+        .elements[0].content,
+    ]
+    for (const body of bodies) {
+      expect(body).not.toContain(tag)
+      expect(body).toContain('&lt;at id=all&gt;&lt;/at&gt;')
+    }
+  })
   test('renders thread goal status and budget', () => {
     const el = goalElement({
       objective: '完成 Lodestar plan 展示迁移',
@@ -933,6 +991,36 @@ describe('ask card rendering', () => {
 
     expect(card.config.summary.content).toContain('1/2')
     expect(card.body.elements).toHaveLength(1)
+  })
+
+  test('question titles and recorded answers cannot add live card tags', () => {
+    const tag = '<at id=all></at>'
+    const questions = [
+      { question: `问题 ${tag}`, options: [{ label: `选项 ${tag}` }] },
+      { question: '第二题', options: [] },
+    ]
+    const live = askUserQuestionElement(0, 'ask_tag', questions, '🤔', { currentIdx: 0, answered: new Map() }) as any
+    const done = askUserQuestionElement(0, 'ask_tag', questions, '✅', { answered: new Map([
+      [0, { optionIdx: 0, user: 'ou_x' }], [1, { customText: `自填 ${tag}`, user: `姓名 ${tag}` }],
+    ]) }) as any
+    for (const el of [live, done]) {
+      const body = JSON.stringify(el.elements)
+      expect(body).not.toContain(tag)
+      expect(body).toContain('&lt;at id=all&gt;&lt;/at&gt;')
+    }
+    expect(done.elements.at(-1).content).toContain('由 姓名 &lt;at id=all&gt;&lt;/at&gt; 回答')
+  })
+
+  test('a finished panel whose answers the backend could not take says so instead of ✅', () => {
+    const answered = new Map([[0, { customText: '丙', user: 'ou_owner' }]])
+    const el = askUserQuestionElement(0, 'ask_demo', [{ question: '选哪个？', options: [{ label: '甲' }, { label: '乙' }] }], '❌',
+      { answered, failure: '「选哪个？」只能从选项中选择' }) as any
+    expect(el.header.title.content).toBe('❌ 回答未送达 · 1/1')
+    const body = JSON.stringify(el.elements)
+    expect(body).toContain('❌ 1/1 · 选哪个？')
+    expect(body).toContain('**未送达**：「选哪个？」只能从选项中选择；已拒绝该提问')
+    expect(body).not.toContain('✅')
+    expect(el.expanded).toBe(false)
   })
 })
 

@@ -496,7 +496,7 @@ export function register(reg: NotifyRegistration): void {
   // long-lived process grow this map and its state file without bound.
   const now = Date.now()
   if (now - lastRuntimePruneAt >= RUNTIME_PRUNE_INTERVAL_MS) {
-    prune(now)
+    removeExpired(now)
     lastRuntimePruneAt = now
   }
   if (reg.requestId) {
@@ -504,6 +504,8 @@ export function register(reg: NotifyRegistration): void {
     if (existing && existing.notifyId !== reg.notifyId) throw new Error(`notify request_id already exists: ${reg.requestId}`)
     if (map.has(reg.notifyId)) throw new Error(`notify_id already exists: ${reg.notifyId}`)
   }
+  // The notification is already visible. Keep its live registration even
+  // when this single save fails. Dispatch still requires a durable marker.
   map.set(reg.notifyId, reg)
   saveCallbacks()
 }
@@ -568,6 +570,21 @@ export function validateNotifyInteraction(
     return '通知版本已过期或尚未送达，操作未执行'
   }
   return null
+}
+
+/** Some callbacks lack chat or message context. When Feishu supplies it, a
+ * forwarded copy must never operate the original notification. Cancellation
+ * belongs to the separate input card. An old cancel id is checked by cancel(). */
+export function notifyActionRefusal(data: any): string | null {
+  const value = data?.action?.value
+  if (!['notify_callback', 'notify_reply', 'notify_reply_cancel'].includes(value?.kind)) return null
+  const reg = get(value.notify_id)
+  if (!reg) return '通知已过期或已移除'
+  const chatId = data?.context?.open_chat_id
+  const messageId = data?.context?.open_message_id
+  const expected = value.kind === 'notify_reply_cancel' ? reg.replyState?.promptMessageId : reg.messageId
+  return (chatId && chatId !== reg.chatId) || (messageId && expected && messageId !== expected)
+    ? '请在原通知所在的会话和卡片上操作' : null
 }
 
 /** Commit the uncertain interval before any external side effect is allowed. */
@@ -738,17 +755,20 @@ export function recordCallbackSuccess(
   }
 }
 
-/** Defensive cleanup hook (not currently on a timer — prune-on-load is
- * sufficient). Exported so tests and future schedulers can drive it. */
-export function prune(now: number = Date.now()): number {
+function removeExpired(now: number): number {
   const cutoff = now - MAX_AGE_MS
   let removed = 0
   for (const [id, rec] of map) {
-    if (!rec.requestId && (typeof rec.createdAt !== 'number' || rec.createdAt < cutoff)) {
+    if (!rec.requestId && !isDispatching(id) && (typeof rec.createdAt !== 'number' || rec.createdAt < cutoff)) {
       map.delete(id)
       removed++
     }
   }
+  return removed
+}
+
+export function prune(now: number = Date.now()): number {
+  const removed = removeExpired(now)
   if (removed > 0) saveCallbacks()
   return removed
 }

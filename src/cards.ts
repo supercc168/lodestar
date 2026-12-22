@@ -85,6 +85,7 @@ export {
   type WorktreeListNotice,
   type WorktreeNoticeCardOpts,
   worktreeListCard,
+  worktreeListCards,
   worktreeNoticeCard,
 } from './cards/worktree'
 export {
@@ -105,6 +106,7 @@ export {
   writeLogCard,
   tempSessionNoticeCard,
   btwListCard,
+  btwListCards,
   writeBodyFromToolInput,
   writeLogEntriesFromToolInput,
   selectionResultCard,

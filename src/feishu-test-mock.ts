@@ -337,6 +337,9 @@ mock.module('./feishu', () => ({
     if (feishuMockState.updateCard) await feishuMockState.updateCard(messageId, card)
     if (updateCardHandler) await updateCardHandler(messageId, card)
   },
+  closeUninitializedCard: async (messageId: string, reason: string) => {
+    updatedCards.push([messageId, { config: { streaming_mode: false }, body: { elements: [{ tag: 'markdown', content: reason }] } }])
+  },
   // 单聊面板刷新用的快速失败版本，与 updateCard 共用记录和失败注入。
   updateCardFailFast: async (messageId: string, card: object) => {
     updatedCards.push([messageId, card])

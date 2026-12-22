@@ -84,3 +84,8 @@ export function boundedResultContent(value: string, maxChars = DEFAULT_RESULT_CO
   // A cut inside a code fence would turn the notice and every later section into code.
   return `${closeOpenMarkdownFence(`${sliceWholeCharacters(value, available)}…`)}\n\n${receipt}`
 }
+
+/** Bound diagnostic prose without cutting an HTML entity introduced by its escaping function. */
+export function diagnosticPreview(value: string, maxBytes: number, escape: (text: string) => string): string {
+  return boundedResultBytes(value, maxBytes, escape, '详情过长，已截断。')
+}

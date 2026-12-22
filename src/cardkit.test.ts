@@ -158,6 +158,8 @@ describe('cardkit card operations', () => {
     expect(cardkit.isCardCapacityFailure(200570, { message: 'invalid image keys' })).toBe(false)
     expect(cardkit.isCardCapacityFailure(300308, { message: 'server internal error' })).toBe(false)
     expect(cardkit.isDuplicateElementFailure(300315, { message: 'Duplicate ID; code: 300301' })).toBe(true)
+    expect(cardkit.isDuplicateElementFailure(300301, { message: 'Duplicate element_id in card component.' })).toBe(true)
+    expect(cardkit.isDuplicateElementFailure(300301, { message: 'elementID format error' })).toBe(false)
     expect(cardkit.isDuplicateElementFailure(300315, { message: 'elementID format error; code: 300301' })).toBe(false)
   })
 
@@ -291,6 +293,13 @@ describe('cardkit card operations', () => {
       .resolves.toBe('card_ready')
 
     expect(calls.map(call => call.path)).toEqual(['/cards/id_convert', '/cards/id_convert'])
+  })
+
+  test('id conversion rejects whitespace-only identifiers at both boundaries', async () => {
+    await expect(cardkit.convertMessageToCard('  ')).rejects.toThrow('missing message_id')
+    expect(calls).toHaveLength(0)
+    globalThis.fetch = (async () => Response.json({ code: 0, data: { card_id: '  ' } })) as unknown as typeof fetch
+    await expect(cardkit.convertMessageToCard('om_recent')).rejects.toThrow('missing card_id')
   })
 
   test('flush waits for queued card writes', async () => {
@@ -455,6 +464,36 @@ describe('checked card writes', () => {
     } finally { await cardkit.dispose(id) }
   })
 
+  test('queued body writes bypass missing live anchors while rejected PUTs keep a valid anchor', async () => {
+    const id = 'card_missing_anchor'
+    cardkit.recordCardCreated(id, 1)
+    const element = (element_id: string) => ({ tag: 'markdown', element_id, content: 'text' })
+    const before = (targetElementId: string) => ({ type: 'insert_before' as const, targetElementId })
+    const send = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await send(input, init)
+      return [1, 2, 4, 8].includes(calls.length) ? Response.json({ code: 300121, msg: 'rejected' }) : response
+    }) as typeof fetch
+    try {
+      const writes = [
+        cardkit.addElementChecked(id, element('task_board_live'), before('footer')),
+        cardkit.addElementChecked(id, element('plan_live'), before('task_board_live')),
+        cardkit.addElementChecked(id, element('body_1'), before('plan_live')),
+        cardkit.replaceElementChecked(id, 'plan_live', element('plan_live')),
+        cardkit.replaceElementChecked(id, 'task_board_live', element('task_board_live')),
+        cardkit.addElementChecked(id, element('body_2'), before('plan_live')),
+        cardkit.replaceElementChecked(id, 'plan_live', element('plan_live')),
+        cardkit.replaceElementChecked(id, 'plan_live', element('plan_live')),
+        cardkit.addElementChecked(id, element('body_3'), before('plan_live')),
+      ]
+      expect(await Promise.all(writes)).toEqual([false, false, true, false, true, true, true, false, true])
+      expect(calls.map(c => c.body.target_element_id)).toEqual([
+        'footer', 'footer', 'footer', 'footer', 'footer', 'task_board_live', 'task_board_live', undefined, 'plan_live',
+      ])
+      expect(cardkit.getElementCount(id)).toBe(6)
+    } finally { await cardkit.dispose(id) }
+  })
+
   test('a queued tool result recreates a failed placeholder with its latest content and original placement', async () => {
     const id = 'card_retry_missing_add'
     cardkit.recordCardCreated(id, 1)
@@ -533,6 +572,50 @@ describe('checked card writes', () => {
     }
   })
 
+  test('deleting an element whose add was rejected stays local and later updates cannot recreate it', async () => {
+    const id = 'card_delete_never_added'
+    cardkit.recordCardCreated(id, 1)
+    let addRejected = true
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = String(init?.method)
+      calls.push({ method, path: new URL(String(input)).pathname, body: JSON.parse(String(init?.body)) })
+      if (method === 'POST' && addRejected) return Response.json({ code: 300121, msg: 'invalid element' })
+      // 远端没有这个元素：真的发出 DELETE 只会失败。
+      if (method === 'DELETE') return Response.json({ code: 300313, msg: 'element not found' })
+      return Response.json({ code: 0, data: {} })
+    }) as typeof fetch
+    try {
+      expect(await cardkit.addElementChecked(id, { tag: 'markdown', element_id: 'row_0', content: 'never landed' })).toBe(false)
+      addRejected = false
+      const before = calls.length
+      expect(await cardkit.deleteElementChecked(id, 'row_0')).toBe(true)
+      expect(calls).toHaveLength(before)
+      // 已删除的元素不会被迟到的更新重新插入。
+      expect(await cardkit.replaceElementChecked(id, 'row_0', { tag: 'markdown', element_id: 'row_0', content: 'late' })).toBe(false)
+      expect(calls).toHaveLength(before)
+      expect(cardkit.getElementCount(id)).toBe(1)
+    } finally { await cardkit.dispose(id) }
+  })
+
+  test('deleting an uncertain insertion does not subtract from the initial count', async () => {
+    const id = 'card_delete_unknown_insert'
+    const element = { tag: 'markdown', element_id: 'row', content: 'text' }
+    cardkit.recordCardCreated(id, 2)
+    const send = globalThis.fetch
+    globalThis.fetch = (async () => new Response('truncated response')) as unknown as typeof fetch
+    try {
+      expect(await cardkit.addElementChecked(id, element)).toBe(false)
+      globalThis.fetch = send
+      expect(await cardkit.deleteElementChecked(id, 'row')).toBe(true)
+      expect(cardkit.getElementCount(id)).toBe(2)
+      // A re-add and delete in the same burst must respect queue order.
+      expect(await Promise.all([
+        cardkit.addElementChecked(id, element), cardkit.deleteElementChecked(id, 'row'),
+      ])).toEqual([true, true])
+      expect(calls.map(c => c.method)).toEqual(['DELETE', 'POST', 'DELETE'])
+      expect(cardkit.getElementCount(id)).toBe(2)
+    } finally { await cardkit.dispose(id) }
+  })
   test('delete errors preserve upstream details without marking the element deleted', async () => {
     const cardId = 'delete_error_details'
     cardkit.recordCardCreated(cardId, 1)
@@ -2035,6 +2118,30 @@ describe('disposed card write guard (review #3)', () => {
     await cardkit.flush(cardId)
     expect(calls.some(c => c.method === 'POST' && c.path === `/cards/${cardId}/elements` && JSON.parse(c.body.elements)[0]?.element_id === 'rv2')).toBe(true)
     await cardkit.dispose(cardId)
+  })
+
+  test('re-registration while disposing preserves the new owner, write order and sequence', async () => {
+    const id = 'card_reopened_before_drain'
+    const failures: string[] = []
+    cardkit.recordCardCreated(id, 1, () => failures.push('previous'))
+    const send = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await send(input, init)
+      return calls.length === 1 ? Response.json({ code: 300305, msg: 'too many components' }) : response
+    }) as typeof fetch
+    const first = cardkit.addElementChecked(id, { tag: 'markdown', element_id: 'old', content: 'old' })
+    const closing = cardkit.dispose(id)
+    cardkit.recordCardCreated(id, 1, () => failures.push('new'))
+    try {
+      const next = cardkit.addElementChecked(id, { tag: 'markdown', element_id: 'new', content: 'new' })
+      await closing
+      expect(await first).toBe(false)
+      expect(await next).toBe(true)
+      expect(failures).toEqual(['previous'])
+      expect(cardkit.isDisposed(id)).toBe(false)
+      expect(calls.map(c => c.body.sequence)).toEqual([1, 2])
+      expect(cardkit.getWrittenContentElementIds(id)).toEqual(['new'])
+    } finally { await cardkit.dispose(id) }
   })
 
   test('dispose synchronously closes the enqueue gate before draining', async () => {

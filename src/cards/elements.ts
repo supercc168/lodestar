@@ -21,6 +21,35 @@ import { fencedCodeBlock, findMarkdownFenceRanges, inlineCodeSpans, transformMar
  *  component and enforces a hard ceiling of 5 per entire card (ErrCode 11310). */
 export const FEISHU_CARD_MAX_TABLES = 5
 
+/** 给飞书渲染时增加的样式留余量。计算净化后的 JSON，中文和转义后的字节都计入。 */
+export const CARD_JSON_SAFE_BYTES = 28_000
+export const CARD_JSON_MAX_BYTES = 30 * 1024
+
+export function serializedCardBytes(card: object): number {
+  return Buffer.byteLength(JSON.stringify(neutralizeMarkdownImagesInCard(card)))
+}
+
+/** Split only between complete list entries so button values stay intact.
+ * maxRows also bounds the number of nested components in the final JSON. */
+export function cardPageRows<T>(entries: T[], maxRows: number, render: (rows: T[]) => object): T[][] {
+  if (!entries.length) return [[]]
+  const pages: T[][] = []
+  for (let start = 0; start < entries.length;) {
+    let rows = entries.slice(start, start + maxRows)
+    while (rows.length > 1 && serializedCardBytes(render(rows)) > CARD_JSON_SAFE_BYTES - 128) {
+      rows = rows.slice(0, Math.ceil(rows.length / 2))
+    }
+    pages.push(rows)
+    start += rows.length
+  }
+  return pages
+}
+
+export function listCardPages<T>(entries: T[], maxRows: number, render: (rows: T[], page: string) => object): object[] {
+  const pages = cardPageRows(entries, maxRows, rows => render(rows, ''))
+  return pages.map((rows, index) => render(rows, pages.length > 1 ? ` · ${index + 1}/${pages.length}` : ''))
+}
+
 export const ELEMENTS = {
   userInput: 'user_input',
   footer: 'footer',
@@ -264,8 +293,12 @@ function neutralizeCardNode<T>(value: T, budget: TableBudget): T {
     out[key] = neutralizeCardNode(child, budget)
   }
   if (source.tag === 'markdown' && typeof source.content === 'string') {
-    const imageSafe = downgradeExternalImagesForCardKit(source.content)
-    out.content = capMarkdownTables(imageSafe, budget)
+    if (!source.content.trim()) {
+      out.content = '—'
+    } else {
+      const imageSafe = downgradeExternalImagesForCardKit(source.content)
+      out.content = capMarkdownTables(imageSafe, budget)
+    }
   }
   return out as T
 }

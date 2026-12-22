@@ -47,7 +47,10 @@ import type {
 } from '../claude-agent-process'
 import { fmtElapsed, liveElapsed, type LiveElapsedMode } from './format'
 import { sanitizeMarkdownForCardKit } from './elements'
-import { boundedResultContent, compactTaskContent } from './task-content'
+import {
+  boundedResultBytes, cardJsonBytes, compactTaskContent,
+  TASK_ERROR_PREVIEW_BYTES, TASK_MIN_PREVIEW_BYTES, TASK_PANEL_MAX_BYTES, TASK_RESULT_PREVIEW_BYTES,
+} from './task-content'
 import { formatDuration } from './duration'
 import { shellCommandDescription } from './shell-command'
 import { agentCardTaskKindName, type AgentCardTaskKind } from './task-kind'
@@ -738,24 +741,35 @@ export function backgroundLiveSummary(tasks: BgTaskEntry[]): string {
 function renderDetailBody(t: BgTaskEntry): string {
   const kindLabel = agentCardTaskKindName(backgroundTaskKind(t))
   const typeLabel = TYPE_LABEL[t.type]
-  const lines: string[] = [
-    `**${kindLabel}${typeLabel !== kindLabel ? ` · ${typeLabel}` : ''}**${ownerOf(t) !== typeLabel ? ` · ${ownerOf(t)}` : ''}${isBgTerminal(t) ? ` · 用时 ${formatDuration(terminalElapsed(t) / 1000)}` : ''}`,
-    t.description || '说明 MISS',
-  ]
-  if (t.error) lines.push(`⚠ ${t.error}`)
-  // 终态摘要(子 agent 最终答复 / Claude task summary)置顶并完整展示;
-  // 任务说明只保留短摘要,最近动作仍然跟在后面。
-  if (t.summary) lines.push('', `**${isBgTerminal(t) ? '结果' : '进度'}**`, isBgTerminal(t)
-    ? boundedResultContent(t.summary)
-    : compactTaskContent(t.summary))
-  if (t.prompt) lines.push('', '**任务说明**', compactTaskContent(t.prompt))
-  if (t.steps.length) {
-    lines.push('', '**最近动作**')
-    for (const step of t.steps.slice(-3)) lines.push(`- ${step.brief}`)
-  } else if (t.lastToolName) {
-    lines.push('', `最近动作：${t.lastToolName}`)
+  const error = t.error ? boundedResultBytes(`⚠ ${t.error}`, TASK_ERROR_PREVIEW_BYTES, sanitizeMarkdownForCardKit, '详情过长，已截断。') : ''
+  const body = (resultBytes: number): string => {
+    const lines: string[] = [
+      `**${kindLabel}${typeLabel !== kindLabel ? ` · ${typeLabel}` : ''}**${ownerOf(t) !== typeLabel ? ` · ${ownerOf(t)}` : ''}${isBgTerminal(t) ? ` · 用时 ${formatDuration(terminalElapsed(t) / 1000)}` : ''}`,
+      sanitizeMarkdownForCardKit(t.description || '说明 MISS'),
+    ]
+    if (error) lines.push(error)
+    // 终态摘要(子 agent 最终答复 / Claude task summary)按字节预算完整展示;
+    // 任务说明只保留短摘要,最近动作仍然跟在后面。
+    if (t.summary) lines.push('', `**${isBgTerminal(t) ? '结果' : '进度'}**`, isBgTerminal(t)
+      ? boundedResultBytes(t.summary, resultBytes, sanitizeMarkdownForCardKit)
+      : sanitizeMarkdownForCardKit(compactTaskContent(t.summary)))
+    if (t.prompt) lines.push('', '**任务说明**', sanitizeMarkdownForCardKit(compactTaskContent(t.prompt)))
+    if (t.steps.length) {
+      lines.push('', '**最近动作**')
+      for (const step of t.steps.slice(-3)) lines.push(`- ${sanitizeMarkdownForCardKit(step.brief)}`)
+    } else if (t.lastToolName) {
+      lines.push('', `最近动作：${sanitizeMarkdownForCardKit(t.lastToolName)}`)
+    }
+    return lines.join('\n')
   }
-  return sanitizeMarkdownForCardKit(lines.join('\n'))
+  const resultBytes = Math.max(TASK_MIN_PREVIEW_BYTES, TASK_RESULT_PREVIEW_BYTES - cardJsonBytes(error))
+  const content = body(resultBytes)
+  // 字节按原文计，清洗时的转义会让它变大，说明与最近动作也不在预算内：整块超过上限时结果让出超出的部分，
+  // 一行任务总能单独放进一张卡（约 30 KB）。
+  const over = cardJsonBytes(content) - TASK_PANEL_MAX_BYTES
+  if (over <= 0) return content
+  const reduced = body(Math.max(TASK_MIN_PREVIEW_BYTES, resultBytes - over))
+  return boundedResultBytes(reduced, TASK_PANEL_MAX_BYTES, undefined, '任务详情过长，已截断。')
 }
 
 export function backgroundTaskSummary(t: BgTaskEntry): string {

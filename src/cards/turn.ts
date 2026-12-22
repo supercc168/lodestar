@@ -9,7 +9,8 @@
 import type { CodexUsage } from '../codex-process'
 import { agentProviderLabel, type AgentProvider } from '../agent-process'
 import { contextPercentSummary, contextTokenRatioLabel } from '../context-window'
-import { ELEMENTS, sanitizeMarkdownForCardKit } from './elements'
+import { ELEMENTS, sanitizeMarkdownForCardKit, serializedCardBytes } from './elements'
+import { boundedResultBytes } from './task-content'
 import { formatDuration } from './duration'
 
 /** 模型标签口径(上游 9020e11)。D-05 修正:只摘函数不接线,无生产调用者;
@@ -61,8 +62,13 @@ function planStatusIcon(s: string): string {
 }
 
 function truncateText(s: string, n: number): string {
-  return s.length > n ? s.slice(0, n) + '…' : s
+  return s.length > n ? s.slice(0, n).replace(/[\uD800-\uDBFF]$/, '') + '…' : s
 }
+
+// 同一页可同时含用户输入、计划快照和实时计划。按净化后 JSON 的字节数限制预览，
+// 给卡片结构、状态和后续写入留出空间；完整输入与计划仍由会话持有。
+const INPUT_PREVIEW_BYTES = 16_000
+const PLAN_PREVIEW_BYTES = 4_000
 
 function compactFooterTokens(n: number): string {
   if (!Number.isFinite(n) || n < 0) return '--'
@@ -208,7 +214,8 @@ export function contextCompactionElement(i: number, notice: ContextCompactionNot
     header: { title: { tag: 'plain_text', content: headerText } },
     expanded: false,
     elements: [
-      { tag: 'markdown', content: lines.join('\n') },
+      { tag: 'markdown', content: boundedResultBytes(lines.join('\n'), PLAN_PREVIEW_BYTES,
+        sanitizeMarkdownForCardKit, '_压缩详情过长，已截断。_') },
     ],
   }
 }
@@ -236,7 +243,7 @@ function renderPlanContent(plan: TurnPlanStep[], explanation?: string | null, dr
       lines.push('--')
     }
   }
-  return lines.join('\n')
+  return boundedResultBytes(lines.join('\n'), PLAN_PREVIEW_BYTES, sanitizeMarkdownForCardKit, '_计划过长，已截断。_')
 }
 
 export function planElement(
@@ -250,7 +257,7 @@ export function planElement(
     element_id: elementId,
     header: { title: { tag: 'plain_text', content: planHeader(plan, draftText) } },
     expanded: false,
-    elements: [{ tag: 'markdown', content: sanitizeMarkdownForCardKit(renderPlanContent(plan, explanation, draftText)) }],
+    elements: [{ tag: 'markdown', content: renderPlanContent(plan, explanation, draftText) }],
   }
 }
 
@@ -277,11 +284,12 @@ export function planLiveElement(
     element_id: elementId,
     header: { title: { tag: 'plain_text', content: header } },
     expanded: true,
-    elements: [{ tag: 'markdown', content: sanitizeMarkdownForCardKit(renderPlanContent(plan, explanation)) }],
+    elements: [{ tag: 'markdown', content: renderPlanContent(plan, explanation) }],
   }
 }
 
 export function goalElement(goal: ThreadGoal, elementId: string): object {
+  const status = truncateText(goalStatusLabel(goal.status), 48)
   const tokensUsed = Number.isFinite(goal.tokensUsed) ? String(goal.tokensUsed) : 'MISS'
   const tokenBudget = goal.tokenBudget == null
     ? ''
@@ -289,9 +297,9 @@ export function goalElement(goal: ThreadGoal, elementId: string): object {
       ? ` / ${goal.tokenBudget}`
       : ' / MISS'
   const lines = [
-    `**🎯 当前目标** · ${goalStatusLabel(goal.status)}`,
+    `**🎯 当前目标** · ${sanitizeMarkdownForCardKit(status)}`,
     '',
-    goal.objective,
+    boundedResultBytes(goal.objective, PLAN_PREVIEW_BYTES, sanitizeMarkdownForCardKit, '_目标过长，已截断。_'),
     '',
     `- 用量: ${tokensUsed}${tokenBudget} tokens`,
     `- 用时: ${formatDuration(goal.timeUsedSeconds)}`,
@@ -302,11 +310,11 @@ export function goalElement(goal: ThreadGoal, elementId: string): object {
     header: {
       title: {
         tag: 'plain_text',
-        content: `🎯 目标更新 · ${goalStatusLabel(goal.status)}: ${truncateText(goal.objective, 48)}`,
+        content: `🎯 目标更新 · ${status}: ${truncateText(goal.objective, 48)}`,
       },
     },
     expanded: false,
-    elements: [{ tag: 'markdown', content: sanitizeMarkdownForCardKit(lines.join('\n')) }],
+    elements: [{ tag: 'markdown', content: lines.join('\n') }],
   }
 }
 
@@ -390,10 +398,20 @@ export function mainConversationCard(opts: MainCardOpts) {
       elements: [
         ...banner,
         ...userInputPanels,
-        { tag: 'markdown', element_id: ELEMENTS.footer, content: opts.initialFooter ?? 'Waiting... (<30s)' },
+        { tag: 'markdown', element_id: ELEMENTS.footer, content: sanitizeMarkdownForCardKit(opts.initialFooter ?? 'Waiting... (<30s)').replace(/&lt;(?=\d+[sm]\))/g, '<') },
       ],
     },
   }
+}
+
+/** 普通批次仍逐条显示。输入条数过多或转义后太长时合并为一个预览，避免首张卡就超过组件数或大小上限。 */
+function inputPreview(inputs: string[]): { tag: 'markdown'; content: string }[] {
+  if (inputs.length <= 40 && inputs.every(text => text.length <= INPUT_PREVIEW_BYTES)) {
+    const elements = inputs.map(text => ({ tag: 'markdown' as const, content: sanitizeMarkdownForCardKit(text) || '—' }))
+    if (serializedCardBytes(elements) <= INPUT_PREVIEW_BYTES) return elements
+  }
+  return [{ tag: 'markdown', content: boundedResultBytes(inputs.join('\n\n'), INPUT_PREVIEW_BYTES,
+    sanitizeMarkdownForCardKit, '_输入预览过长，已截断。_') || '—' }]
 }
 
 /** 「📥 收到/追加 (N)」输入面板。冷启动首轮（`directStart`，标题带 🚀）在启动
@@ -416,7 +434,7 @@ export function userInputPanel(
       },
     },
     expanded: false,
-    elements: inputs.map(text => ({ tag: 'markdown', content: sanitizeMarkdownForCardKit(text) })),
+    elements: inputPreview(inputs),
   }
 }
 
@@ -442,12 +460,14 @@ export interface AskAnswered {
  * (every question answered). Otherwise it's the question currently on
  * screen; everything in `answered` is history. */
 export interface AskState {
-  /** 原生回答回填失败时的原因。 */
-  failure?: string
   currentIdx?: number
   answered: Map<number, AskAnswered>
   /** 面板被更高优先级交互挂起:通知回复进行中 / 排队等其他提问。 */
   waitingFor?: 'notification' | 'question'
+  /** 答完了却没有交给后端（Antigravity 的选项题答了选项之外的内容）：提问已被拒绝，终态写明原因。 */
+  failure?: string
+  /** 后端撤销或无法把题目送到用户手中。 */
+  cancelled?: string
 }
 
 function askQuestionTitle(q: AskQuestion, questionIdx: number, total: number): string {
@@ -502,6 +522,7 @@ function renderAskTimeline(
   currentIdx: number | undefined,
   answered: Map<number, AskAnswered>,
   callbackKind: 'ask' | 'host_ask',
+  answeredMark: '✅' | '❌' = '✅',
 ): any | null {
   if (questions.length === 0) return null
   const total = questions.length
@@ -513,7 +534,7 @@ function renderAskTimeline(
     const picked = answered.get(idx)
     if (picked) {
       const answer = askAnswerValue(q, picked)
-      const lines = [`**✅ ${title}**`, `**回答**：${answer}`]
+      const lines = [`**${answeredMark} ${title}**`, `**回答**：${answer}`]
       body.push({ tag: 'markdown', content: sanitizeMarkdownForCardKit(lines.join('\n')) })
       continue
     }
@@ -556,28 +577,29 @@ export function askUserQuestionElement(
   const total = questions.length
   const answered = state?.answered ?? new Map<number, AskAnswered>()
   const currentIdx = state?.currentIdx
-  const isTerminal = currentIdx === undefined && answered.size > 0
+  const isTerminal = currentIdx === undefined && (answered.size > 0 || !!state?.cancelled)
   const bodyElements: any[] = []
   let headerText: string
 
-  if (state?.waitingFor) {
+  if (state?.cancelled) {
+    headerText = '❌ 提问已取消'
+    bodyElements.push({ tag: 'markdown', content: sanitizeMarkdownForCardKit(state.cancelled) })
+  } else if (state?.waitingFor) {
     headerText = state.waitingFor === 'notification' ? '⏳ 等待通知回复完成' : '⏳ 提问排队中'
     bodyElements.push({ tag: 'markdown', content: state.waitingFor === 'notification'
       ? '请先完成或取消通知回复，再回答这个问题。'
       : '先回答当前问题，再显示这个提问。' })
   } else if (isTerminal) {
-    headerText = state?.failure ? `❌ 回答未送达 · ${total}/${total}` : `${status} 已回答 · ${total}/${total}`
-    if (state?.failure) {
-      bodyElements.push({ tag: 'markdown', content: `**未送达**：${sanitizeMarkdownForCardKit(state.failure)}；已拒绝该提问` })
-    } else {
-      bodyElements.push(...(renderAskTimeline(questions, toolUseId, currentIdx, answered, callbackKind) ?? []))
-      const lastUser = [...answered.values()].reverse().find(a => a.user)?.user
-      if (lastUser) {
-        bodyElements.push({
-          tag: 'markdown',
-          content: `\n*— 由 ${lastUser} 回答*`,
-        })
-      }
+    const failure = state?.failure
+    headerText = failure ? `❌ 回答未送达 · ${total}/${total}` : `${status} 已回答 · ${total}/${total}`
+    bodyElements.push(...(renderAskTimeline(questions, toolUseId, currentIdx, answered, callbackKind, failure ? '❌' : '✅') ?? []))
+    if (failure) bodyElements.push({ tag: 'markdown', content: `**未送达**：${sanitizeMarkdownForCardKit(failure)}；已拒绝该提问` })
+    const lastUser = [...answered.values()].reverse().find(a => a.user)?.user
+    if (lastUser) {
+      bodyElements.push({
+        tag: 'markdown',
+        content: `\n*— 由 ${sanitizeMarkdownForCardKit(lastUser)} 回答*`,
+      })
     }
   } else if (currentIdx !== undefined && questions[currentIdx]) {
     headerText = `${status} 等你确认 · ${currentIdx + 1}/${total}`
