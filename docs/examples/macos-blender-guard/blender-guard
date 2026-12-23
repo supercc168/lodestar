@@ -1,0 +1,794 @@
+#!/usr/bin/python3
+"""blender-guard: device-level concurrency limiter and memory watchdog for Blender."""
+
+import ctypes
+import datetime
+import fcntl
+import json
+import os
+import pwd
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def _resolve_home():
+    env_home = os.environ.get("HOME")
+    if env_home and os.path.isdir(env_home):
+        return env_home
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return os.path.expanduser("~")
+
+
+HOME_DIR = _resolve_home()
+APP_BUNDLE = "/Applications/Blender.app"
+APP_MACOS_DIR = "/Applications/Blender.app/Contents/MacOS"
+APP_BLENDER = os.path.join(APP_MACOS_DIR, "Blender")
+REAL_BLENDER = os.path.join(APP_MACOS_DIR, "Blender.real")
+CONFIG_DIR = os.path.join(HOME_DIR, ".config", "blender-guard")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+SHIM_SRC_PATH = os.path.join(CONFIG_DIR, "shim.c")
+GUARD_BIN_PATH = os.path.join(HOME_DIR, ".local", "bin", "blender-guard")
+LOCAL_BLENDER_WRAPPER = os.path.join(HOME_DIR, ".local", "bin", "blender")
+STATE_DIR = os.path.join(HOME_DIR, ".cache", "blender-guard")
+LOCKS_DIR = os.path.join(STATE_DIR, "locks")
+LOG_PATH = os.path.join(STATE_DIR, "guard.log")
+
+MIN_REAL_BINARY_BYTES = 10_000_000
+MAX_LOG_BYTES = 5 * 1024 * 1024
+HOST_VM_INFO64 = 4
+RUSAGE_INFO_V4 = 4
+GIB = float(1024 ** 3)
+
+DEFAULT_CONFIG = {
+    "enabled": True,
+    "max_concurrent_background": 1,
+    "default_background_threads": 8,
+    "nice_increment": 5,
+    "prelaunch_max_system_wired_gib": 11.5,
+    "prelaunch_wait_timeout_sec": 120,
+    "queue_wait_timeout_sec": 3600,
+    "runtime_poll_interval_sec": 1.5,
+    "max_process_footprint_gib": 11.5,
+    "emergency_system_wired_gib": 13.6,
+    "emergency_min_proc_footprint_gib": 2.5,
+}
+
+
+class _VMStatistics64(ctypes.Structure):
+    _fields_ = [
+        ("free_count", ctypes.c_uint32),
+        ("active_count", ctypes.c_uint32),
+        ("inactive_count", ctypes.c_uint32),
+        ("wire_count", ctypes.c_uint32),
+        ("zero_fill_count", ctypes.c_uint64),
+        ("reactivations", ctypes.c_uint64),
+        ("pageins", ctypes.c_uint64),
+        ("pageouts", ctypes.c_uint64),
+        ("faults", ctypes.c_uint64),
+        ("cow_faults", ctypes.c_uint64),
+        ("lookups", ctypes.c_uint64),
+        ("hits", ctypes.c_uint64),
+        ("purges", ctypes.c_uint64),
+        ("purgeable_count", ctypes.c_uint32),
+        ("speculative_count", ctypes.c_uint32),
+        ("decompressions", ctypes.c_uint64),
+        ("compressions", ctypes.c_uint64),
+        ("swapins", ctypes.c_uint64),
+        ("swapouts", ctypes.c_uint64),
+        ("compressor_page_count", ctypes.c_uint32),
+        ("throttled_count", ctypes.c_uint32),
+        ("external_page_count", ctypes.c_uint32),
+        ("internal_page_count", ctypes.c_uint32),
+        ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+    ]
+
+
+class _RUsageInfoV4(ctypes.Structure):
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        ("ri_user_time", ctypes.c_uint64),
+        ("ri_system_time", ctypes.c_uint64),
+        ("ri_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_interrupt_wkups", ctypes.c_uint64),
+        ("ri_pageins", ctypes.c_uint64),
+        ("ri_wired_size", ctypes.c_uint64),
+        ("ri_resident_size", ctypes.c_uint64),
+        ("ri_phys_footprint", ctypes.c_uint64),
+        ("ri_proc_start_abstime", ctypes.c_uint64),
+        ("ri_proc_exit_abstime", ctypes.c_uint64),
+        ("ri_child_user_time", ctypes.c_uint64),
+        ("ri_child_system_time", ctypes.c_uint64),
+        ("ri_child_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_child_interrupt_wkups", ctypes.c_uint64),
+        ("ri_child_pageins", ctypes.c_uint64),
+        ("ri_child_elapsed_abstime", ctypes.c_uint64),
+        ("ri_diskio_bytesread", ctypes.c_uint64),
+        ("ri_diskio_byteswritten", ctypes.c_uint64),
+        ("ri_cpu_time_qos_default", ctypes.c_uint64),
+        ("ri_cpu_time_qos_maintenance", ctypes.c_uint64),
+        ("ri_cpu_time_qos_background", ctypes.c_uint64),
+        ("ri_cpu_time_qos_utility", ctypes.c_uint64),
+        ("ri_cpu_time_qos_legacy", ctypes.c_uint64),
+        ("ri_cpu_time_qos_user_initiated", ctypes.c_uint64),
+        ("ri_cpu_time_qos_user_interactive", ctypes.c_uint64),
+        ("ri_billed_system_time", ctypes.c_uint64),
+        ("ri_serviced_system_time", ctypes.c_uint64),
+        ("ri_logical_writes", ctypes.c_uint64),
+        ("ri_lifetime_max_phys_footprint", ctypes.c_uint64),
+        ("ri_instructions", ctypes.c_uint64),
+        ("ri_cycles", ctypes.c_uint64),
+        ("ri_billed_energy", ctypes.c_uint64),
+        ("ri_serviced_energy", ctypes.c_uint64),
+        ("ri_interval_max_phys_footprint", ctypes.c_uint64),
+        ("ri_runnable_time", ctypes.c_uint64),
+    ]
+
+
+_LIBC = None
+_PAGE_SIZE = 0
+
+
+def _init_libc():
+    global _LIBC, _PAGE_SIZE
+    if _LIBC is not None:
+        return _LIBC, _PAGE_SIZE
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    libc.mach_host_self.restype = ctypes.c_uint32
+    libc.host_page_size.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64)]
+    libc.host_page_size.restype = ctypes.c_int
+    libc.host_statistics64.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    libc.host_statistics64.restype = ctypes.c_int
+    libc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    libc.proc_pid_rusage.restype = ctypes.c_int
+
+    host = libc.mach_host_self()
+    page_size = ctypes.c_uint64(16384)
+    libc.host_page_size(host, ctypes.byref(page_size))
+    _LIBC = libc
+    _PAGE_SIZE = int(page_size.value) or 16384
+    return _LIBC, _PAGE_SIZE
+
+
+def get_system_vm_info():
+    libc, ps = _init_libc()
+    vm = _VMStatistics64()
+    count = ctypes.c_uint32(ctypes.sizeof(vm) // ctypes.sizeof(ctypes.c_int32))
+    host = libc.mach_host_self()
+    ret = libc.host_statistics64(host, HOST_VM_INFO64, ctypes.byref(vm), ctypes.byref(count))
+    if ret != 0:
+        return {
+            "wired_gib": 0.0,
+            "free_gib": 0.0,
+            "compressor_gib": 0.0,
+            "active_gib": 0.0,
+            "inactive_gib": 0.0,
+        }
+    return {
+        "wired_gib": vm.wire_count * ps / GIB,
+        "free_gib": vm.free_count * ps / GIB,
+        "compressor_gib": vm.compressor_page_count * ps / GIB,
+        "active_gib": vm.active_count * ps / GIB,
+        "inactive_gib": vm.inactive_count * ps / GIB,
+    }
+
+
+def get_proc_footprint(pid):
+    libc, _ = _init_libc()
+    ru = _RUsageInfoV4()
+    ret = libc.proc_pid_rusage(int(pid), RUSAGE_INFO_V4, ctypes.byref(ru))
+    if ret != 0:
+        return (0.0, 0.0, 0.0)
+    return (
+        ru.ri_phys_footprint / GIB,
+        ru.ri_resident_size / GIB,
+        ru.ri_lifetime_max_phys_footprint / GIB,
+    )
+
+
+def ensure_state_dirs():
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(LOCKS_DIR, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(STATE_DIR, 0o700)
+        os.chmod(LOCKS_DIR, 0o700)
+    except OSError:
+        pass
+
+
+def log_msg(message):
+    try:
+        ensure_state_dirs()
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > MAX_LOG_BYTES:
+            os.replace(LOG_PATH, LOG_PATH + ".1")
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = "[%s] [pid=%d] %s\n" % (ts, os.getpid(), message)
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError:
+        pass
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                cfg.update(loaded)
+        except (OSError, ValueError) as exc:
+            log_msg("WARN failed to load config %s: %s" % (CONFIG_PATH, exc))
+
+    env_jobs = os.environ.get("BLENDER_GUARD_MAX_JOBS")
+    if env_jobs:
+        try:
+            cfg["max_concurrent_background"] = max(1, int(env_jobs))
+        except ValueError:
+            pass
+
+    env_mem = os.environ.get("BLENDER_GUARD_MAX_MEM_GIB")
+    if env_mem:
+        try:
+            val = float(env_mem)
+            if val > 0:
+                cfg["max_process_footprint_gib"] = val
+        except ValueError:
+            pass
+
+    env_threads = os.environ.get("BLENDER_GUARD_THREADS")
+    if env_threads:
+        try:
+            cfg["default_background_threads"] = max(0, int(env_threads))
+        except ValueError:
+            pass
+
+    cfg["max_concurrent_background"] = max(1, int(cfg["max_concurrent_background"]))
+    cfg["default_background_threads"] = max(0, int(cfg["default_background_threads"]))
+    cfg["nice_increment"] = int(cfg["nice_increment"])
+    cfg["prelaunch_max_system_wired_gib"] = float(cfg["prelaunch_max_system_wired_gib"])
+    cfg["prelaunch_wait_timeout_sec"] = float(cfg["prelaunch_wait_timeout_sec"])
+    cfg["queue_wait_timeout_sec"] = float(cfg["queue_wait_timeout_sec"])
+    cfg["runtime_poll_interval_sec"] = max(0.2, float(cfg["runtime_poll_interval_sec"]))
+    cfg["max_process_footprint_gib"] = float(cfg["max_process_footprint_gib"])
+    cfg["emergency_system_wired_gib"] = float(cfg["emergency_system_wired_gib"])
+    cfg["emergency_min_proc_footprint_gib"] = float(cfg["emergency_min_proc_footprint_gib"])
+    return cfg
+
+
+def resolve_real_blender():
+    if os.path.isfile(REAL_BLENDER) and os.access(REAL_BLENDER, os.X_OK):
+        return REAL_BLENDER
+    if os.path.isfile(APP_BLENDER) and os.access(APP_BLENDER, os.X_OK):
+        try:
+            size = os.path.getsize(APP_BLENDER)
+        except OSError:
+            size = 0
+        if size > MIN_REAL_BINARY_BYTES:
+            log_msg(
+                "NOTICE Blender.real missing; %s looks like upstream binary (%d bytes). "
+                "Run 'blender-guard --guard-install' to restore the .app shim." % (APP_BLENDER, size)
+            )
+            return APP_BLENDER
+    sys.stderr.write("[blender-guard] ERROR: cannot locate executable Blender binary.\n")
+    sys.exit(127)
+
+
+def _format_args(args):
+    text = " ".join(args)
+    if len(text) > 300:
+        return text[:300] + "..."
+    return text
+
+
+def _has_threads_flag(blender_args):
+    for a in blender_args:
+        if a in ("-t", "--threads") or a.startswith("--threads="):
+            return True
+        if a.startswith("-t") and len(a) > 2 and a[2:].isdigit():
+            return True
+    return False
+
+
+def _slot_paths(slot_idx):
+    base = os.path.join(LOCKS_DIR, "slot_%d" % slot_idx)
+    return base + ".lock", base + ".json"
+
+
+def _write_slot_meta(meta_path, data):
+    try:
+        tmp_path = meta_path + ".tmp.%d" % os.getpid()
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp_path, meta_path)
+    except OSError:
+        pass
+
+
+def _remove_file_quiet(path):
+    try:
+        if os.path.exists(path):
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def _acquire_slot(max_jobs, queue_timeout_sec, cwd, args):
+    ensure_state_dirs()
+    start = time.monotonic()
+    logged_wait = False
+    stop_signal = [0]
+
+    def _on_wait_signal(signum, _frame):
+        stop_signal[0] = signum
+
+    prev_term = signal.signal(signal.SIGTERM, _on_wait_signal)
+    prev_int = signal.signal(signal.SIGINT, _on_wait_signal)
+    try:
+        while True:
+            for i in range(max_jobs):
+                lock_path, meta_path = _slot_paths(i)
+                fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    meta = {
+                        "slot": i,
+                        "wrapper_pid": os.getpid(),
+                        "ppid": os.getppid(),
+                        "child_pid": None,
+                        "started_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "cwd": cwd,
+                        "args": args,
+                    }
+                    _write_slot_meta(meta_path, meta)
+                    if logged_wait:
+                        waited = time.monotonic() - start
+                        log_msg("ACQUIRED slot=%d after waiting %.1fs" % (i, waited))
+                    return fd, i, meta_path, meta
+                except BlockingIOError:
+                    os.close(fd)
+                except OSError:
+                    os.close(fd)
+
+            if stop_signal[0]:
+                log_msg("CANCELLED while waiting in queue (signal=%d)" % stop_signal[0])
+                sys.exit(128 + stop_signal[0])
+
+            waited = time.monotonic() - start
+            if waited >= queue_timeout_sec:
+                msg = (
+                    "[blender-guard] ERROR: timed out waiting for free background slot "
+                    "after %.0fs (max_concurrent_background=%d).\n" % (waited, max_jobs)
+                )
+                log_msg(msg.strip())
+                sys.stderr.write(msg)
+                sys.exit(75)
+
+            if not logged_wait:
+                logged_wait = True
+                log_msg(
+                    "QUEUED waiting for slot (max=%d, ppid=%d, cwd=%s, args=%s)"
+                    % (max_jobs, os.getppid(), cwd, _format_args(args))
+                )
+            time.sleep(0.5)
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def _wait_prelaunch_wired(cfg):
+    threshold = cfg["prelaunch_max_system_wired_gib"]
+    timeout_sec = cfg["prelaunch_wait_timeout_sec"]
+    start = time.monotonic()
+    logged = False
+    stop_signal = [0]
+
+    def _on_wait_signal(signum, _frame):
+        stop_signal[0] = signum
+
+    prev_term = signal.signal(signal.SIGTERM, _on_wait_signal)
+    prev_int = signal.signal(signal.SIGINT, _on_wait_signal)
+    try:
+        while True:
+            vm = get_system_vm_info()
+            wired = vm["wired_gib"]
+            if wired < threshold:
+                if logged:
+                    log_msg(
+                        "PRELAUNCH resumed: system_wired=%.2f GiB < %.2f GiB (waited %.1fs)"
+                        % (wired, threshold, time.monotonic() - start)
+                    )
+                return vm
+            if stop_signal[0]:
+                log_msg("CANCELLED during prelaunch wired wait (signal=%d)" % stop_signal[0])
+                sys.exit(128 + stop_signal[0])
+            elapsed = time.monotonic() - start
+            if elapsed >= timeout_sec:
+                log_msg(
+                    "PRELAUNCH timeout after %.1fs: system_wired=%.2f GiB >= %.2f GiB; proceeding with watchdog"
+                    % (elapsed, wired, threshold)
+                )
+                return vm
+            if not logged:
+                logged = True
+                log_msg(
+                    "PRELAUNCH waiting: system_wired=%.2f GiB >= %.2f GiB (timeout=%.0fs)"
+                    % (wired, threshold, timeout_sec)
+                )
+            time.sleep(2.0)
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def _codesign_authority(path):
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/codesign", "-dvvv", path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+        )
+        for line in proc.stdout.splitlines():
+            if line.startswith("Authority=Developer ID") or line.startswith("Signature="):
+                return line.strip()
+        return proc.stdout.splitlines()[0].strip() if proc.stdout.strip() else "unknown"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "error: %s" % exc
+
+
+def cmd_status():
+    cfg = load_config()
+    vm = get_system_vm_info()
+    print("blender-guard status")
+    print("  config: %s (enabled=%s)" % (CONFIG_PATH, cfg["enabled"]))
+    print(
+        "  limits: max_jobs=%d, default_threads=%d, nice=+%d"
+        % (cfg["max_concurrent_background"], cfg["default_background_threads"], cfg["nice_increment"])
+    )
+    print(
+        "  memory thresholds: prelaunch_wired<%.2f GiB (wait %.0fs), "
+        "max_proc_footprint=%.2f GiB, emergency_wired=%.2f GiB (min_proc=%.2f GiB)"
+        % (
+            cfg["prelaunch_max_system_wired_gib"],
+            cfg["prelaunch_wait_timeout_sec"],
+            cfg["max_process_footprint_gib"],
+            cfg["emergency_system_wired_gib"],
+            cfg["emergency_min_proc_footprint_gib"],
+        )
+    )
+    real_exists = os.path.isfile(REAL_BLENDER) and os.access(REAL_BLENDER, os.X_OK)
+    app_size = os.path.getsize(APP_BLENDER) if os.path.exists(APP_BLENDER) else 0
+    real_size = os.path.getsize(REAL_BLENDER) if real_exists else 0
+    print(
+        "  app shim: %s (%d bytes) | Blender.real: %s (%d bytes)"
+        % (
+            "installed" if (real_exists and app_size < MIN_REAL_BINARY_BYTES) else "not-installed",
+            app_size,
+            "present" if real_exists else "missing",
+            real_size,
+        )
+    )
+    if real_exists:
+        print("  Blender.real signature: %s" % _codesign_authority(REAL_BLENDER))
+    print(
+        "  system memory: wired=%.2f GiB, compressor=%.2f GiB, active=%.2f GiB, inactive=%.2f GiB, free=%.2f GiB"
+        % (vm["wired_gib"], vm["compressor_gib"], vm["active_gib"], vm["inactive_gib"], vm["free_gib"])
+    )
+    ensure_state_dirs()
+    max_jobs = cfg["max_concurrent_background"]
+    print("  slots (%d):" % max_jobs)
+    for i in range(max_jobs):
+        lock_path, meta_path = _slot_paths(i)
+        busy = False
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except BlockingIOError:
+            busy = True
+        finally:
+            os.close(fd)
+        if not busy:
+            print("    slot_%d: FREE" % i)
+            continue
+        meta = {}
+        try:
+            with open(meta_path, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except (OSError, ValueError):
+            pass
+        child_pid = meta.get("child_pid")
+        fp_text = "n/a"
+        if child_pid:
+            fp, rss, peak = get_proc_footprint(child_pid)
+            fp_text = "footprint=%.2f GiB (rss=%.2f, peak=%.2f)" % (fp, rss, peak)
+        print(
+            "    slot_%d: BUSY | wrapper=%s child=%s started=%s %s | cwd=%s | args=%s"
+            % (
+                i,
+                meta.get("wrapper_pid"),
+                child_pid,
+                meta.get("started_at"),
+                fp_text,
+                meta.get("cwd"),
+                _format_args(meta.get("args") or []),
+            )
+        )
+
+
+def cmd_log():
+    if not os.path.exists(LOG_PATH):
+        print("No log file at %s" % LOG_PATH)
+        return
+    with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as fh:
+        lines = fh.readlines()
+    for line in lines[-40:]:
+        sys.stdout.write(line)
+
+
+def _write_local_wrapper(target):
+    os.makedirs(os.path.dirname(LOCAL_BLENDER_WRAPPER), exist_ok=True)
+    content = '#!/bin/sh\nexec "%s" "$@"\n' % target
+    tmp_path = LOCAL_BLENDER_WRAPPER + ".tmp.%d" % os.getpid()
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.chmod(tmp_path, 0o755)
+    os.replace(tmp_path, LOCAL_BLENDER_WRAPPER)
+
+
+def cmd_install():
+    if not os.path.exists(SHIM_SRC_PATH):
+        sys.stderr.write("[blender-guard] ERROR: shim source missing at %s\n" % SHIM_SRC_PATH)
+        sys.exit(1)
+    if not os.path.isdir(APP_MACOS_DIR):
+        sys.stderr.write("[blender-guard] ERROR: %s does not exist.\n" % APP_MACOS_DIR)
+        sys.exit(1)
+
+    subprocess.run(
+        ["/usr/bin/xattr", "-dr", "com.apple.quarantine", APP_BUNDLE],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    if not os.path.exists(REAL_BLENDER):
+        if not os.path.isfile(APP_BLENDER):
+            sys.stderr.write("[blender-guard] ERROR: %s missing.\n" % APP_BLENDER)
+            sys.exit(1)
+        size = os.path.getsize(APP_BLENDER)
+        if size <= MIN_REAL_BINARY_BYTES:
+            sys.stderr.write(
+                "[blender-guard] ERROR: refusing to move %s (%d bytes) to Blender.real.\n"
+                % (APP_BLENDER, size)
+            )
+            sys.exit(1)
+        os.replace(APP_BLENDER, REAL_BLENDER)
+        print("Moved upstream binary to %s (%d bytes)" % (REAL_BLENDER, size))
+    else:
+        print("Keeping existing %s (%d bytes)" % (REAL_BLENDER, os.path.getsize(REAL_BLENDER)))
+
+    fd, tmp_bin = tempfile.mkstemp(prefix=".Blender.shim.", dir=APP_MACOS_DIR)
+    os.close(fd)
+    try:
+        subprocess.run(
+            ["/usr/bin/clang", "-O2", "-arch", "arm64", SHIM_SRC_PATH, "-o", tmp_bin],
+            check=True,
+        )
+        os.chmod(tmp_bin, 0o755)
+        subprocess.run(
+            ["/usr/bin/codesign", "-f", "-s", "-", tmp_bin],
+            check=True,
+        )
+        os.replace(tmp_bin, APP_BLENDER)
+    except Exception:
+        _remove_file_quiet(tmp_bin)
+        raise
+
+    _write_local_wrapper(GUARD_BIN_PATH)
+    print("Installed shim at %s and wrapper at %s" % (APP_BLENDER, LOCAL_BLENDER_WRAPPER))
+
+
+def cmd_uninstall():
+    if os.path.isfile(REAL_BLENDER):
+        os.replace(REAL_BLENDER, APP_BLENDER)
+        print("Restored %s from %s" % (APP_BLENDER, REAL_BLENDER))
+    else:
+        print("No %s found; leaving %s untouched" % (REAL_BLENDER, APP_BLENDER))
+    _write_local_wrapper(APP_BLENDER)
+    print("Restored %s to exec %s" % (LOCAL_BLENDER_WRAPPER, APP_BLENDER))
+
+
+def run_guarded(args):
+    real_bin = resolve_real_blender()
+    cfg = load_config()
+
+    if os.environ.get("BLENDER_GUARD_BYPASS") == "1" or not cfg["enabled"]:
+        os.execv(real_bin, [real_bin] + args)
+
+    sep_idx = args.index("--") if "--" in args else len(args)
+    blender_args = args[:sep_idx]
+
+    readonly_flags = {"-v", "--version", "-h", "--help"}
+    active_flags = {
+        "-P",
+        "--python",
+        "--python-expr",
+        "--python-text",
+        "-f",
+        "--render-frame",
+        "-a",
+        "--render-anim",
+    }
+    if any(a in readonly_flags for a in blender_args) and not any(a in active_flags for a in blender_args):
+        os.execv(real_bin, [real_bin] + args)
+
+    if "-b" not in blender_args and "--background" not in blender_args:
+        log_msg("GUI launch passthrough (ppid=%d, args=%s)" % (os.getppid(), _format_args(args)))
+        os.execv(real_bin, [real_bin] + args)
+
+    cwd = os.getcwd()
+    lock_fd, slot_idx, meta_path, meta = _acquire_slot(
+        cfg["max_concurrent_background"], cfg["queue_wait_timeout_sec"], cwd, args
+    )
+    proc = None
+    received_signal = [0]
+    started_mono = time.monotonic()
+    observed_peak_fp = 0.0
+
+    def _forward_signal(signum, _frame):
+        received_signal[0] = signum
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+    def _apply_nice():
+        inc = cfg["nice_increment"]
+        if inc > 0:
+            try:
+                os.nice(inc)
+            except OSError:
+                pass
+
+    try:
+        pre_vm = _wait_prelaunch_wired(cfg)
+
+        cmd = [real_bin]
+        injected_threads = False
+        if cfg["default_background_threads"] > 0 and not _has_threads_flag(blender_args):
+            cmd.extend(["-t", str(cfg["default_background_threads"])])
+            injected_threads = True
+        cmd.extend(args)
+
+        prev_term = signal.signal(signal.SIGTERM, _forward_signal)
+        prev_int = signal.signal(signal.SIGINT, _forward_signal)
+        prev_hup = signal.signal(signal.SIGHUP, _forward_signal)
+        try:
+            proc = subprocess.Popen(cmd, preexec_fn=_apply_nice)
+            meta["child_pid"] = proc.pid
+            meta["injected_threads"] = cfg["default_background_threads"] if injected_threads else None
+            _write_slot_meta(meta_path, meta)
+            log_msg(
+                "START slot=%d child=%d ppid=%d wired=%.2fGiB threads=%s max_mem=%.2fGiB cwd=%s args=%s"
+                % (
+                    slot_idx,
+                    proc.pid,
+                    os.getppid(),
+                    pre_vm["wired_gib"],
+                    cfg["default_background_threads"] if injected_threads else "explicit",
+                    cfg["max_process_footprint_gib"],
+                    cwd,
+                    _format_args(args),
+                )
+            )
+
+            poll_interval = cfg["runtime_poll_interval_sec"]
+            max_proc_gib = cfg["max_process_footprint_gib"]
+            emerg_wired_gib = cfg["emergency_system_wired_gib"]
+            emerg_min_proc_gib = cfg["emergency_min_proc_footprint_gib"]
+
+            while True:
+                try:
+                    ret = proc.wait(timeout=poll_interval)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+
+                fp_gib, rss_gib, peak_gib = get_proc_footprint(proc.pid)
+                if fp_gib > observed_peak_fp:
+                    observed_peak_fp = fp_gib
+                if peak_gib > observed_peak_fp:
+                    observed_peak_fp = peak_gib
+                vm = get_system_vm_info()
+                wired_gib = vm["wired_gib"]
+
+                kill_reason = None
+                if fp_gib > max_proc_gib:
+                    kill_reason = "proc_footprint %.2f GiB > limit %.2f GiB" % (fp_gib, max_proc_gib)
+                elif wired_gib > emerg_wired_gib and fp_gib >= emerg_min_proc_gib:
+                    kill_reason = (
+                        "system_wired %.2f GiB > emergency %.2f GiB (proc_footprint=%.2f GiB)"
+                        % (wired_gib, emerg_wired_gib, fp_gib)
+                    )
+
+                if kill_reason:
+                    msg = (
+                        "[blender-guard] KILLED background Blender (pid=%d) to prevent macOS kernel panic: "
+                        "%s (rss=%.2f GiB, system_wired=%.2f GiB)\n"
+                        % (proc.pid, kill_reason, rss_gib, wired_gib)
+                    )
+                    log_msg("KILL slot=%d %s" % (slot_idx, msg.strip()))
+                    sys.stderr.write(msg)
+                    sys.stderr.flush()
+                    try:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5.0)
+                    except OSError:
+                        pass
+                    sys.exit(137)
+
+            _, _, final_peak = get_proc_footprint(proc.pid)
+            if final_peak > observed_peak_fp:
+                observed_peak_fp = final_peak
+            elapsed = time.monotonic() - started_mono
+            log_msg(
+                "END slot=%d child=%d rc=%d elapsed=%.2fs peak_footprint=%.2fGiB"
+                % (slot_idx, proc.pid, ret, elapsed, observed_peak_fp)
+            )
+            if received_signal[0] and ret == 0:
+                sys.exit(128 + received_signal[0])
+            if ret < 0:
+                sys.exit(128 + (-ret))
+            sys.exit(ret)
+        finally:
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGHUP, prev_hup)
+    finally:
+        _remove_file_quiet(meta_path)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) >= 1:
+        cmd = args[0]
+        if cmd == "--guard-status":
+            cmd_status()
+            return
+        if cmd == "--guard-log":
+            cmd_log()
+            return
+        if cmd == "--guard-install":
+            cmd_install()
+            return
+        if cmd == "--guard-uninstall":
+            cmd_uninstall()
+            return
+    run_guarded(args)
+
+
+if __name__ == "__main__":
+    main()

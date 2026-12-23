@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "max_concurrent_background": 1,
+  "default_background_threads": 8,
+  "nice_increment": 5,
+  "prelaunch_max_system_wired_gib": 11.5,
+  "prelaunch_wait_timeout_sec": 120,
+  "queue_wait_timeout_sec": 3600,
+  "runtime_poll_interval_sec": 1.5,
+  "max_process_footprint_gib": 11.5,
+  "emergency_system_wired_gib": 13.6,
+  "emergency_min_proc_footprint_gib": 2.5
+}
