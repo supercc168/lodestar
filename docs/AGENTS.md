@@ -18,7 +18,7 @@ README 保留项目哲学、项目介绍、最短快速开始、常用指令表�
 | `claude-agent-backend.md` | Claude Agent SDK 后端 memo：目标、已确认事实、`AgentProcess` 接口与 `CodexProcess`/`ClaudeAgentProcess` 双后端设计、Claude model profile（GLM / Grok）、SDK 事件到 Session 事件的映射、与 Codex 行为的逐项 parity audit、差异说明和本机 smoke 验证结果。修改 `src/agent-process.ts`、`src/claude-agent-process.ts`、`src/claude-models.ts` 或 `src/glm-usage.ts` 时先读它。 |
 | `picoclaw-launchd-daemon.md` | PicoClaw 在 macOS 上用 LaunchAgent 守护的经验：进程职责、plist 关键字段、安装/重装步骤、运维速查与排障清单。 |
 | `picoclaw-long-job-notify.md` | PicoClaw 后台长任务「跑完不通知」的根因与修法 memo：`exec background=true` 无完成回调、gateway 无消息注入端点、自带 message/cron/spawn/heartbeat 四条主动通道各自的代价、脚本自推 + 留档 + 定时器补播的链路，以及哪些 picoclaw 操作会覆盖自制文件。配套 `examples/picoclaw-job-notify/`。 |
-| `macos-blender-memory-guard.md` | Apple Silicon macOS 宿主机（尤其 16 GiB 统一内存）并发运行后台 `Blender -b` 导致 Wired 锁定物理内存耗尽、触发 `watchdogd` 90s Kernel Panic 重启的根因与 `blender-guard` 透明守护经验（原生薄跳板保官方签名与 Entitlements、`fcntl.flock` 串行排队、`host_statistics64`/`proc_pid_rusage` 水位门控与熔断）。配套 `examples/macos-blender-guard/`。 |
+| `macos-blender-memory-guard.md` | Apple Silicon macOS 宿主机（尤其 16 GiB 统一内存）并发运行后台 `Blender -b` 导致 Wired 锁定物理内存耗尽、触发 `watchdogd` 90s Kernel Panic 重启的根因与 `blender-guard` 透明守护经验（整包无损隔离 + 合规薄壳转发保官方签名与 Entitlements、`fcntl.flock` 串行排队、`host_statistics64`/`proc_pid_rusage` 水位门控与熔断）。配套 `examples/macos-blender-guard/`。 |
 
 ## Subdirectories
 | Directory | Purpose |

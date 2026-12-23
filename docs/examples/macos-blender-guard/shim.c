@@ -5,7 +5,7 @@
 #include <unistd.h>
 
 int main(int argc, char *argv[]) {
-    const char *real_bin = "/Applications/Blender.app/Contents/MacOS/Blender.real";
+    (void)argc;
     const char *home = getenv("HOME");
     if (!home || !home[0]) {
         struct passwd *pw = getpwuid(getuid());
@@ -17,8 +17,17 @@ int main(int argc, char *argv[]) {
         if (n > 0 && (size_t)n < sizeof(guard) && access(guard, X_OK) == 0) {
             execv(guard, argv);
         }
+        char upstream[PATH_MAX];
+        n = snprintf(
+            upstream,
+            sizeof(upstream),
+            "%s/.local/share/blender-guard/Blender.app/Contents/MacOS/Blender",
+            home
+        );
+        if (n > 0 && (size_t)n < sizeof(upstream) && access(upstream, X_OK) == 0) {
+            execv(upstream, argv);
+        }
     }
-    execv(real_bin, argv);
     perror("blender-shim execv failed");
     return 127;
 }

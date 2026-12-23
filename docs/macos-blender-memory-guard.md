@@ -27,6 +27,7 @@ Boot faults: wdog,reset_in_1
 | 只改 `~/.local/bin/blender` 封装脚本 | 许多渲染与烘焙脚本直接硬编码 `/Applications/Blender.app/Contents/MacOS/Blender`，会完全绕过 `PATH` |
 | 放钩子到 Blender 用户 `scripts/startup/` | 后台批处理普遍携带 `--factory-startup`，会直接跳过用户启动脚本；且进进程后再排队仍会先加载二进制与动态库 |
 | 对 `Blender.app` 执行 `codesign --deep -f -s -` 重签 | 会抹掉官方二进制的 Developer ID 签名以及 `com.apple.security.cs.allow-jit` / `allow-unsigned-executable-memory` 等 Entitlements，可能破坏 Cycles JIT 或导致 LaunchServices 拒绝启动 |
+| 在 `Blender.app` 内将主程序原地改名为 `Blender.real` | 官方 Hardened Runtime + Developer ID 二进制内嵌的 `CodeDirectory` 绑定了 `Info.plist`（`CFBundleExecutable = Blender`）；`rename` 初期仅因命中内核 `vnode` 已缓存的 `cs_blob` 看似能跑，一旦 `vnode` 被回收或机器重启，`amfid` 冷启动重验会因文件名不匹配 `CFBundleExecutable` 报 `OSStatus -67030`（`invalid Info.plist`）并直接 `SIGKILL`（`137`），同时外层 Bundle 校验报 `OSStatus -67056` |
 | 并发超限时直接报错退出 | 会让使用线程池的批处理脚本（例如默认 `-j 2` 的出图工具）直接失败，而非平滑完成 |
 | 只看 RSS 或依赖系统 Swap | Metal/ANE 显存缓冲是 Wired 不可换页内存，Swap 救不了；且应以内核 `ri_phys_footprint` 衡量真实物理压力 |
 
@@ -36,17 +37,20 @@ Boot faults: wdog,reset_in_1
 任意调用方（PATH blender / 硬编码 /Applications/Blender.app/Contents/MacOS/Blender / open -a Blender）
    │
    ▼
-/Applications/Blender.app/Contents/MacOS/Blender   (原生 arm64 C 薄跳板，单文件 ad-hoc 签名)
-   │  execv("$HOME/.local/bin/blender-guard", argv)
-   ▼
+/Applications/Blender.app   (合规薄壳转发包：CFBundleIdentifier = local.blender-guard.shim，整包 ad-hoc 封签)
+   └─ Contents/MacOS/Blender   (原生 arm64 C 薄跳板)
+         │  execv("$HOME/.local/bin/blender-guard", argv)
+         ▼
 ~/.local/bin/blender-guard   (macOS 自带 /usr/bin/python3，零第三方依赖)
-   ├─ --version / --help（无渲染/脚本参数）──▶ 直通 Blender.real（零排队）
-   ├─ GUI 启动（不含 -b / --background）────▶ 记录日志后直通 Blender.real
+   ├─ --version / --help（无渲染/脚本参数）──▶ 直通隔离官方包（零排队）
+   ├─ GUI 启动（不含 -b / --background）────▶ 记录日志后直通隔离官方包
    └─ 后台批处理（-b / --background）
         ├─ 1. fcntl.flock 槽位锁排队（默认 max_concurrent_background = 1）
         ├─ 2. host_statistics64 启动前 Wired 水位门控（等待回落或超时放行）
         ├─ 3. 未显式传 -t / --threads 时注入 -t 8，并施加 nice +5
-        └─ 4. 启动 Blender.real（保留官方签名与全部 Entitlements），每 1.5s 巡检熔断
+        └─ 4. 启动 ~/.local/share/blender-guard/Blender.app/Contents/MacOS/Blender
+              （整包一字节不动，保留官方 Developer ID、Notarization 与全部 Entitlements）
+              每 1.5s 巡检熔断：
                 ├─ ri_phys_footprint > max_process_footprint_gib  ──▶ SIGTERM/SIGKILL (rc=137)
                 └─ system_wired > emergency_system_wired_gib
                    且 ri_phys_footprint >= emergency_min_proc_footprint_gib ──▶ SIGTERM/SIGKILL (rc=137)
@@ -54,12 +58,13 @@ Boot faults: wdog,reset_in_1
 
 ### 关键实现细节
 
-1. **保留官方二进制与签名完好**：
-   - 将原官方二进制移至同目录 `Blender.real`，**不改一字节、不重签**，从而完整保留 `@executable_path` 动态库解析、Developer ID 签名和 JIT Entitlements。
-   - 仅对新建的原生 arm64 C 薄跳板 `Contents/MacOS/Blender` 做单文件 ad-hoc 签名（**严禁 `--deep`**），并移除外层 `com.apple.quarantine`；实测兼容 CLI 与 `open -W -g -n -a /Applications/Blender.app`。
-   - 若未来某版本下 LaunchServices 因外层 `Contents/_CodeSignature` 与跳板不匹配而拒绝 `open -a`，可将外层 `Contents/_CodeSignature` 备份移开（不影响嵌入在 `Blender.real` Mach-O 内部的官方签名）。
+1. **整包无损隔离 + 合规薄壳转发（彻底保留官方签名）**：
+   - 将原版官方 `Blender.app` **整包一字节不动**移至 `~/.local/share/blender-guard/Blender.app`（`Contents/MacOS/Blender` 保持原名、`Info.plist` 与 `_CodeSignature/CodeResources` 完好匹配），因此冷启动、内核 `vnode` 回收或系统重启后均永久保持 `OSStatus 0`、Notarized Developer ID 与全部 JIT Entitlements。
+   - 若从旧版原地改名布局迁移，`--guard-install` 会通过字节复制将主程序还原为新 APFS inode（清除旧 `vnode` 缓存状态），再完成整包隔离迁移。
+   - 在 `/Applications/Blender.app` 构建自洽的最小转发 `.app` Bundle：独立 `CFBundleIdentifier`（`local.blender-guard.shim`）、同步版本号与图标资源、编译原生 `arm64` C 薄跳板至 `Contents/MacOS/Blender`，并在 `.app` 临时目录内对**整个转发包**执行 `codesign -f -s -` 封签及 `codesign --verify --deep --strict` 校验（严禁对官方包 `--deep` 重签）。
+   - 薄跳板在 `~/.local/bin/blender-guard` 缺失或不可执行时回退直通 `~/.local/share/blender-guard/Blender.app/Contents/MacOS/Blender`。
 2. **防升级覆盖递归**：
-   - `Blender.app` 升级时会把跳板覆盖回官方大体积二进制（>100 MB）。`blender-guard` 启动时若发现 `Blender.real` 缺失且 `Contents/MacOS/Blender` 大于 10 MB，会直接透传该二进制并写日志提示重跑 `blender-guard --guard-install`，不会递归调用自己。
+   - 用户直接用新版官方 `Blender.app` 覆盖 `/Applications/Blender.app` 后，`blender-guard` 启动时若发现 `/Applications/Blender.app/Contents/MacOS/Blender` 大于 10 MB，会直接透传该新版二进制并写日志提示重跑 `blender-guard --guard-install`，不会递归调用自己；重跑 `--guard-install` 会先验签新版官方包，再原子切换隔离目录并重建转发壳。
 3. **无死锁并发排队与零输出污染**：
    - 槽位锁采用 `fcntl.flock` 锁定 `~/.cache/blender-guard/locks/slot_N.lock`（不 unlink 锁文件以保证 inode 稳定）。进程正常结束、崩溃或被 `SIGKILL` 后由内核自动释放锁，不会留下僵尸锁。
    - 所有排队、启动、结束日志仅写入 `~/.cache/blender-guard/guard.log`（超过 5 MB 自动轮转），正常运行时**绝不向 `stdout` / `stderr` 打印任何额外字符**，避免破坏上游脚本的日志解析；仅在触发内存熔断或排队超时时向 `stderr` 输出诊断信息。
@@ -93,7 +98,10 @@ Boot faults: wdog,reset_in_1
 
 完整安装与验证命令见 [`examples/macos-blender-guard/README.md`](examples/macos-blender-guard/README.md)，核心核验项包括：
 
-1. **签名与 LaunchServices**：`codesign -dvvv /Applications/Blender.app/Contents/MacOS/Blender.real` 仍保留官方 Developer ID；`open -W -g -n -a /Applications/Blender.app --args -b --version` 退出码为 `0`。
+1. **双包签名与 LaunchServices**：
+   - `codesign --verify --deep --strict ~/.local/share/blender-guard/Blender.app` 与 `spctl -a -vv ~/.local/share/blender-guard/Blender.app` 通过（保留官方 Notarized Developer ID）。
+   - `codesign --verify --deep --strict /Applications/Blender.app` 通过（转发壳 Bundle 封签自洽）。
+   - 直接运行隔离官方二进制、`/Applications/Blender.app/Contents/MacOS/Blender`、`~/.local/bin/blender` 及 `open -W -g -n -a /Applications/Blender.app --args -b --version` 均返回 `0`。
 2. **线程限制**：不传 `-t` 时 `bpy.context.scene.render.threads_mode == 'FIXED'` 且值为 `default_background_threads`；显式传 `-t 4` 时不被覆盖。
-3. **串行排队**：同时拉起 3 个 `1.8s` 的后台任务，全部 `rc=0`、无额外 stderr 输出，且 `[start, end]` 时间区间互不重叠。
-4. **熔断演练**：设置 `BLENDER_GUARD_MAX_MEM_GIB=0.05` 并分配 200 MiB，进程应在约 1.5~3s 内被主动终止，返回码 `137`，无残留 `Blender.real` 进程。
+3. **串行排队**：同时拉起 3 个 `1.5s` 的后台任务，全部 `rc=0`、无额外 stderr 输出，且 `[start, end]` 时间区间互不重叠。
+4. **熔断演练**：设置 `BLENDER_GUARD_MAX_MEM_GIB=0.05` 并分配 200 MiB，进程应在约 1.5~3s 内被主动终止，返回码 `137`，无残留官方 Blender 进程。

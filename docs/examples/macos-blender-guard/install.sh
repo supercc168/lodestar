@@ -5,8 +5,10 @@ SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOCAL_BIN="$HOME/.local/bin"
 CONFIG_DIR="$HOME/.config/blender-guard"
 GUARD_BIN="$LOCAL_BIN/blender-guard"
-APP_BLENDER="/Applications/Blender.app/Contents/MacOS/Blender"
-REAL_BLENDER="/Applications/Blender.app/Contents/MacOS/Blender.real"
+APP_BUNDLE="/Applications/Blender.app"
+APP_BLENDER="$APP_BUNDLE/Contents/MacOS/Blender"
+UPSTREAM_BUNDLE="$HOME/.local/share/blender-guard/Blender.app"
+REAL_BLENDER="$UPSTREAM_BUNDLE/Contents/MacOS/Blender"
 
 usage() {
   echo "Usage: $0 [--check | --uninstall]"
@@ -22,8 +24,11 @@ check_install() {
     echo "ERROR: $REAL_BLENDER is missing." >&2
     exit 1
   fi
-  echo "=== Blender.real signature ==="
+  echo "=== Upstream bundle verification ==="
+  /usr/bin/codesign --verify --strict "$UPSTREAM_BUNDLE"
   /usr/bin/codesign -dvvv "$REAL_BLENDER" 2>&1 | grep -E "Authority=Developer ID|TeamIdentifier"
+  echo "=== Wrapper bundle verification ==="
+  /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"
   echo "=== Shim version passthrough ==="
   "$APP_BLENDER" -b --version | head -n 2
 }

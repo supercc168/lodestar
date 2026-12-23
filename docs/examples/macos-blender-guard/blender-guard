@@ -6,7 +6,9 @@ import datetime
 import fcntl
 import json
 import os
+import plistlib
 import pwd
+import shutil
 import signal
 import subprocess
 import sys
@@ -26,9 +28,19 @@ def _resolve_home():
 
 HOME_DIR = _resolve_home()
 APP_BUNDLE = "/Applications/Blender.app"
+APP_CONTENTS_DIR = "/Applications/Blender.app/Contents"
 APP_MACOS_DIR = "/Applications/Blender.app/Contents/MacOS"
 APP_BLENDER = os.path.join(APP_MACOS_DIR, "Blender")
-REAL_BLENDER = os.path.join(APP_MACOS_DIR, "Blender.real")
+LEGACY_INPLACE_REAL = os.path.join(APP_MACOS_DIR, "Blender.real")
+UPSTREAM_DIR = os.path.join(HOME_DIR, ".local", "share", "blender-guard")
+UPSTREAM_BUNDLE = os.path.join(UPSTREAM_DIR, "Blender.app")
+UPSTREAM_BLENDER = os.path.join(UPSTREAM_BUNDLE, "Contents", "MacOS", "Blender")
+WRAPPER_BUNDLE_ID = "local.blender-guard.shim"
+ICON_FILES = (
+    "blender_icon_legacy.icns",
+    "Assets.car",
+    "Blender_Legacy_Document_Icon.icns",
+)
 CONFIG_DIR = os.path.join(HOME_DIR, ".config", "blender-guard")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 SHIM_SRC_PATH = os.path.join(CONFIG_DIR, "shim.c")
@@ -265,20 +277,63 @@ def load_config():
     return cfg
 
 
+def _read_bundle_plist(bundle_path):
+    plist_path = os.path.join(bundle_path, "Contents", "Info.plist")
+    try:
+        with open(plist_path, "rb") as fh:
+            data = plistlib.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return {}
+
+
+def _is_wrapper_bundle(bundle_path):
+    if _read_bundle_plist(bundle_path).get("CFBundleIdentifier") == WRAPPER_BUNDLE_ID:
+        return True
+    bin_path = os.path.join(bundle_path, "Contents", "MacOS", "Blender")
+    legacy_path = os.path.join(bundle_path, "Contents", "MacOS", "Blender.real")
+    if os.path.exists(legacy_path):
+        return False
+    if os.path.isfile(bin_path):
+        try:
+            return os.path.getsize(bin_path) < MIN_REAL_BINARY_BYTES
+        except OSError:
+            return False
+    return False
+
+
+def _codesign_verify_bundle(bundle_path):
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--strict", bundle_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=30,
+        )
+        return (proc.returncode == 0, proc.stdout.strip())
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (False, str(exc))
+
+
 def resolve_real_blender():
-    if os.path.isfile(REAL_BLENDER) and os.access(REAL_BLENDER, os.X_OK):
-        return REAL_BLENDER
-    if os.path.isfile(APP_BLENDER) and os.access(APP_BLENDER, os.X_OK):
+    if (
+        os.path.isfile(APP_BLENDER)
+        and os.access(APP_BLENDER, os.X_OK)
+        and not os.path.exists(LEGACY_INPLACE_REAL)
+    ):
         try:
             size = os.path.getsize(APP_BLENDER)
         except OSError:
             size = 0
         if size > MIN_REAL_BINARY_BYTES:
             log_msg(
-                "NOTICE Blender.real missing; %s looks like upstream binary (%d bytes). "
-                "Run 'blender-guard --guard-install' to restore the .app shim." % (APP_BLENDER, size)
+                "NOTICE %s looks like upstream binary (%d bytes); bypassing isolated copy. "
+                "Run 'blender-guard --guard-install' to isolate the updated bundle." % (APP_BLENDER, size)
             )
             return APP_BLENDER
+    if os.path.isfile(UPSTREAM_BLENDER) and os.access(UPSTREAM_BLENDER, os.X_OK):
+        return UPSTREAM_BLENDER
     sys.stderr.write("[blender-guard] ERROR: cannot locate executable Blender binary.\n")
     sys.exit(127)
 
@@ -467,20 +522,29 @@ def cmd_status():
             cfg["emergency_min_proc_footprint_gib"],
         )
     )
-    real_exists = os.path.isfile(REAL_BLENDER) and os.access(REAL_BLENDER, os.X_OK)
-    app_size = os.path.getsize(APP_BLENDER) if os.path.exists(APP_BLENDER) else 0
-    real_size = os.path.getsize(REAL_BLENDER) if real_exists else 0
+    app_size = os.path.getsize(APP_BLENDER) if os.path.isfile(APP_BLENDER) else 0
+    wrapper_installed = os.path.isdir(APP_BUNDLE) and _is_wrapper_bundle(APP_BUNDLE)
+    wrapper_ok, wrapper_err = _codesign_verify_bundle(APP_BUNDLE) if os.path.isdir(APP_BUNDLE) else (False, "missing")
     print(
-        "  app shim: %s (%d bytes) | Blender.real: %s (%d bytes)"
+        "  wrapper bundle: %s (%s, %d bytes, codesign=%s)"
         % (
-            "installed" if (real_exists and app_size < MIN_REAL_BINARY_BYTES) else "not-installed",
+            APP_BUNDLE,
+            "installed" if wrapper_installed else "not-installed",
             app_size,
-            "present" if real_exists else "missing",
-            real_size,
+            "OK" if wrapper_ok else ("FAIL: " + wrapper_err),
         )
     )
-    if real_exists:
-        print("  Blender.real signature: %s" % _codesign_authority(REAL_BLENDER))
+    upstream_exists = os.path.isfile(UPSTREAM_BLENDER) and os.access(UPSTREAM_BLENDER, os.X_OK)
+    upstream_size = os.path.getsize(UPSTREAM_BLENDER) if upstream_exists else 0
+    if upstream_exists:
+        up_ok, up_err = _codesign_verify_bundle(UPSTREAM_BUNDLE)
+        print(
+            "  upstream bundle: %s (%d bytes, codesign=%s)"
+            % (UPSTREAM_BUNDLE, upstream_size, "OK" if up_ok else ("FAIL: " + up_err))
+        )
+        print("  upstream signature: %s" % _codesign_authority(UPSTREAM_BLENDER))
+    else:
+        print("  upstream bundle: %s (missing)" % UPSTREAM_BUNDLE)
     print(
         "  system memory: wired=%.2f GiB, compressor=%.2f GiB, active=%.2f GiB, inactive=%.2f GiB, free=%.2f GiB"
         % (vm["wired_gib"], vm["compressor_gib"], vm["active_gib"], vm["inactive_gib"], vm["free_gib"])
@@ -547,63 +611,191 @@ def _write_local_wrapper(target):
     os.replace(tmp_path, LOCAL_BLENDER_WRAPPER)
 
 
+def _build_wrapper_plist(upstream_plist):
+    info = {
+        "CFBundleExecutable": "Blender",
+        "CFBundleName": "Blender",
+        "CFBundleDisplayName": "Blender",
+        "CFBundleIdentifier": WRAPPER_BUNDLE_ID,
+        "CFBundlePackageType": "APPL",
+        "CFBundleSignature": "????",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "NSHighResolutionCapable": True,
+        "NSPrincipalClass": "NSApplication",
+    }
+    for key in (
+        "CFBundleShortVersionString",
+        "CFBundleVersion",
+        "CFBundleGetInfoString",
+        "LSMinimumSystemVersion",
+    ):
+        val = upstream_plist.get(key)
+        if isinstance(val, str) and val:
+            info[key] = val
+    return info
+
+
 def cmd_install():
     if not os.path.exists(SHIM_SRC_PATH):
         sys.stderr.write("[blender-guard] ERROR: shim source missing at %s\n" % SHIM_SRC_PATH)
         sys.exit(1)
-    if not os.path.isdir(APP_MACOS_DIR):
-        sys.stderr.write("[blender-guard] ERROR: %s does not exist.\n" % APP_MACOS_DIR)
-        sys.exit(1)
 
-    subprocess.run(
-        ["/usr/bin/xattr", "-dr", "com.apple.quarantine", APP_BUNDLE],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-    if not os.path.exists(REAL_BLENDER):
-        if not os.path.isfile(APP_BLENDER):
-            sys.stderr.write("[blender-guard] ERROR: %s missing.\n" % APP_BLENDER)
-            sys.exit(1)
-        size = os.path.getsize(APP_BLENDER)
-        if size <= MIN_REAL_BINARY_BYTES:
+    # 1. Migrate legacy v1 in-place rename (Contents/MacOS/Blender.real -> Blender)
+    #    by copying bytes so APFS assigns a fresh inode (clears stale vnode cs_blob).
+    if os.path.isfile(LEGACY_INPLACE_REAL):
+        legacy_size = os.path.getsize(LEGACY_INPLACE_REAL)
+        if legacy_size <= MIN_REAL_BINARY_BYTES:
             sys.stderr.write(
-                "[blender-guard] ERROR: refusing to move %s (%d bytes) to Blender.real.\n"
-                % (APP_BLENDER, size)
+                "[blender-guard] ERROR: refusing to restore suspicious %s (%d bytes).\n"
+                % (LEGACY_INPLACE_REAL, legacy_size)
             )
             sys.exit(1)
-        os.replace(APP_BLENDER, REAL_BLENDER)
-        print("Moved upstream binary to %s (%d bytes)" % (REAL_BLENDER, size))
-    else:
-        print("Keeping existing %s (%d bytes)" % (REAL_BLENDER, os.path.getsize(REAL_BLENDER)))
+        fd, tmp_real = tempfile.mkstemp(prefix=".Blender.restore.", dir=APP_MACOS_DIR)
+        os.close(fd)
+        try:
+            shutil.copyfile(LEGACY_INPLACE_REAL, tmp_real)
+            os.chmod(tmp_real, 0o755)
+            os.replace(tmp_real, APP_BLENDER)
+            os.unlink(LEGACY_INPLACE_REAL)
+            print("Restored legacy %s -> %s with fresh inode (%d bytes)" % (LEGACY_INPLACE_REAL, APP_BLENDER, legacy_size))
+        except Exception:
+            _remove_file_quiet(tmp_real)
+            raise
 
-    fd, tmp_bin = tempfile.mkstemp(prefix=".Blender.shim.", dir=APP_MACOS_DIR)
-    os.close(fd)
+    # 2. Move unmodified upstream Blender.app into isolated directory.
+    app_is_upstream = (
+        os.path.isdir(APP_BUNDLE)
+        and os.path.isfile(APP_BLENDER)
+        and os.path.getsize(APP_BLENDER) > MIN_REAL_BINARY_BYTES
+        and _read_bundle_plist(APP_BUNDLE).get("CFBundleIdentifier") != WRAPPER_BUNDLE_ID
+    )
+    if app_is_upstream:
+        subprocess.run(
+            ["/usr/bin/xattr", "-dr", "com.apple.quarantine", APP_BUNDLE],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        ok, err = _codesign_verify_bundle(APP_BUNDLE)
+        if not ok:
+            sys.stderr.write(
+                "[blender-guard] ERROR: upstream %s failed codesign verification before move:\n%s\n"
+                % (APP_BUNDLE, err)
+            )
+            sys.exit(1)
+        os.makedirs(UPSTREAM_DIR, mode=0o755, exist_ok=True)
+        backup_bundle = None
+        if os.path.exists(UPSTREAM_BUNDLE):
+            backup_bundle = os.path.join(UPSTREAM_DIR, "Blender.app.bak.%d" % os.getpid())
+            shutil.move(UPSTREAM_BUNDLE, backup_bundle)
+        try:
+            shutil.move(APP_BUNDLE, UPSTREAM_BUNDLE)
+            print("Moved upstream bundle to %s" % UPSTREAM_BUNDLE)
+        except Exception:
+            if backup_bundle and os.path.exists(backup_bundle) and not os.path.exists(UPSTREAM_BUNDLE):
+                shutil.move(backup_bundle, UPSTREAM_BUNDLE)
+            raise
+        if backup_bundle and os.path.exists(backup_bundle):
+            shutil.rmtree(backup_bundle)
+
+    # 3. Verify isolated upstream bundle integrity.
+    if not os.path.isfile(UPSTREAM_BLENDER) or os.path.getsize(UPSTREAM_BLENDER) <= MIN_REAL_BINARY_BYTES:
+        sys.stderr.write("[blender-guard] ERROR: upstream binary missing or invalid at %s\n" % UPSTREAM_BLENDER)
+        sys.exit(1)
+    up_ok, up_err = _codesign_verify_bundle(UPSTREAM_BUNDLE)
+    if not up_ok:
+        sys.stderr.write(
+            "[blender-guard] ERROR: isolated upstream bundle %s failed codesign verification:\n%s\n"
+            % (UPSTREAM_BUNDLE, up_err)
+        )
+        sys.exit(1)
+
+    # 4. Build and bundle-sign compliant forwarding wrapper app.
+    upstream_plist = _read_bundle_plist(UPSTREAM_BUNDLE)
+    wrapper_plist = _build_wrapper_plist(upstream_plist)
+    stage_dir = tempfile.mkdtemp(prefix="blender-guard-stage-")
     try:
+        stage_app = os.path.join(stage_dir, "Blender.app")
+        stage_contents = os.path.join(stage_app, "Contents")
+        stage_macos = os.path.join(stage_contents, "MacOS")
+        stage_resources = os.path.join(stage_contents, "Resources")
+        os.makedirs(stage_macos, mode=0o755, exist_ok=True)
+        os.makedirs(stage_resources, mode=0o755, exist_ok=True)
+
+        with open(os.path.join(stage_contents, "PkgInfo"), "wb") as fh:
+            fh.write(b"APPL????")
+
+        upstream_resources = os.path.join(UPSTREAM_BUNDLE, "Contents", "Resources")
+        copied_resources = set()
+        for name in ICON_FILES:
+            src = os.path.join(upstream_resources, name)
+            if os.path.isfile(src):
+                shutil.copyfile(src, os.path.join(stage_resources, name))
+                copied_resources.add(name)
+
+        icon_file = upstream_plist.get("CFBundleIconFile")
+        if isinstance(icon_file, str) and icon_file in copied_resources:
+            wrapper_plist["CFBundleIconFile"] = icon_file
+        icon_name = upstream_plist.get("CFBundleIconName")
+        if isinstance(icon_name, str) and icon_name and "Assets.car" in copied_resources:
+            wrapper_plist["CFBundleIconName"] = icon_name
+
+        with open(os.path.join(stage_contents, "Info.plist"), "wb") as fh:
+            plistlib.dump(wrapper_plist, fh)
+
+        stage_bin = os.path.join(stage_macos, "Blender")
         subprocess.run(
-            ["/usr/bin/clang", "-O2", "-arch", "arm64", SHIM_SRC_PATH, "-o", tmp_bin],
+            ["/usr/bin/clang", "-Wall", "-Wextra", "-O2", "-arch", "arm64", SHIM_SRC_PATH, "-o", stage_bin],
             check=True,
         )
-        os.chmod(tmp_bin, 0o755)
+        os.chmod(stage_bin, 0o755)
         subprocess.run(
-            ["/usr/bin/codesign", "-f", "-s", "-", tmp_bin],
+            ["/usr/bin/codesign", "-f", "-s", "-", stage_app],
             check=True,
         )
-        os.replace(tmp_bin, APP_BLENDER)
-    except Exception:
-        _remove_file_quiet(tmp_bin)
-        raise
+        subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--deep", "--strict", stage_app],
+            check=True,
+        )
+
+        if os.path.exists(APP_BUNDLE):
+            if os.path.exists(LEGACY_INPLACE_REAL):
+                sys.stderr.write("[blender-guard] ERROR: unexpected %s still exists.\n" % LEGACY_INPLACE_REAL)
+                sys.exit(1)
+            if os.path.isfile(APP_BLENDER) and os.path.getsize(APP_BLENDER) >= MIN_REAL_BINARY_BYTES:
+                sys.stderr.write(
+                    "[blender-guard] ERROR: refusing to replace upstream binary at %s.\n" % APP_BUNDLE
+                )
+                sys.exit(1)
+            shutil.rmtree(APP_BUNDLE)
+        shutil.move(stage_app, APP_BUNDLE)
+    finally:
+        if os.path.exists(stage_dir):
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
     _write_local_wrapper(GUARD_BIN_PATH)
-    print("Installed shim at %s and wrapper at %s" % (APP_BLENDER, LOCAL_BLENDER_WRAPPER))
+    print(
+        "Installed signed wrapper bundle at %s -> %s and CLI wrapper at %s"
+        % (APP_BUNDLE, UPSTREAM_BUNDLE, LOCAL_BLENDER_WRAPPER)
+    )
 
 
 def cmd_uninstall():
-    if os.path.isfile(REAL_BLENDER):
-        os.replace(REAL_BLENDER, APP_BLENDER)
-        print("Restored %s from %s" % (APP_BLENDER, REAL_BLENDER))
-    else:
-        print("No %s found; leaving %s untouched" % (REAL_BLENDER, APP_BLENDER))
+    if not os.path.isdir(UPSTREAM_BUNDLE) or not os.path.isfile(UPSTREAM_BLENDER):
+        sys.stderr.write("[blender-guard] ERROR: upstream bundle not found at %s.\n" % UPSTREAM_BUNDLE)
+        sys.exit(1)
+    if os.path.getsize(UPSTREAM_BLENDER) <= MIN_REAL_BINARY_BYTES:
+        sys.stderr.write("[blender-guard] ERROR: upstream binary looks invalid at %s.\n" % UPSTREAM_BLENDER)
+        sys.exit(1)
+    if os.path.exists(APP_BUNDLE):
+        if os.path.isfile(APP_BLENDER) and os.path.getsize(APP_BLENDER) >= MIN_REAL_BINARY_BYTES:
+            sys.stderr.write(
+                "[blender-guard] ERROR: %s appears to contain an upstream binary; refusing to remove.\n"
+                % APP_BUNDLE
+            )
+            sys.exit(1)
+        shutil.rmtree(APP_BUNDLE)
+    shutil.move(UPSTREAM_BUNDLE, APP_BUNDLE)
+    print("Restored upstream bundle %s -> %s" % (UPSTREAM_BUNDLE, APP_BUNDLE))
     _write_local_wrapper(APP_BLENDER)
     print("Restored %s to exec %s" % (LOCAL_BLENDER_WRAPPER, APP_BLENDER))
 
