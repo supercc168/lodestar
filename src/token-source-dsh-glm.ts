@@ -2,12 +2,11 @@ import { fetchApiModelData } from './token-source-model-api'
 import { config, type TokenSourceConfig } from './config'
 import { isDshReasoningEffort } from './agent-process'
 import { registerTokenSourceFactory, scrubDshEnv, tokenSourceRuntimeModels, type TokenSource } from './token-source'
-import { queryDshRuntime } from './dsh-runtime'
-import type { DshModel } from './dsh-protocol'
-import { DSH_HOME_DIR } from './paths'
+import { declaredDshCatalog } from './dsh-runtime'
 import { fetchGlmUsage, isGlmBaseUrl } from './glm-usage'
 import { glmUsageToUnified } from './token-source-glm'
 import { modelList, customModelEfforts } from './token-source-visibility'
+import { failedModelCatalog } from './token-source-errors'
 
 /** Coding Plan 的 OpenAI 入口，与 Claude 的 Anthropic 入口共用同一账号。 */
 export function glmCodingBaseUrl(raw: string): string {
@@ -76,8 +75,7 @@ registerTokenSourceFactory({
             const version = (id: string) => Number(id.match(/\d+(?:\.\d+)?/)?.[0] ?? -1)
             source.defaultModel = [...account].sort((a, b) => version(b.model) - version(a.model))[0]!.model
           }
-          const native: DshModel[] = await queryDshRuntime({ cwd: DSH_HOME_DIR,
-            env: source.spawnEnv(process.env), profile: { loadProjectMcp: false } }, 'model/list')
+          const native = await declaredDshCatalog(source.id, source.spawnEnv(process.env))
           source.models = entries.map(entry => {
             const match = native.find(model => model.model === entry.model)
             const request = customModelEfforts(source, cfg)
@@ -90,7 +88,7 @@ registerTokenSourceFactory({
           source.modelCatalogState = { status: 'ready', updatedAt: Date.now() }
         } catch (error) {
           source.models = []; allowedModels = []
-          source.modelCatalogState = { status: 'failed', updatedAt: Date.now(), error: error instanceof Error ? error.message : String(error) }
+          source.modelCatalogState = failedModelCatalog(error)
           throw error
         }
       },

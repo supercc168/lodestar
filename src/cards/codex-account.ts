@@ -3,6 +3,7 @@ import { ELEMENTS } from './elements'
 import { diagnosticPreview } from './task-content'
 import { codexCreditsSummary, fmtResetIn, usageWindowElements } from './usage'
 import { compareCodexQuota } from '../codex-quota'
+import { codexLoginCommand } from '../codex-accounts'
 import type { CodexAccountCandidate } from '../codex-account-scheduler'
 import type { UsageSnapshot, UsageWindow } from '../usage'
 
@@ -96,6 +97,7 @@ export function codexAccountPanel(view: CodexAccountCardView): object {
     border: { color: 'grey-100', corner_radius: '8px' }, padding: '8px', elements: [md([
       '`hi` · 打开控制台；未运行时启动',
       '`hi 备注` · 本次指定账号；换号时重启并续跑',
+      '`rs 备注` · 打断并重启到指定账号，恢复原对话',
       '`codex-login [备注]` · 设备码登录；省略备注为默认账号',
       '`codex-login-cancel [备注]` · 取消本人在本群的登录；仅一个任务时可省略备注',
       '`codex-accounts [页码]` · 查看账号、额度与调度顺序',
@@ -103,8 +105,8 @@ export function codexAccountPanel(view: CodexAccountCardView): object {
       '`codex-account` · 查看当前账号与下次启动策略',
       '`codex-account 备注` · 持久指定账号，下次启动生效',
       '`codex-auto` · 清除指定，下次启动自动选择',
-      '`codex-account-delete 备注` · 删除额外账号',
-    ].join('\n')), muted('备注可用 default 指定设备默认账号；默认账号不可删除。')] })
+      '`codex-account-delete [备注]` · 删除账号；省略备注为默认账号，会退出本机 Codex 登录',
+    ].join('\n')), muted('备注可用 default 指定设备默认账号。')] })
   if (view.hint) elements.push(muted(view.hint))
   if (view.details) elements.push({ tag: 'collapsible_panel', expanded: false,
     header: { title: { tag: 'plain_text', content: '查看详情' } }, elements: [md(diagnosticPreview(view.details, view.total ? 2_000 : 12_000, text))] })
@@ -138,16 +140,24 @@ function accountRows(view: CodexAccountCardView): object[] {
     const row: object[] = []
     const schedule = view.scheduling?.candidates.find(c => c.account.id === entry.account.id)
     const position = positions.get(entry.account.id)
-    const score = entry.duplicateOf ? '重复' : schedule?.state === 'ready'
+    // Only signing in helps these two; quota, ranking and email have nothing to add.
+    const signIn = usage.state === 'auth_failed' ? '登录已失效' : usage.state === 'no_credentials' ? '未登录' : null
+    const score = entry.duplicateOf ? '重复' : signIn ? signIn : schedule?.state === 'ready'
       ? schedule.funding === 'credits' ? '积分' : schedule.priority === 'expiring' ? '临期优先' : `${schedule.score!.toPrecision(3)}/h`
       : 'MISS'
     elements.push({ tag: 'collapsible_panel', expanded: true,
-      header: { title: { tag: 'plain_text', content: `#${position ?? '—'}·${entry.account.name}「${score}」 · 重置 ${usage.state === 'ok' ? usage.resetCredits ?? 'MISS' : 'MISS'}` }, background_color: 'grey-50' },
+      header: { title: { tag: 'plain_text', content: `#${position ?? '—'}·${entry.account.name}「${score}」${signIn ? '' : ` · 重置 ${usage.state === 'ok' ? usage.resetCredits ?? 'MISS' : 'MISS'}`}` }, background_color: 'grey-50' },
       border: { color: 'grey-100', corner_radius: '8px' }, padding: '8px', vertical_spacing: '2px', elements: row })
-    row.push(muted(`邮箱：${entry.email ?? 'MISS'}`))
-    if (entry.emailError) row.push({ tag: 'collapsible_panel', expanded: false,
+    if (entry.email || !signIn) row.push(muted(`邮箱：${entry.email ?? 'MISS'}`))
+    if (entry.emailError && !signIn) row.push({ tag: 'collapsible_panel', expanded: false,
       header: { title: { tag: 'plain_text', content: '邮箱查询错误' } }, elements: [md(diagnosticPreview(entry.emailError, 1_400, text))] })
     if (entry.duplicateOf) { row.push(muted(`与「${entry.duplicateOf}」同一账号，合计只计一次`)); continue }
+    if (signIn) {
+      row.push(md(`🔑 发送 **${text(codexLoginCommand(entry.account))}** ${usage.state === 'auth_failed' ? '重新登录' : '登录'}`))
+      if (usage.state === 'auth_failed' && usage.reason) row.push({ tag: 'collapsible_panel', expanded: false,
+        header: { title: { tag: 'plain_text', content: '查询错误' } }, elements: [md(diagnosticPreview(usage.reason, 1_400, text))] })
+      continue
+    }
     if (schedule && schedule.state !== 'ready') {
       row.push(muted(schedule.state === 'exhausted' ? '⏳ 暂不可用'
           : schedule.state === 'excluded' ? 'Plus 无可用积分 · 不参与 Ultra'
@@ -157,7 +167,7 @@ function accountRows(view: CodexAccountCardView): object[] {
         header: { title: { tag: 'plain_text', content: '未参与原因' } }, elements: [md(diagnosticPreview(schedule.reason, 1_400, text))] })
     }
     if (usage.state !== 'ok') {
-      row.push(md(usage.state === 'no_credentials' ? '⚪ 未登录' : '⚠️ 额度 MISS'))
+      row.push(md('⚠️ 额度 MISS'))
       if (usage.state === 'network' && usage.reason) row.push({ tag: 'collapsible_panel', expanded: false,
         header: { title: { tag: 'plain_text', content: '查询错误' } }, elements: [md(diagnosticPreview(usage.reason, 1_400, text))] })
       continue

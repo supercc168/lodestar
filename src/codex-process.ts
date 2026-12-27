@@ -33,12 +33,13 @@ import {
   logUnhandledAppServerEvent,
 } from './codex-compaction'
 import { usageFromTokenUsagePayload } from './codex-usage'
-import type {
-  AgentReasoningEffort,
-  AgentTurnRetry,
-  CodexUserTextSettlement,
-  CollabAgentStates,
-  UserTextDispatch,
+import {
+  PERSISTENT_EFFORT,
+  type AgentReasoningEffort,
+  type AgentTurnRetry,
+  type CodexUserTextSettlement,
+  type CollabAgentStates,
+  type UserTextDispatch,
 } from './agent-process'
 import { diagnosticIdLabel } from './session-util'
 import type {
@@ -333,12 +334,12 @@ export function codexAppServerSpawnOptions(
 // gpt-5.6 起服务端新增 max(单 agent 最深推理)与 ultra(多 agent 并行编排,默认 4 agent)，
 // gpt-6.3-astra 起新增 persistent(长时持续任务);
 // per-model 实际支持集以 model/list 下发为准,这里只做全集枚举。
-export type CodexReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent'
+export const CODEX_REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', PERSISTENT_EFFORT] as const
+export type CodexReasoningEffort = typeof CODEX_REASONING_EFFORTS[number]
 export interface CodexReasoningEffortOption {
   reasoningEffort: CodexReasoningEffort
   description: string
 }
-export const CODEX_REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const
 /** codex 档位的回落默认 effort,与内建 GPT-5.6 Sol 档锁死值一致。
  * 2026-07-20:所有 GPT/Codex 档位统一 max(延长思维链预算);ultra(模型内多智能体)
  * 仍可在 [codex.models.*] 显式开启。旧模型端点请在档位节显式配 effort。 */
@@ -1149,6 +1150,10 @@ export class CodexProcess extends EventEmitter {
         this.emit('rate_limits_updated', params.rateLimits)
         return
       }
+      case 'model/rerouted': {
+        this.handleModelRerouted(params)
+        return
+      }
       case 'configWarning':
       case 'warning':
       case 'guardianWarning':
@@ -1232,6 +1237,19 @@ export class CodexProcess extends EventEmitter {
     return typeof threadId === 'string' && !!threadId && !!primaryThreadId && threadId !== primaryThreadId
   }
 
+  /** 原生按名字比对请求的模型和上游回报的模型。回报的只是同一模型带日期的快照名（中转站常见）时，不算换了模型。 */
+  private handleModelRerouted(params: any): void {
+    const { fromModel, toModel, reason } = params ?? {}
+    if (typeof fromModel !== 'string' || typeof toModel !== 'string' || !fromModel || !toModel) {
+      logUnhandledAppServerEvent('MODEL_REROUTED_MALFORMED')
+      return
+    }
+    const family = (model: string): string => model.toLowerCase().replace(/-\d{4}-\d{2}-\d{2}$/, '')
+    if (family(fromModel) === family(toModel)) return
+    logDiagnostic('codex-process: upstream answered with another model')
+    this.emit('model_rerouted', { fromModel, toModel, reason: typeof reason === 'string' && reason ? reason : null })
+  }
+
   private handleItemStarted(params: any): void {
     const item = params?.item
     if (item?.type === 'subAgentActivity') {
@@ -1261,11 +1279,15 @@ export class CodexProcess extends EventEmitter {
       this.inputConsumptionOpen = false
       this.emit('input_batch_end', { itemId: item.id })
     }
+    if (item.type === 'sleep') {
+      this.emit('sleep_started', { id: item.id, durationMs: item.durationMs > 0 ? Number(item.durationMs) : null })
+      return
+    }
     // 多 agent 编排 item 不走通用 tool_use 映射,先喂给 collab 状态机。
     if (this.feedCollabItem(item, 'started')) return
     const mapped = mapStartedItem(item, this.opts.workDir)
     if (!mapped) {
-      if (!['reasoning', 'agentMessage', 'sleep'].includes(item.type)) logUnhandledAppServerEvent('ITEM_STARTED_UNMAPPED')
+      if (!['reasoning', 'agentMessage'].includes(item.type)) logUnhandledAppServerEvent('ITEM_STARTED_UNMAPPED')
       return
     }
     this.emit('tool_use', { id: item.id, name: mapped.name, input: mapped.input })
@@ -1318,6 +1340,10 @@ export class CodexProcess extends EventEmitter {
       this.emit('assistant_block_stop', { index: item.id, parentToolUseId: null })
       return
     }
+    if (item.type === 'sleep') {
+      this.emit('sleep_ended', { id: item.id })
+      return
+    }
     if (isCollabAgentToolCall && item.agentsStates != null) {
       // collab_agent_state 观测 emit(本地独有 watchdog 喂养,#12)保留 ——
       // 状态机消费(feedCollabItem)在其后,不取代观测通路。
@@ -1337,7 +1363,7 @@ export class CodexProcess extends EventEmitter {
     if (this.feedCollabItem(item, 'completed')) return
     const mapped = mapCompletedItem(item, this.opts.workDir, this.sessionId ?? undefined)
     if (!mapped) {
-      if (!['reasoning', 'sleep'].includes(item.type)) logUnhandledAppServerEvent('ITEM_COMPLETED_UNMAPPED')
+      if (item.type !== 'reasoning') logUnhandledAppServerEvent('ITEM_COMPLETED_UNMAPPED')
       return
     }
     this.emit('tool_result', {

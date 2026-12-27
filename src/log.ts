@@ -102,13 +102,12 @@ const ERROR_CODES = new Set([
   'UND_ERR_SOCKET', 'ABORT_ERR', 'ERR_CANCELED', 'ERR_NETWORK', 'ConnectionRefused',
 ])
 const NUMERIC_FIELDS = new Set(['code', 'subcode', 'status', 'attempt', 'retryInMs', 'durationMs', 'timeoutMs', 'bytes'])
-const NOTICE_TYPES = ['completion', 'idle', 'reminder', 'cardless', 'error', 'quota', 'question', 'permission'] as const
+const NOTICE_TYPES = ['agent', 'error', 'quota', 'question', 'permission'] as const
 export type NoticeType = typeof NOTICE_TYPES[number]
 const ENUM_VALUES: Record<string, ReadonlySet<string>> = {
   provider: new Set(['codex', 'claude', 'dsh', 'agy']),
   notice: new Set(NOTICE_TYPES),
   trigger: new Set(['user_message', 'bg_task_resume', 'scheduled_wakeup']),
-  blocker: new Set(['unbound_agent', 'subagent', 'shell', 'workflow', 'unknown']),
   method: new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
   op: new Set(['add_element', 'replace_element', 'delete_element', 'patch_settings', 'reopen_streaming', 'id_convert', 'create_card']),
   reason: new Set([...ERROR_CODES, 'cancelled', 'timeout', 'authentication', 'permission', 'rate_limit',
@@ -120,6 +119,16 @@ const ENUM_VALUES: Record<string, ReadonlySet<string>> = {
   // 终态卡片事务的两个独立写入结果(close 收尾诊断);固定枚举,不含正文。
   footer: new Set(['ok', 'miss']),
   settings: new Set(['ok', 'miss']),
+  // Token source kinds: which integration failed, never which account or relay site.
+  source: new Set(['claude-subscription', 'codex-subscription', 'reclaude', 'agy', 'glm-coding-plan', 'dsh-glm',
+    'deepseek', 'deepseek-harness', 'openrouter', 'relay-anthropic-claude', 'relay-openai-codex', 'relay-openai-dsh']),
+}
+/** Many upstream failures say nothing useful but their HTTP status. */
+function statusReason(status: unknown): string | undefined {
+  if (typeof status !== 'number') return undefined
+  return status === 401 ? 'authentication' : status === 403 ? 'permission' : status === 404 ? 'not_found'
+    : status === 408 ? 'timeout' : status === 409 ? 'conflict' : status === 429 ? 'rate_limit'
+    : status >= 500 ? 'server_error' : undefined
 }
 const recentDiagnostics = new Map<string, number>()
 const DIAGNOSTIC_INTERVAL_MS = 10 * 60_000
@@ -167,10 +176,12 @@ export function errorLogFields(error: unknown): DiagnosticFields {
     }
   }
   const text = messages.join(' ').toLowerCase()
+  const textStatus = Number(/\bhttp ([1-5]\d\d)\b/.exec(text)?.[1])
+  if (textStatus) fields.status ??= textStatus
   if (!fields.reason) {
     fields.reason = /abort|cancel|取消/.test(text) ? 'cancelled'
       : /timeout|timed out|超时/.test(text) ? 'timeout'
-      : /unauthori[sz]ed|authentication|invalid.*(?:key|token)|未登录|认证/.test(text) ? 'authentication'
+      : /unauthori[sz]ed|authentication|invalid.*(?:key|token)|log out and sign in again|未登录|登录已失效|认证/.test(text) ? 'authentication'
       : /forbidden|permission|eacces|eperm|权限/.test(text) ? 'permission'
       : /rate.?limit|too many requests|限流/.test(text) ? 'rate_limit'
       : fields.code === 11310 || fields.code === 200860 || fields.code === 300305
@@ -179,10 +190,14 @@ export function errorLogFields(error: unknown): DiagnosticFields {
       : /network|fetch failed|connect|socket|网络/.test(text) ? 'network'
       : fields.code === 300313 || /not found|does not exist|not exist|can'?t find element|code\s*[:=]\s*300313\b|enoent|不存在/.test(text) ? 'not_found'
       : fields.code === 200770 || fields.code === 300317 || /duplicate|conflict|sequence number compare failed|recently consumed|code\s*[:=]\s*(?:200770|300317)\b|重复|冲突/.test(text) ? 'conflict'
-      : fields.code === 200570 || fields.code === 300301 || /invalid|malformed|parse|json|exceeds? maximum length|exceeds? the maximum|format error|code\s*[:=]\s*(?:200570|300301)\b|无效|格式/.test(text) ? 'invalid_data'
       : fields.code === 300309 || fields.code === 200850 || /unavailable|overloaded|streaming mode is closed|streaming timeout|code\s*[:=]\s*(?:300309|200850)\b|不可用/.test(text) ? 'unavailable'
-      : /internal.*error|服务.*错误/.test(text) ? 'server_error'
-      : 'unknown'
+      // A proxy's HTML page for a 502 is no JSON either: the status says more than that.
+      : statusReason(fields.status)
+      ?? (fields.code === 200570 || fields.code === 300301 || fields.subcode === 300301
+        || /invalid|malformed|parse|json|exceeds? maximum length|exceeds? the maximum|format error|code\s*[:=]\s*(?:200570|300301)\b|无效|格式/.test(text) ? 'invalid_data'
+        : /internal.*error|服务.*错误/.test(text) ? 'server_error'
+        : /为空|缺少|缺失|未返回|\bempty\b|\bmissing\b/.test(text) ? 'no_data'
+        : 'unknown')
   }
   return fields
 }

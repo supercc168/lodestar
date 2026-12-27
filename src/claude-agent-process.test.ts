@@ -366,6 +366,94 @@ describe('Claude native steering', () => {
     expect(proc.input.size).toBe(0)
   })
 
+  test('only a running turn that no host input started counts as autonomous', async () => {
+    const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'high' }) as any
+    proc.started = true
+    const init = { type: 'system', subtype: 'init' }
+    expect(proc.hasAutonomousTurn()).toBe(false)
+    proc.handleMessage(init)
+    expect(proc.hasAutonomousTurn()).toBe(true)
+    proc.compactionPending = true
+    expect(proc.hasAutonomousTurn()).toBe(false)
+    proc.compactionPending = false
+    result(proc, [])
+    expect(proc.hasAutonomousTurn()).toBe(false)
+    proc.sendUserText('ordinary input')
+    proc.handleMessage(init)
+    expect(proc.hasAutonomousTurn()).toBe(false)
+  })
+
+  test('an input waiting behind an autonomous turn lets the next one join, and both end in one result', async () => {
+    const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'high' }) as any
+    proc.started = true
+    const events: any[] = []
+    proc.on('result', (event: any) => events.push(event))
+    const init = { type: 'system', subtype: 'init' }
+    proc.handleMessage(init)
+    expect(await proc.steerUserText('first', [], 'input-1', 'bg_task_resume')).toBe(true)
+    // The visible card now belongs to the user's message, so the next one arrives as an ordinary addition.
+    expect(await proc.steerUserText('second', [], 'input-2')).toBe(true)
+    result(proc, [])
+    expect(events).toEqual([])
+    for (const id of ['input-1', 'input-2']) proc.handleMessage({ type: 'command_lifecycle', command_uuid: id, state: 'started' })
+    proc.handleMessage(init)
+    result(proc, ['input-1', 'input-2'])
+    expect(events).toHaveLength(1)
+    expect(proc.lastResult.num_turns).toBe(2)
+    expect(proc.hasAutonomousTurn()).toBe(false)
+  })
+
+  test('the empty turn reporting tasks lost with the previous process does not end an input queued behind it', async () => {
+    const orphanNotice = { num_turns: 0, origin: { kind: 'task-notification' }, usage: undefined }
+    for (const submit of ['sendUserText', 'steerUserText'] as const) {
+      const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'high' }) as any
+      proc.started = true
+      const events: any[] = []
+      proc.on('result', (event: any) => events.push(event))
+      const init = { type: 'system', subtype: 'init' }
+      // Nothing waits behind the notice: it ends its own turn as usual.
+      proc.handleMessage(init)
+      result(proc, [], orphanNotice)
+      expect(events).toHaveLength(1)
+      proc.handleMessage(init)
+      await proc[submit]('go on', [], ...(submit === 'steerUserText' ? ['input-1', 'bg_task_resume'] : []))
+      result(proc, [], orphanNotice)
+      expect(events).toHaveLength(1)
+      proc.handleMessage({ type: 'command_lifecycle', command_uuid: 'input-1', state: 'started' })
+      proc.handleMessage(init)
+      result(proc, ['input-1'])
+      expect(events).toHaveLength(2)
+      expect(proc.lastUsage.input_tokens).toBe(10)
+      expect(proc.lastResult.num_turns).toBe(1)
+    }
+  })
+
+  test('the empty turn still ends an interrupt, and a failed one is still reported, with an input queued behind it', async () => {
+    const orphanNotice = { num_turns: 0, origin: { kind: 'task-notification' }, usage: undefined }
+    for (const [interrupted, extra] of [[true, {}], [false, { is_error: true, subtype: 'error_during_execution' }]] as const) {
+      const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'high' }) as any
+      proc.started = true
+      const events: any[] = []
+      proc.on('result', (event: any) => events.push(event))
+      proc.sendUserText('first')
+      // The stopped input was cancelled in the native queue: no result of its own will follow.
+      if (interrupted) { proc.sendInterrupt(); proc.sendUserText('second') }
+      proc.handleMessage({ type: 'system', subtype: 'init' })
+      result(proc, [], { ...orphanNotice, ...extra })
+      expect(events.map(event => event.is_error)).toEqual([!interrupted])
+      proc.handleMessage({ type: 'system', subtype: 'init' })
+      result(proc, [])
+      expect(events).toHaveLength(2)
+      proc.sendUserText('/cost')
+      proc.handleMessage({ type: 'system', subtype: 'init' })
+      result(proc, [], orphanNotice)
+      expect(events).toHaveLength(2)
+      // A local slash command calls no model either, but its result is its own.
+      result(proc, [], { ...orphanNotice, origin: undefined })
+      expect(events).toHaveLength(3)
+    }
+  })
+
   test('a result preceding consumption keeps one logical task and aggregates native turns', async () => {
     const { proc, events } = running()
     const starts: any[] = []
@@ -1099,6 +1187,84 @@ describe('Claude shutdown reliability', () => {
     expect(exits).toEqual([{ code: null, signal: null, expected: true }])
   })
 
+  describe('after a finished turn', () => {
+    /** Reads its input to the end, prints its last lines and exits, like the CLI. */
+    function idleProcess(lastLines: any[], exits = true) {
+      const proc = new ClaudeAgentProcess({ workDir: '/tmp', effort: 'high' }) as any
+      const seen: any[] = []
+      let closed!: () => void
+      const closing = new Promise<void>(resolve => { closed = resolve })
+      proc.started = true
+      proc.lastResult = { ...proc.lastResult, subtype: 'success' }
+      proc.query = {
+        close: () => { seen.push('close'); closed() },
+        async *[Symbol.asyncIterator]() {
+          while (!(await proc.input.next()).done) { /* drained */ }
+          if (!exits) await closing
+          yield* lastLines
+        },
+      }
+      proc.on('session_writes_lost', (event: any) => seen.push(event))
+      proc.on('exit', (event: any) => seen.push(event))
+      void proc.readLoop(proc.query)
+      return { proc, seen }
+    }
+    const lost = (kinds: string[]) => ({ type: 'system', subtype: 'session_writes_lost', error_code: 'ENOSPC', lost: kinds,
+      transcript_session_ids: ['native'], uuid: 'lost-1', session_id: 'native' })
+    const exit = { code: null, signal: null, expected: true }
+
+    test('the lines native prints while exiting are still read: a full disk is reported', async () => {
+      const { proc, seen } = idleProcess([lost(['global_config', 'transcript'])])
+      await proc.kill()
+      expect(seen).toEqual([{ errorCode: 'ENOSPC' }, exit])
+    })
+
+    test('lost changes to the global config alone say nothing about the conversation', async () => {
+      const { proc, seen } = idleProcess([lost(['global_config'])])
+      await proc.kill()
+      expect(seen).toEqual([exit])
+    })
+
+    test('a process that does not exit by itself is still closed', async () => {
+      const { proc, seen } = idleProcess([], false)
+      await proc.kill(20)
+      expect(seen).toEqual(['close', exit])
+    })
+
+    test('a running turn is closed at once', async () => {
+      const { proc, seen } = idleProcess([], false)
+      proc.turnActive = true
+      const killed = proc.kill()
+      expect(seen).toEqual(['close'])
+      await killed
+    })
+
+    test('a running turn is asked to shut down first, and its last lines are read', async () => {
+      const { proc, seen } = idleProcess([lost(['transcript'])])
+      proc.turnActive = true
+      // The request travels over the same stdin: once the input ended it could not be sent.
+      proc.query.shutDownForHostClosing = async () => { seen.push(proc.input.closed ? 'too late' : 'shut down') }
+      await proc.kill()
+      expect(seen).toEqual(['shut down', { errorCode: 'ENOSPC' }, exit])
+    })
+
+    test('a shutdown request that is refused or has no effect is followed by a close', async () => {
+      for (const [answer, timeoutMs] of [
+        // Refused: closed at once, without waiting for an exit that will not come.
+        [() => Promise.reject(new Error('unsupported')), 60_000],
+        [() => Promise.resolve(), 20],
+      ] as const) {
+        const { proc, seen } = idleProcess([], false)
+        proc.turnActive = true
+        proc.query.shutDownForHostClosing = answer
+        const began = Date.now()
+        await proc.kill(timeoutMs)
+        expect(seen).toEqual(['close', exit])
+        expect(Date.now() - began).toBeLessThan(2_000)
+      }
+    })
+  })
+
   test('does not fabricate SIGKILL success when SDK close/abort never exits', async () => {
     const proc = new ClaudeAgentProcess({ workDir: '/tmp', effort: 'high' }) as any
     const exits: any[] = []
@@ -1335,6 +1501,37 @@ describe('Claude user dialog bridge', () => {
       text: '【CrossEX 半小时运行巡检】检查服务并汇报。',
       promptId: 'cron-prompt-1',
     }])
+  })
+
+  // 真机探测（Claude Code 2.1.357）：CronCreate 任务触发时只有命令生命周期帧标出来源，随后是没有宿主输入的
+  // init，流里不再有 user 行，提示词也不出现。
+  test('a scheduler fire marked on the command lifecycle is scheduled turn input', async () => {
+    const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'high' }) as any
+    const scheduled: any[] = []
+    const consumed: any[] = []
+    proc.on('scheduled_turn_input', (event: any) => scheduled.push(event))
+    proc.on('user_input_consumed', (event: any) => consumed.push(event))
+    const lifecycle = (command_uuid: string, state: string, extra: any = {}) =>
+      proc.handleMessage({ type: 'command_lifecycle', command_uuid, state, ...extra })
+
+    // 还在排队的触发、普通命令、没开始就被移出队列的触发（只有终态、不带来源）都不是定时轮的开始。
+    lifecycle('queued-fire', 'queued', { wakeup_source: 'schedule_wakeup' })
+    lifecycle('plain', 'started')
+    lifecycle('dropped-fire', 'cancelled')
+    expect(scheduled).toEqual([])
+    expect(await proc.steerUserText('too early', [], 'extra-0', 'scheduled_wakeup')).toBe(false)
+
+    lifecycle('fire-1', 'started', { wakeup_source: 'schedule_wakeup' })
+    expect(scheduled).toEqual([{ text: '', promptId: 'fire-1' }])
+    // 定时轮已经开始：这时来的追加消息可以直接送进这一轮。
+    expect(await proc.steerUserText('late guidance', [], 'extra-1', 'scheduled_wakeup')).toBe(true)
+    lifecycle('fire-1', 'completed')
+    // 动态 /loop 的 ScheduleWakeup 用另一个来源值。
+    lifecycle('fire-2', 'started', { wakeup_source: 'loop_wakeup', scheduled_for: '2026-01-01T00:00:00Z' })
+    expect(scheduled).toEqual([{ text: '', promptId: 'fire-1' }, { text: '', promptId: 'fire-2' }])
+    // 定时触发不是宿主提交的追加消息，不产生“已消费”回执。
+    expect(consumed).toEqual([])
+    await proc.kill()
   })
 
   test('marks subagent assistant text with its parent and never promotes its UUID to the main checkpoint', () => {
@@ -3683,6 +3880,105 @@ describe('Claude SDK background task filtering and metadata forwarding', () => {
       { task_id: 'orphan-1', tool_use_id: undefined, status: 'stopped', summary: 'orphaned', usage: undefined, no_resume_turn: true },
       { task_id: 'agent-bg', tool_use_id: undefined, status: 'completed', summary: '完成', usage: undefined },
     ])
+    await proc.kill()
+  })
+
+  // 真机探测（Claude Code 2.1.357）记录的顺序：子 Agent 自己启动的后台命令还在跑时它结束一轮，
+  // 原生发它的 task_updated(completed) 与 task_notification，电平里只剩那条命令并用 waiting_task_ids
+  // 列出子 Agent；命令结束后原生唤醒它（同一 task_id、新的 run_id），再汇报一次才是真正结束。
+  test('a subagent ending a turn while its own background command runs is reported as waiting, not settled', async () => {
+    const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'max', controlOnly: true }) as any
+    const events: Array<[string, any]> = []
+    for (const name of ['bg_task_started', 'bg_task_progress', 'bg_task_updated', 'bg_task_settled']) {
+      proc.on(name, (e: any) => events.push([name, e]))
+    }
+    const levels: string[][] = []
+    proc.on('bg_tasks_level', (e: any) => levels.push(e.activeTaskIds))
+    const sys = (subtype: string, extra: any) => proc.handleMessage({ type: 'system', subtype, ...extra })
+    const agent = { task_id: 'agent', task_type: 'local_agent', subagent_type: 'general-purpose' }
+    const child = { task_id: 'build', task_type: 'local_bash', parent_task_id: 'agent' }
+
+    sys('background_tasks_changed', { tasks: [agent] })
+    sys('task_started', { ...agent, run_id: 'run-1', tool_use_id: 'spawn', description: '构建', is_backgrounded: true })
+    sys('background_tasks_changed', { tasks: [agent, child] })
+    sys('task_started', { ...child, run_id: 'run-c', tool_use_id: 'sh', owned_by_subagent: true, is_backgrounded: true, description: 'make' })
+    sys('task_updated', { task_id: 'agent', run_id: 'run-1', patch: { status: 'completed', end_time: 5 } })
+    sys('task_notification', { task_id: 'agent', run_id: 'run-1', tool_use_id: 'spawn', status: 'completed', summary: '已开始构建，等它结束' })
+    sys('background_tasks_changed', { tasks: [child], waiting_task_ids: ['agent'] })
+    expect(events.slice(1)).toEqual([
+      ['bg_task_updated', { task_id: 'agent', patch: { waiting: true, is_backgrounded: true } }],
+      ['bg_task_updated', { task_id: 'agent', patch: { status: 'running', waiting: true, is_backgrounded: true } }],
+      ['bg_task_progress', { task_id: 'agent', summary: '已开始构建，等它结束' }],
+    ])
+    // 子 Agent 结束一轮后电平里只剩它的命令：它名下还有工作、原生也说它在等，仍算在运行。
+    expect(levels).toEqual([['agent'], ['agent', 'build'], ['agent']])
+    // 那条命令不计入主会话的后台进程数。
+    expect(await proc.backgroundProcessCount()).toBe(0)
+
+    events.length = 0
+    levels.length = 0
+    sys('task_updated', { task_id: 'build', run_id: 'run-c', patch: { status: 'completed', end_time: 40 } })
+    sys('task_notification', { task_id: 'build', run_id: 'run-c', tool_use_id: 'sh', owned_by_subagent: true, status: 'completed' })
+    sys('background_tasks_changed', { tasks: [], waiting_task_ids: ['agent'] })
+    sys('background_tasks_changed', { tasks: [agent] })
+    sys('task_started', { ...agent, run_id: 'run-2', tool_use_id: 'spawn', description: '构建', is_backgrounded: true })
+    sys('task_updated', { task_id: 'agent', run_id: 'run-2', patch: { status: 'completed', end_time: 45 } })
+    sys('task_notification', {
+      task_id: 'agent', run_id: 'run-2', tool_use_id: 'spawn', status: 'completed', summary: '构建通过', summary_is_report: true,
+    })
+    sys('background_tasks_changed', { tasks: [] })
+    expect(events.map(([name]) => name)).toEqual(['bg_task_started', 'bg_task_updated', 'bg_task_settled'])
+    expect(events[1][1]).toEqual({ task_id: 'agent', patch: { status: 'completed', end_time: 45 } })
+    expect(events[2][1]).toEqual({ task_id: 'agent', tool_use_id: 'spawn', status: 'completed', summary: '构建通过', usage: undefined })
+    expect(levels).toEqual([['agent'], ['agent'], []])
+    await proc.kill()
+  })
+
+  test('a notification the SDK marks as waiting keeps the subagent running; its real end still settles', async () => {
+    for (const flag of ['waiting_on_agents', 'summary_ends_in_waiting_note']) {
+      const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'max', controlOnly: true }) as any
+      const updated: any[] = []
+      const settled: any[] = []
+      proc.on('bg_task_updated', (e: any) => updated.push(e))
+      proc.on('bg_task_settled', (e: any) => settled.push(e))
+      const sys = (subtype: string, extra: any) => proc.handleMessage({ type: 'system', subtype, ...extra })
+      sys('task_started', { task_id: 'lead', task_type: 'local_agent', tool_use_id: 'spawn', description: '带队', is_backgrounded: true })
+      sys('task_notification', { task_id: 'lead', tool_use_id: 'spawn', status: 'completed', summary: '等下属', [flag]: true })
+      expect(updated).toEqual([{ task_id: 'lead', patch: { status: 'running', waiting: true, is_backgrounded: true } }])
+      expect(settled).toEqual([])
+      // 失败、被停止的通知不是等待；之后不带标记的 completed 才是结束。
+      sys('task_notification', { task_id: 'lead', tool_use_id: 'spawn', status: 'completed', summary: '全部完成' })
+      expect(settled).toEqual([{ task_id: 'lead', tool_use_id: 'spawn', status: 'completed', summary: '全部完成', usage: undefined }])
+      sys('task_notification', { task_id: 'lead', tool_use_id: 'spawn', status: 'stopped', summary: '已停止', [flag]: true })
+      expect(settled).toHaveLength(2)
+      expect(settled[1]).toMatchObject({ task_id: 'lead', status: 'stopped' })
+      await proc.kill()
+    }
+  })
+
+  test('a subagent child of a subagent keeps its own row and does not make its parent wait', async () => {
+    const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'max', controlOnly: true }) as any
+    const updated: any[] = []
+    const settled: any[] = []
+    const levels: string[][] = []
+    proc.on('bg_task_updated', (e: any) => updated.push(e))
+    proc.on('bg_task_settled', (e: any) => settled.push(e))
+    proc.on('bg_tasks_level', (e: any) => levels.push(e.activeTaskIds))
+    const sys = (subtype: string, extra: any) => proc.handleMessage({ type: 'system', subtype, ...extra })
+    const lead = { task_id: 'lead', task_type: 'local_agent', subagent_type: 'general-purpose' }
+    const sub = { task_id: 'sub', task_type: 'local_agent', subagent_type: 'general-purpose', parent_task_id: 'lead' }
+    const watch = { task_id: 'watch', task_type: 'monitor_mcp', parent_task_id: 'lead' }
+    // 记在它名下的内务任务（记忆整理）不是它派出的工作。
+    const memory = { task_id: 'mem', task_type: 'dream', parent_task_id: 'lead' }
+    sys('task_started', { ...lead, tool_use_id: 'spawn', description: '带队', is_backgrounded: true })
+    sys('background_tasks_changed', { tasks: [lead, sub, watch, memory] })
+    // lead 派出的子 Agent 和它挂的监控都还在，但 lead 自己结束了：原生不会再唤醒它。
+    sys('task_updated', { task_id: 'lead', patch: { status: 'completed', end_time: 5 } })
+    sys('task_notification', { task_id: 'lead', tool_use_id: 'spawn', status: 'completed', summary: '已派出', summary_is_report: true })
+    sys('background_tasks_changed', { tasks: [sub, watch, memory] })
+    expect(updated).toEqual([{ task_id: 'lead', patch: { status: 'completed', end_time: 5 } }])
+    expect(settled).toEqual([{ task_id: 'lead', tool_use_id: 'spawn', status: 'completed', summary: '已派出', usage: undefined }])
+    expect(levels).toEqual([['lead', 'sub', 'watch'], ['sub', 'watch']])
     await proc.kill()
   })
 })

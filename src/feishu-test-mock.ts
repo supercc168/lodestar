@@ -402,7 +402,8 @@ mock.module('./feishu', () => ({
   },
   bindSessionModel: () => {},
   bindSessionModelChecked: () => {},
-  provisionProject: () => {},
+  provisionProject: async () => {},
+  postRequirement: async () => {},
   projectProfile: (name: string) => projectProfiles.get(name),
   // tasklist 生命周期(01-06 / ec149d7:enable/delete/reconcile 全流程可在测试内走真实 tasklist.ts)
   fetchChatOwnerOpenId: async (_chatId: string) => 'ou_owner',

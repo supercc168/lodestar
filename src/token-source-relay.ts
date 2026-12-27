@@ -1,12 +1,12 @@
 import type { RelayConfig } from './config'
-import { CLAUDE_REASONING_EFFORTS, type AgentReasoningEffort } from './agent-process'
+import { CLAUDE_REASONING_EFFORTS, PERSISTENT_EFFORT, type AgentReasoningEffort } from './agent-process'
 import { CODEX_REASONING_EFFORTS } from './codex-process'
 import { isDshReasoningEffort } from './agent-process'
-import { fetchRelayModels, relayApiRoot, type RelayProtocol } from './relay-api'
+import { fetchRelayModels, relayApiRoot, type RelayModelRecord, type RelayProtocol } from './relay-api'
 import { readRelayUsage } from './relay-usage-script'
-import { queryDshRuntime } from './dsh-runtime'
-import { DSH_HOME_DIR } from './paths'
+import { declaredDshCatalog, queryDshRuntime } from './dsh-runtime'
 import { scrubAnthropicEnv, scrubDshEnv, type TokenSource, type TokenSourceModel } from './token-source'
+import { failedModelCatalog } from './token-source-errors'
 import type { CodexApiProvider } from './codex-process'
 import type { DshModel } from './dsh-protocol'
 
@@ -44,7 +44,7 @@ function list(raw: string | undefined): string[] {
 
 function effortSet(agent: RelayAgent): AgentReasoningEffort[] {
   if (agent === 'claude') return [...CLAUDE_REASONING_EFFORTS]
-  if (agent === 'codex') return [...CODEX_REASONING_EFFORTS]
+  if (agent === 'codex') return CODEX_REASONING_EFFORTS.filter(effort => effort !== PERSISTENT_EFFORT)
   return ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as AgentReasoningEffort[]
 }
 
@@ -78,6 +78,38 @@ function dshModels(models: readonly TokenSourceModel[], native: readonly DshMode
       ? item.defaultEffort : model.defaultEffort
     return { ...model, display: item.display || model.display, efforts, defaultEffort }
   })
+}
+
+/** openai 站点的 Codex 与 DSH 视图共用一个账号：同时刷新时目录只读一遍，余额脚本只跑一次。 */
+const siteReads = new Map<string, Promise<unknown>>()
+function sharedRead<T>(key: readonly string[], read: () => Promise<T>): Promise<T> {
+  const id = JSON.stringify(key)
+  const pending = siteReads.get(id) as Promise<T> | undefined
+  if (pending) return pending
+  const promise = read().finally(() => siteReads.delete(id))
+  siteReads.set(id, promise)
+  return promise
+}
+
+/** 各站点上次返回模型的次序（按地址）。 */
+const siteOrders = new Map<string, { ids: string[]; shuffled: boolean }>()
+
+/** 两次都列出的模型换了先后；只增减模型不算。 */
+function reordered(before: readonly string[], after: readonly string[]): boolean {
+  const kept = after.filter(id => before.includes(id))
+  return before.filter(id => after.includes(id)).some((id, index) => id !== kept[index])
+}
+
+/** 有的站点每次返回的模型次序都不同，列表和默认模型（第一个）会跟着变。次序变过的站点改按名称排，次序固定的站点照旧。
+ * 只读一次看不出来，所以每个站点启动后第一次多读一遍。 */
+async function fetchRelayCatalog(base: string, key: string, protocol: RelayProtocol): Promise<RelayModelRecord[]> {
+  const models = await fetchRelayModels(base, key, protocol)
+  const ids = models.map(model => model.id)
+  const previous = siteOrders.get(base)
+    ?? { ids: await fetchRelayModels(base, key, protocol).then(again => again.map(model => model.id), () => ids), shuffled: false }
+  const shuffled = previous.shuffled || reordered(previous.ids, ids)
+  siteOrders.set(base, { ids, shuffled })
+  return shuffled ? models.sort((a, b) => a.id < b.id ? -1 : 1) : models
 }
 
 type RelayDshCatalogQuery = typeof queryDshRuntime
@@ -122,7 +154,7 @@ export function buildRelayTokenSource(siteId: string, cfg: RelayConfig, agent: R
       if (!source.enabled) { source.modelCatalogState = { status: 'disabled', updatedAt: Date.now() }; return }
       source.modelCatalogState = { status: 'loading', updatedAt: null }
       try {
-        const upstream = await fetchRelayModels(base, key, protocol!)
+        const upstream = await sharedRead(['models', protocol!, base, key], () => fetchRelayCatalog(base, key, protocol!))
         const configured = list(cfg.models)
         const custom = list(cfg.custom_models)
         const ids = [...new Set([...upstream.map(entry => entry.id), ...configured, ...custom])]
@@ -137,15 +169,14 @@ export function buildRelayTokenSource(siteId: string, cfg: RelayConfig, agent: R
           // DSH model discovery needs a route before source.defaultModel is
           // committed. Bootstrap the child with the first catalog model; the
           // selected/default model is published after native discovery.
-          const native = await dshCatalogQuery({ cwd: DSH_HOME_DIR,
-            env: source.spawnEnv(process.env, models[0]?.model), profile: { loadProjectMcp: false } }, 'model/list')
+          const native = await declaredDshCatalog(source.id, source.spawnEnv(process.env, models[0]?.model), dshCatalogQuery)
           source.models = dshModels(models, Array.isArray(native) ? native : [])
         } else source.models = models
         source.defaultModel = source.models.find(model => model.origin !== 'custom')?.model ?? source.models[0]?.model ?? ''
         source.modelCatalogState = { status: 'ready', updatedAt: Date.now() }
       } catch (error) {
         source.models = []
-        source.modelCatalogState = { status: 'failed', updatedAt: Date.now(), error: error instanceof Error ? error.message : String(error) }
+        source.modelCatalogState = failedModelCatalog(error)
       }
     },
     spawnEnv(baseEnv, selectedModel) {
@@ -180,7 +211,9 @@ export function buildRelayTokenSource(siteId: string, cfg: RelayConfig, agent: R
       if (models.length) env.LODESTAR_DSH_MODELS = JSON.stringify(models)
       return env
     },
-    readUsage() { return readRelayUsage(siteId, cfg, protocol ?? 'unknown') },
+    readUsage() {
+      return sharedRead(['usage', siteId, base, key, cfg.balance_script ?? ''], () => readRelayUsage(siteId, cfg, protocol ?? 'unknown'))
+    },
   }
   return source
 }

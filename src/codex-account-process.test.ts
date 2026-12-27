@@ -66,6 +66,26 @@ function harness(choices: Array<CodexAccountDecision | Promise<CodexAccountDecis
 }
 
 describe('Codex account process ownership and recovery', () => {
+  test('an upstream model reroute reaches the host through the account wrapper', async () => {
+    const h = harness()
+    await h.proc.initializationPromise()
+    const seen: unknown[] = []
+    h.proc.on('model_rerouted', notice => seen.push(notice))
+    const notice = { fromModel: 'model', toModel: 'other', reason: 'highRiskCyberActivity' }
+    h.children[0]!.emit('model_rerouted', notice)
+    expect(seen).toEqual([notice])
+  })
+
+  test('resting and waking reach the host through the account wrapper', async () => {
+    const h = harness()
+    await h.proc.initializationPromise()
+    const seen: unknown[] = []
+    for (const name of ['sleep_started', 'sleep_ended']) h.proc.on(name, event => seen.push([name, event]))
+    h.children[0]!.emit('sleep_started', { id: 'rest', durationMs: 60_000 })
+    h.children[0]!.emit('sleep_ended', { id: 'rest' })
+    expect(seen).toEqual([['sleep_started', { id: 'rest', durationMs: 60_000 }], ['sleep_ended', { id: 'rest' }]])
+  })
+
   test('an idle wrapper can only release its own native child for login', async () => {
     const h = harness()
     expect(h.proc.canReleaseForLogin('a')).toBe(false)
@@ -234,6 +254,73 @@ describe('Codex account process ownership and recovery', () => {
     expect(h.children).toHaveLength(1); expect(h.results[0].is_error).toBe(true)
     expect(h.results[0].error).toContain('不能重放'); expect(() => h.proc.sendUserText('continue')).toThrow('不能重放')
   })
+  const missed = (reason = 'fetch failed: ECONNRESET'): CodexAccountDecision => ({ selected: null,
+    candidates: [{ ...candidate('b'), state: 'miss', score: null, usage: null, reason }] })
+  test('a failed quota lookup while switching accounts fails that turn only; the next message resumes the same thread on another account', async () => {
+    const h = harness([decision('a'), missed(), missed(), decision('b')])
+    await h.proc.initializationPromise()
+    h.proc.sendUserText('first task')
+    h.children[0].quota(); await flush()
+    expect(h.results).toHaveLength(1)
+    expect(h.results[0]).toMatchObject({ is_error: true, error: expect.stringContaining('Codex 账号检查失败') })
+    expect(h.children[0].isAlive()).toBe(false)
+    expect(h.proc.turnRetry).toBeNull()
+    // Still failing: this message reports its own error instead of being dropped or replayed later.
+    h.proc.sendUserText('second message'); await flush()
+    expect(h.results).toHaveLength(2)
+    expect(h.results[1]).toMatchObject({ is_error: true, error: expect.stringContaining('Codex 账号检查失败') })
+    expect(h.children).toHaveLength(1)
+    h.proc.sendUserText('third message', ['/tmp/a.txt']); await flush()
+    expect(h.children).toHaveLength(2)
+    expect(h.children[1].launch).toEqual({ kind: 'resume', source: { provider: 'codex', sessionId: 'native-thread', cwd: '/repo' } })
+    expect(h.children[1].sent).toEqual([{ text: 'third message', files: ['/tmp/a.txt'] }])
+    expect(h.proc.turnRetry).toBeNull()
+    h.children[1].success()
+    expect(h.results).toHaveLength(3); expect(h.results[2].is_error).toBe(false)
+    h.proc.sendUserText('fourth message')
+    expect(h.children[1].sent.at(-1)!.text).toBe('fourth message')
+    expect(h.options).toHaveLength(4)
+    expect(h.events).toEqual(['init'])
+  })
+  test('a cold start that failed to pick an account starts on the next message', async () => {
+    const h = harness([missed(), decision('a')])
+    await expect(h.proc.initializationPromise()).rejects.toThrow('Codex 账号检查失败')
+    await flush()
+    expect(h.results).toHaveLength(1)
+    h.proc.sendUserText('try again'); await flush()
+    expect(h.children[0].launch).toEqual({ kind: 'fresh' })
+    expect(h.children[0].sent.map(input => input.text)).toEqual(['try again'])
+    expect(h.events).toEqual(['init'])
+    await h.proc.initializationPromise()
+  })
+  test('a switch that could not stop the old process stops it first when the next message retries', async () => {
+    const h = harness()
+    await h.proc.initializationPromise()
+    h.children[0].failKill = true
+    h.children[0].quota(); await flush()
+    expect(h.results[0].error).toContain('exit unconfirmed')
+    expect(h.children).toHaveLength(1)
+    h.children[0].failKill = false
+    h.proc.sendUserText('carry on'); await flush()
+    expect(h.children[0].isAlive()).toBe(false)
+    expect(h.children).toHaveLength(2)
+    expect(h.children[1].sent.map(input => input.text)).toEqual(['carry on'])
+    expect(h.events).toEqual(['init'])
+  })
+  test('stop while the next message is choosing an account again cancels it', async () => {
+    let release!: (value: CodexAccountDecision) => void
+    const pending = new Promise<CodexAccountDecision>(resolve => { release = resolve })
+    const h = harness([decision('a'), missed(), pending])
+    await h.proc.initializationPromise()
+    h.children[0].quota(); await flush()
+    h.proc.sendUserText('carry on'); await flush()
+    expect(h.proc.turnRetry).toMatchObject({ reason: 'quota' })
+    h.proc.sendInterrupt()
+    release(decision('b')); await flush()
+    expect(h.children).toHaveLength(1)
+    expect(h.results.at(-1)).toMatchObject({ subtype: 'interrupted', is_error: false })
+    expect(h.proc.isAlive()).toBe(false)
+  })
   test('failed termination keeps ownership and does not start another account', async () => {
     const h = harness(); await h.proc.initializationPromise(); h.children[0].failKill = true
     h.children[0].quota(); await flush()
@@ -338,11 +425,12 @@ describe('Codex account process ownership and recovery', () => {
     } finally { clock.mockRestore() }
   })
   test('re-reads of one reset stop after the fourth; authentication, a real rate limit or a malformed answer are never re-read', async () => {
-    for (const [usage, expected] of [
-      [{ state: 'network', reason: 'Codex 额度查询失败（已尝试 3 次）：timeout' }, 5],
-      [{ state: 'auth_failed' }, 1],
-      [{ state: 'rate_limited' }, 1],
-      [{ state: 'network', reason: 'empty rate limit response' }, 1],
+    const unchecked = 'Codex 账号检查失败，无法自动选账号（MISS）'
+    for (const [usage, expected, summary] of [
+      [{ state: 'network', reason: 'Codex 额度查询失败（已尝试 3 次）：timeout' }, 5, unchecked],
+      [{ state: 'auth_failed' }, 1, '没有符合条件的 Codex 账号'], // The check worked: this login is dead.
+      [{ state: 'rate_limited' }, 1, unchecked],
+      [{ state: 'network', reason: 'empty rate limit response' }, 1, unchecked],
     ] as const) {
       const start = 1_900_000_000_000
       let now = start
@@ -362,7 +450,7 @@ describe('Codex account process ownership and recovery', () => {
       try {
         const failure = await h.proc.initializationPromise().then(() => undefined, error => error)
         // Once no re-read is left the task ends with the visible read failure instead of waiting on stale data.
-        expect(String(failure)).toContain('Codex 账号检查失败，无法自动选账号（MISS）；blocked：read failed')
+        expect(String(failure)).toContain(`${summary}；blocked：read failed`)
         const first = reset + 5_000 - start
         expect(reads).toEqual([first, first + 60_000, first + 180_000, first + 420_000, first + 720_000].slice(0, expected))
         expect(h.children).toHaveLength(0)

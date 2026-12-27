@@ -169,10 +169,24 @@ test('devices that never installed or never logged into Codex omit Codex·默认
     assert.equal(usageCalls, 0)
     assert.deepEqual((await readAllAccountUsage()).map(row => row.label), ['OpenRouter'])
     assert.deepEqual(await actualUsage.readUsageForDisplay('default'),
-      { state: 'network', reason: 'codex runtime 未安装，请运行 lodestar update --agents-only' })
+      { state: 'network', reason: 'Codex 未安装；发送 codex-login 会自动安装并登录' })
     await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
-    assert.match(sentTexts.at(-1), /codex runtime 未安装.*lodestar update --agents-only/)
-    assert.equal(sentCards.length, 0)
+    assert.equal(sentTexts.length, 0)
+    assert.match(JSON.stringify(sentCards.at(-1)), /本机还没有 Codex。发送 codex-login 会先自动安装/)
+    assert.equal(modelCalls, 0)
+
+    // 1b. Codex was installed meanwhile but nobody signed in: the cached reason still says "not installed" for up to two
+    //     hours, so the button checks again and names the login that is really missing.
+    process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT = savedRuntime
+    assert.match(registry.getTokenSource('codex-sub').modelCatalogState.error, /未安装/)
+    await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
+    assert.equal(modelCalls, 1)
+    assert.equal(sentTexts.length, 0)
+    assert.match(JSON.stringify(sentCards.at(-1)), /Codex 还没有登录。发送 codex-login，按卡片提示/)
+    assert.doesNotMatch(JSON.stringify(sentCards.at(-1)), /安装/)
+    delete process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT
+    modelCalls = 0
+    sentCards.length = 0
 
     // 2. Device where \`lodestar update\` installed codex runtime, but user never logged into Codex.
     process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT = savedRuntime
@@ -186,6 +200,21 @@ test('devices that never installed or never logged into Codex omit Codex·默认
     assert.deepEqual(await actualUsage.readUsageForDisplay('default'), { state: 'no_credentials' })
     await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
     assert.equal(sentCards.length, 1)
+
+    // 2b. A failed check is shown with its own reason, and signing in outside Lodestar is noticed on the next click.
+    modelBehavior = 'probe_crash'
+    await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
+    assert.match(sentTexts.at(-1), /当前不可用.*exited code=1[\\s\\S]*再点一次「启」/)
+    modelBehavior = 'ok'
+    await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
+    assert.match(sentTexts.at(-1), /已启用/)
+    assert.equal(sentCards.length, 1)
+    // Back to a signed-out device for the cases below.
+    await new Promise(resolve => setTimeout(resolve, 20))
+    modelBehavior = 'auth_missing'
+    await registry.refreshAllTokenSourceModels()
+    assert.equal(registry.getTokenSource('codex-sub').enabled, false)
+    usageCalls = 0
 
     // Non-credential config edits keep codex-sub disabled instead of resurrecting Codex·默认 MISS.
     config.token_sources['codex-sub'] = { display: 'Codex' }
@@ -251,6 +280,71 @@ test('devices that never installed or never logged into Codex omit Codex·默认
     } finally {
       unlinkSync(authPath)
     }
+  `
+  const result = Bun.spawnSync([process.execPath, '--preload', './src/test-preload.ts', '-e', script], {
+    cwd: process.cwd(), stdout: 'pipe', stderr: 'pipe',
+  })
+  expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
+})
+
+test('a dead login stays visible as its own account and names the command that repairs it', () => {
+  const script = `
+    import { mock } from 'bun:test'
+    import assert from 'node:assert/strict'
+    import { mkdirSync, writeFileSync } from 'node:fs'
+    import { join } from 'node:path'
+    const NATIVE = 'Codex 模型查询失败（已尝试 1 次）：Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again. (code -32603)'
+    let failure
+    const models = await import('./src/token-source-models')
+    mock.module('./src/token-source-models', () => ({ ...models, fetchCodexModels: async () => {
+      if (failure) throw failure
+      return [{ model: 'test-model', display: 'Test', efforts: ['high'], defaultEffort: 'high' }]
+    } }))
+    const { config } = await import('./src/config')
+    config.token_sources = { glm: { auth_token: '', base_url: '' }, 'claude-sub': { enabled: false } }
+    const { codexAccounts } = await import('./src/codex-accounts')
+    const registry = await import('./src/token-source')
+    const { buildTokenSourcesFromConfig } = await import('./src/token-source-builtins')
+    const { readUsageForDisplay } = await import('./src/usage')
+    const { readAllAccountUsage } = await import('./src/account-usage')
+    const named = codexAccounts.ensure('工作 Pro')
+    for (const id of ['default', named.id]) {
+      mkdirSync(codexAccounts.home(id), { recursive: true })
+      writeFileSync(join(codexAccounts.home(id), 'auth.json'), '{"tokens":{"account_id":"acct"}}')
+    }
+    buildTokenSourcesFromConfig()
+    const source = id => registry.getTokenSourceForAccount('codex-sub', id)
+    const refresh = () => Promise.allSettled([source('default').refreshModels(), source(named.id).refreshModels()])
+    // Both shapes a finished login has: the native verdict, and an account that reads back empty although it is saved.
+    for (const [error, detail] of [[new Error(NATIVE), NATIVE],
+      [Object.assign(new Error('Codex 读不到已保存的登录'), { code: 'CODEX_LOGIN_EXPIRED' }), 'Codex 读不到已保存的登录']]) {
+      failure = undefined
+      await refresh()
+      assert.equal(source(named.id).modelCatalogState.status, 'ready')
+      failure = error
+      await refresh()
+      for (const [id, command] of [['default', 'codex-login'], [named.id, 'codex-login 工作 Pro']]) {
+        assert.equal(source(id).enabled, true)
+        const reason = '登录已失效，发送 ' + command + ' 重新登录（' + detail + '）'
+        assert.equal(source(id).modelCatalogState.status, 'failed')
+        assert.equal(source(id).modelCatalogState.error, reason)
+        assert.equal(source(id).models.length, 0)
+        assert.deepEqual(await readUsageForDisplay(id), { state: 'auth_failed', reason })
+      }
+      const rows = await readAllAccountUsage()
+      assert.deepEqual(rows.map(row => [row.label, row.usage.state, row.usage.loginExpired, row.usage.reason]), [
+        ['Codex·默认', 'no_credentials', true, '登录已失效，发送 codex-login 重新登录（' + detail + '）'],
+        ['Codex·工作 Pro', 'no_credentials', true, '登录已失效，发送 codex-login 工作 Pro 重新登录（' + detail + '）'],
+      ])
+    }
+    // Any other failure is no verdict on the login.
+    failure = new Error('Codex 模型查询失败（已尝试 3 次）：HTTP 503')
+    codexAccounts.recordLogin(named.id, null)
+    buildTokenSourcesFromConfig()
+    await assert.rejects(source(named.id).refreshModels(), /HTTP 503/)
+    assert.equal(source(named.id).modelCatalogState.error, failure.message)
+    assert.equal((await readUsageForDisplay(named.id)).state, 'network')
+    process.exit(0)
   `
   const result = Bun.spawnSync([process.execPath, '--preload', './src/test-preload.ts', '-e', script], {
     cwd: process.cwd(), stdout: 'pipe', stderr: 'pipe',

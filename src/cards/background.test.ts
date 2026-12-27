@@ -16,6 +16,7 @@ import {
   resurrectSettled,
   isBgTerminal,
   hasActiveBgTask,
+  isAwaitedBgTask,
   splitTerminal,
   backgroundLiveSummary,
   backgroundTaskPanel,
@@ -432,6 +433,70 @@ describe('isBgTerminal / hasActiveBgTask', () => {
   })
 })
 
+describe('isAwaitedBgTask — 用户还在等的后台工作', () => {
+  test('已结束、已暂停、常驻任务与监控没有人在等，其余都算', () => {
+    const running = (over: Partial<BgTaskEntry> = {}) => mk({ id: 'x', status: 'running', ...over })
+    for (const status of ['completed', 'failed', 'killed', 'paused'] as const) {
+      expect(isAwaitedBgTask(mk({ id: 'x', status }))).toBe(false)
+    }
+    expect(isAwaitedBgTask(running({ type: 'shell', daemon: true }))).toBe(false)
+    expect(isAwaitedBgTask(running({ type: 'monitor' }))).toBe(false)
+    for (const task of [running(), running({ waiting: true }), running({ type: 'shell' }), running({ type: 'workflow' })]) {
+      expect(isAwaitedBgTask(task)).toBe(true)
+    }
+  })
+})
+
+describe('子 Agent 等待自己的后台工作 — 行保持运行中', () => {
+  const store = (over: Partial<BgTaskEntry> = {}): BgStore => ({
+    active: [mk({ id: 't1', status: 'running', startedAt: 1000, isBackgrounded: true, ...over })],
+    pending: [],
+  })
+
+  test('转入等待：不是终态，之前记下的结束时刻作废，标题写明在等', () => {
+    const s = applyBgTaskUpdated(store({ status: 'completed', endTime: 5000 }), {
+      task_id: 't1', patch: { status: 'running', waiting: true, is_backgrounded: true },
+    })
+    expect(s.active[0]).toMatchObject({ status: 'running', waiting: true, isBackgrounded: true })
+    expect(s.active[0].endTime).toBeUndefined()
+    expect(isBgTerminal(s.active[0])).toBe(false)
+    expect(backgroundTaskSummary(s.active[0])).toBe('⏳ 🤖等待自己的后台任务 · d')
+  })
+
+  test('前台子 Agent 转入等待时提升进任务卡', () => {
+    const s = applyBgTaskUpdated(
+      { active: [], pending: [mk({ id: 't1', status: 'running', startedAt: 1000 })] },
+      { task_id: 't1', patch: { waiting: true, is_backgrounded: true } },
+    )
+    expect(s.pending).toHaveLength(0)
+    expect(s.active[0]).toMatchObject({ status: 'running', waiting: true, isBackgrounded: true })
+  })
+
+  test('同一任务再次开始运行：等待结束，回到正在执行', () => {
+    const s = applyBgTaskStarted(store({ waiting: true }), { task_id: 't1', task_type: 'local_agent', description: 'd', is_backgrounded: true }, 9000)
+    expect(s.active).toHaveLength(1)
+    expect(s.active[0].status).toBe('running')
+    expect(s.active[0].waiting).toBeUndefined()
+    expect(backgroundTaskSummary(s.active[0])).toBe('⏳ 🤖正在执行 · d')
+  })
+
+  test('结算或只收到终态 patch：等待结束', () => {
+    const settled = applyBgTaskSettled(store({ waiting: true }), { task_id: 't1', status: 'completed', summary: '报告' }, 9000)
+    expect(settled.active[0]).toMatchObject({ status: 'completed', endTime: 9000, summary: '报告' })
+    expect(settled.active[0].waiting).toBeUndefined()
+    const killed = applyBgTaskUpdated(store({ waiting: true }), { task_id: 't1', patch: { status: 'killed', end_time: 9000 } })
+    expect(killed.active[0]).toMatchObject({ status: 'killed', endTime: 9000 })
+    expect(killed.active[0].waiting).toBeUndefined()
+    expect(backgroundTaskSummary(killed.active[0])).toBe('🛑 🤖已终止 · d')
+  })
+
+  test('与等待无关的 patch 不改等待状态', () => {
+    const s = applyBgTaskUpdated(store({ waiting: true }), { task_id: 't1', patch: { description: '新说明' } })
+    expect(s.active[0].waiting).toBe(true)
+    expect(s.active[0].status).toBe('running')
+  })
+})
+
 describe('任务面板：标题简洁，详情折叠', () => {
   test('短说明标题单行，展开保留错误、完整结果及最近三步', () => {
     const panel = backgroundTaskPanel(mk({
@@ -467,7 +532,7 @@ describe('任务 panel —— 标题状态+时长,展开详情', () => {
     expect(panel.element_id).toBe(BG_ELEMENTS.panel('t1'))
     expect(panel.header.title.content).toContain('Explore')
     expect(panel.header.title.content).toContain('搜索认证')
-    expect(panel.header.title.content).toContain('子 Agent正在执行')
+    expect(panel.header.title.content).toContain('⏳ 🤖正在执行')
     expect(panel.header.title.content).not.toContain('(<1m)')
   })
 
@@ -498,7 +563,7 @@ describe('任务 panel —— 标题状态+时长,展开详情', () => {
     const panel = backgroundTaskPanel(t, 53000) as any
     const title = panel.header.title.content
 
-    expect(title).toBe('⏳ 后台进程正在执行 · 后台轮询READY后立即serialize Track C')
+    expect(title).toBe('⏳正在执行 · 后台轮询READY后立即serialize Track C')
     expect(title.split('\n')).toHaveLength(1)
     expect(title).not.toContain('# desc:')
     expect(title).not.toContain('cd /Users')
@@ -597,8 +662,8 @@ describe('整卡三态', () => {
   test('标题明确区分后台命令和子 Agent', () => {
     const processPanel = backgroundTaskPanel(mk({ id: 'shell', type: 'shell', description: '构建', status: 'failed' })) as any
     const childPanel = backgroundTaskPanel(mk({ id: 'child', type: 'subagent', description: '检查', status: 'failed' })) as any
-    expect(processPanel.header.title.content).toContain('后台进程失败 · 构建')
-    expect(childPanel.header.title.content).toContain('子 Agent失败 · 检查')
+    expect(processPanel.header.title.content).toContain('❌ ⏳失败 · 构建')
+    expect(childPanel.header.title.content).toContain('❌ 🤖失败 · 检查')
   })
 
   test('正常结果完整展示，任务说明精简', () => {

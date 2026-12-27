@@ -19,6 +19,7 @@ import type { DshModel } from './dsh-protocol'
 import { config, type DeepseekHarnessConfig } from './config'
 import { fetchDeepseekBalance, fetchDeepseekModelIds } from './token-source-deepseek'
 import { modelList } from './token-source-visibility'
+import { failedModelCatalog } from './token-source-errors'
 
 export const DSH_TOKEN_SOURCE_ID = 'deepseek-harness'
 export const DSH_DEFAULT_BASE_URL = 'https://api.deepseek.com'
@@ -92,7 +93,7 @@ registerTokenSourceFactory({
           source.modelCatalogState = { status: 'ready', updatedAt: Date.now() }
         } catch (error) {
           source.models = []
-          source.modelCatalogState = { status: 'failed', updatedAt: Date.now(), error: error instanceof Error ? error.message : String(error) }
+          source.modelCatalogState = failedModelCatalog(error)
           throw error
         }
       },

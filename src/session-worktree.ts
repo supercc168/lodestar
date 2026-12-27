@@ -37,8 +37,8 @@ export function worktreeSessionDir(s: Session): string {
   return worktree.expectedWorktreePath(projectDir, projectName, slug)
 }
 
-export function spawnDeveloperInstructions(s: Session): string {
-  const base = channelInstructions()
+export function spawnDeveloperInstructions(s: Session, userMessageTool?: string | null): string {
+  const base = channelInstructions(s.currentProvider(), userMessageTool)
   const extra = worktreeExtraInstruction(s)
   return extra ? `${base}\n${extra}` : base
 }
@@ -50,8 +50,13 @@ export function delegatedAgentDeveloperInstructions(s: Session, _provider: Agent
   return worktreeExtraInstruction(s) ?? ''
 }
 
+/** 启动状态和 `hi` 里跟在后面的提示行；没有可提示的返回 null。 */
 export function worktreeInstructionLoadedNotice(s: Session): string | null {
-  return worktreeExtraInstruction(s) ? '已载入wt特殊约定' : null
+  const lines = [
+    ...(worktreeExtraInstruction(s) ? ['已载入wt特殊约定'] : []),
+    ...(worktree.gitInstalled() ? [] : ['⚠️ 没有检测到 git：wt 用不了，其他功能照常']),
+  ]
+  return lines.length ? lines.join('\n') : null
 }
 
 export function withWorktreeInstructionNotice(s: Session, text: string): string {

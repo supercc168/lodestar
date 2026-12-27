@@ -10,7 +10,7 @@ import { PassThrough } from 'node:stream'
 import { afterEach, expect, test } from 'bun:test'
 import { AGENT_INSTALLER_RECORD, AgentInstallTerminationError, installAgentPackages, terminateWindowsInstaller } from './agent-install'
 
-/** Windows CI (AGENTS.md): settle first, then assert. Bun on Windows can spin inside
+/** Windows CI (src/AGENTS.md): settle first, then assert. Bun on Windows can spin inside
  * expect(promise).rejects while the promise waits on a timer or a retry. */
 async function rejection(promise: Promise<unknown>): Promise<Error> {
   const outcome = await promise.then(() => undefined, (error: unknown) => error)
@@ -30,10 +30,10 @@ function installer() {
     kill: (_signal?: string) => { throw new Error('Windows cancellation must not kill only the npm wrapper') },
   })
   let spawns = 0
-  const calls: { args: string[]; cwd: string }[] = []
+  const calls: { args: string[]; cwd: string; env: NodeJS.ProcessEnv }[] = []
   const spawn = ((command: string, args: string[], options: any) => {
     spawns++
-    calls.push({ args, cwd: options.cwd })
+    calls.push({ args, cwd: options.cwd, env: options.env })
     expect(command).toBe('npm')
     expect(args).toContain('--prefix')
     expect(options.shell).toBe(false)
@@ -155,6 +155,49 @@ test('npm receives the same physical root for prefix and cwd when installation u
   expect(call.cwd).toBe(realpathSync(h.directory))
   expect(call.args[call.args.indexOf('--prefix') + 1]).toBe(call.cwd)
   expect(call.cwd).not.toBe(alias)
+})
+
+test('a successful install names the packages whose install scripts npm 12 skipped', async () => {
+  const h = installer()
+  const installing = installAgentPackages(h.directory, undefined, { spawn: h.spawn })
+  h.child.stdout.write('added 664 packages in 47s\n')
+  h.child.stderr.write([
+    'npm warn deprecated node-domexception@1.0.0: Use your platform\'s native DOMException instead',
+    'npm warn install-scripts 2 packages had install scripts blocked because they are not covered by allowScripts:',
+    'npm warn install-scripts   @scope/new-helper@0.3.0-rc.2 (postinstall: node scripts/setup.mjs)',
+    'npm warn install-scripts   native@1.2.0-beta.15 (install: node scripts/prebuild.js || node-gyp rebuild; postinstall: node x.js)',
+    'npm warn install-scripts',
+    'npm warn install-scripts Run `npm install-scripts ls` to review, or `npm install-scripts approve <pkg>` to allow.',
+    '',
+  ].join('\n'))
+  h.child.emit('close', 0, null)
+  expect(await installing).toEqual(['@scope/new-helper@0.3.0-rc.2', 'native@1.2.0-beta.15'])
+
+  const quiet = installer()
+  const older = installAgentPackages(quiet.directory, undefined, { spawn: quiet.spawn })
+  quiet.child.stdout.write('added 107 packages in 9s\n')
+  quiet.child.emit('close', 0, null)
+  expect(await older).toEqual([])
+})
+
+test('an allow-scripts setting meant for global installs does not reach the project install', async () => {
+  const names = ['npm_config_allow_scripts', 'NPM_CONFIG_ALLOW_SCRIPTS', 'npm_config_allow-scripts', 'npm_config_strict_allow_scripts']
+  const saved = names.map(name => [name, process.env[name]] as const)
+  try {
+    for (const name of names) process.env[name] = 'true'
+    const h = installer()
+    const installing = installAgentPackages(h.directory, undefined, { spawn: h.spawn })
+    h.child.emit('close', 0, null)
+    await installing
+    const env = h.calls[0]!.env
+    expect(Object.keys(env).filter(name => /allow[-_]scripts$/i.test(name))).toEqual(['npm_config_strict_allow_scripts'])
+    expect(env.PATH ?? env.Path).toBe(process.env.PATH ?? process.env.Path)
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  }
 })
 
 test('a missing installation directory fails before npm starts', async () => {

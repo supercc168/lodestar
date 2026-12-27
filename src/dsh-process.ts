@@ -29,7 +29,7 @@ import type { ConversationLaunch } from './conversation'
 import { validateConversationLaunch } from './conversation'
 import type { ProjectProfile } from './config'
 import { scrubAgentHostEnv } from './agent-env'
-import { DshRuntime, type DshRuntimeOptions } from './dsh-runtime'
+import { DshRpcError, DshRuntime, type DshRuntimeOptions } from './dsh-runtime'
 import type { DshModel, DshNotification } from './dsh-protocol'
 import { log, logError } from './log'
 
@@ -42,6 +42,8 @@ export interface DshSpawnOptions {
   developerInstructions?: string
   allowDelegation?: boolean
   allowUserInput?: boolean
+  /** 只问一句话（起群名备注）：不给任何工具。 */
+  textOnly?: boolean
   profile?: ProjectProfile
   managedSkillPluginPath?: string
   hostEnv?: Record<string, string | undefined>
@@ -72,7 +74,7 @@ function imageMediaType(bytes: Buffer): string {
   const signature = bytes.subarray(0, 12).toString('ascii')
   if (signature.startsWith('GIF87a') || signature.startsWith('GIF89a')) return 'image/gif'
   if (bytes.length >= 12 && signature.startsWith('RIFF') && signature.slice(8, 12) === 'WEBP') return 'image/webp'
-  throw new Error('DSH image input has unsupported or invalid raster bytes')
+  throw new Error('文件内容不是 PNG、JPEG、GIF 或 WebP 图片')
 }
 
 /** Maps the native Harness events to Lodestar's existing session/card contract. */
@@ -168,7 +170,7 @@ export class DshProcess extends EventEmitter implements AgentProcess {
         developerInstructions: this.opts.developerInstructions ?? '',
         allowDelegation: this.opts.allowDelegation !== false,
         allowUserInput: this.opts.allowUserInput !== false,
-        ...(this.opts.profile?.tools ? { allowedTools: this.opts.profile.tools.split(',').map(t => {
+        ...(this.opts.textOnly ? { allowedTools: [] } : this.opts.profile?.tools ? { allowedTools: this.opts.profile.tools.split(',').map(t => {
           const name = t.trim(); return Object.keys(toolAliases).find(key => toolAliases[key] === name) ?? name
         }) } : {}),
       })
@@ -201,17 +203,7 @@ export class DshProcess extends EventEmitter implements AgentProcess {
     const imageExtensions = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif'])
     for (const path of referenced) {
       if (!imageExtensions.has(extname(path).toLowerCase())) continue
-      let bytes: Buffer
-      try {
-        bytes = await readFile(path)
-      } catch (error) {
-        // 显式 files 保持 fail loud;文本推导出的引用读不到就跳过(附 error
-        // 事件)—— 否则一条含失效 [file: …] 标记的普通文本会经 fail() 终态
-        // 杀掉整个会话,用户只能 restart。
-        if (files.includes(path)) throw error
-        this.emit('error', new Error(`DSH image reference skipped: ${path}`))
-        continue
-      }
+      const bytes = await readFile(path)
       content.push({ type: 'image', mediaType: imageMediaType(bytes), name: basename(path), data: bytes.toString('base64') })
     }
     return content
@@ -221,25 +213,38 @@ export class DshProcess extends EventEmitter implements AgentProcess {
     if (files.some(file => !isAbsolute(file))) return { kind: 'rejected', provider: 'dsh', error: new Error('DSH file inputs must use absolute paths') }
     if (this.terminalError) return { kind: 'rejected', provider: 'dsh', error: this.terminalError }
     const generation = this.inputGeneration
+    // A stop bumps the generation: the turn the user cancelled must not start.
+    const cancelled = () => this.closing || generation !== this.inputGeneration
     this.pendingInputs++
     void this.initializationPromise().then(async () => {
-      // A stop bumps the generation and clears the turn. A prompt that was only
-      // waiting for session/open must not start the turn the user cancelled.
-      if (this.closing || generation !== this.inputGeneration) return
-      const content = await this.inputContent((metadata?.contextPrefix ?? '') + text, files)
-      if (this.closing || generation !== this.inputGeneration) return
-      await this.runtime.request('session/prompt', {
-        mode: 'auto', content,
-      })
+      if (cancelled()) { this.settleUnstarted(); return }
+      let content: object[]
+      try { content = await this.inputContent((metadata?.contextPrefix ?? '') + text, files) }
+      catch (error) { this.settleUnstarted(cancelled() ? undefined : new Error(`图片附件无法读取：${error instanceof Error ? error.message : String(error)}`)); return }
+      if (cancelled()) { this.settleUnstarted(); return }
+      try { await this.runtime.request('session/prompt', { mode: 'auto', content }) }
+      catch (error) {
+        if (cancelled()) { this.settleUnstarted(); return }
+        // The child refused this input (a model without image support, a malformed image); the session is intact.
+        if (!(error instanceof DshRpcError)) throw error
+        this.settleUnstarted(new Error(error.detail))
+      }
     }).catch(error => {
       // Cancellation during startup is the user's stop, not a backend failure.
-      if (this.closing || generation !== this.inputGeneration) return
+      if (cancelled()) { this.settleUnstarted(); return }
       this.fail(error)
     }).finally(() => {
       // reject 路径此前不减计数(fail() 终态后无可见影响,但对称性要靠 finally)。
       this.pendingInputs--
     })
     return { kind: 'queued', provider: 'dsh' }
+  }
+  /** The input ended before a native turn started, so DSH reports no end for it. Session has already opened a card
+   * and waits for exactly one result: without it the card stays open, or a stop swallows the next turn's result. */
+  private settleUnstarted(error?: Error): void {
+    if (this.closing) return
+    this.lastResult = { ...emptyResult(), subtype: error ? 'input_rejected' : 'interrupted', is_error: !!error }
+    this.safeEmit('result', { ...this.lastResult, ...(error ? { error: error.message, errors: [error.message] } : {}), checkpoint: null })
   }
   async steerUserText(text: string, files: string[] = [], inputId: string = randomUUID()): Promise<boolean> {
     if (!this.isAlive() || this.closing) throw new Error('DSH process is closed')

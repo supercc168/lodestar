@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { sync } from 'cross-spawn'
 import ts from 'typescript'
+import { FEISHU_APP_NEEDS } from './feishu-app-setup'
 import { isCodexChatGPTLoggedIn } from './setup'
 
 const temporary: string[] = []
@@ -65,6 +66,34 @@ test('the setup guide tells a new app to subscribe every event the daemon regist
   expect(registered.sort()).toEqual([
     'card.action.trigger', 'im.chat.disbanded_v1', 'im.chat.member.user.deleted_v1', 'im.message.receive_v1',
   ])
+  // 扫码配置的应用也要订阅同样的事件和回调。
+  expect([...FEISHU_APP_NEEDS.events, ...FEISHU_APP_NEEDS.callbacks].sort()).toEqual(registered)
   const guide = readFileSync(join(root, 'src/setup.ts'), 'utf8')
   for (const event of registered) expect(guide).toContain('${C.bold}' + event + '${C.reset}')
 })
+
+test('a step that fails ends the wizard instead of leaving the window waiting', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lodestar-setup-'))
+  temporary.push(root)
+  const script = join(root, 'wizard.ts')
+  // 管道当终端用，并一直开着：和真实窗口一样，输入只会由向导自己关闭。
+  await writeFile(script, `
+Object.defineProperty(process.stdin, 'isTTY', { value: true })
+const { runCli } = await import(${JSON.stringify(fileURLToPath(new URL('./cli-main.ts', import.meta.url)))})
+process.exitCode = await runCli(['setup'])
+`)
+  // 第一步要联网更新 Claude Code；不支持的代理让它在发出请求前就失败。
+  const unsupported = 'socks5://127.0.0.1:9'
+  const wizard = Bun.spawn([process.execPath, script], {
+    env: { ...process.env, LODESTAR_CONFIG: join(root, 'config.toml'), LODESTAR_DATA_DIR: join(root, 'data'),
+      HTTPS_PROXY: unsupported, https_proxy: unsupported, NO_PROXY: '', no_proxy: '' },
+    stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
+  })
+  try {
+    wizard.stdin.write('\n')
+    wizard.stdin.flush()
+    const ended = await Promise.race([wizard.exited, Bun.sleep(8_000).then(() => 'still waiting')])
+    expect(ended).toBe(1)
+    expect(await new Response(wizard.stderr).text()).toContain('lodestar setup: network proxy:')
+  } finally { wizard.kill() }
+}, 15_000)

@@ -7,6 +7,7 @@ import {
 import { feishuErrorDetails, formatFeishuError, redactMemberIds, redactPersonIdentifiers } from './feishu-errors'
 import { PerKeyActor } from './card-action-runtime'
 import { withChatMessageOrder } from './chat-message-order'
+import { SerialQueue } from './serial-queue'
 /**
  * Feishu (Lark) primitives: Lark client, tenant token cache, chat
  * directory, sendText/sendCard, reactions, attachment download, project
@@ -17,7 +18,6 @@ import { withChatMessageOrder } from './chat-message-order'
 
 import * as lark from '@larksuiteoapi/node-sdk'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { execSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { constants, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { open, type FileHandle } from 'node:fs/promises'
@@ -47,12 +47,14 @@ import {
 import { formatLogDiagnostic, log, logDiagnostic, logError, type NoticeType } from './log'
 import { attachmentDir } from './attachments'
 import { sessionActivity } from './session-activity'
+import { setAutoBtw } from './auto-btw'
 import { sync as spawnSync } from 'cross-spawn'
 import { codexAccounts, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
 import { scrubAgentHostEnv } from './agent-env'
-import { writeJsonStateAtomic } from './state-store'
+import { keepUnreadableState, writeJsonStateAtomic } from './state-store'
 import { profileForWorkspace, resolveWorkspaceDir } from './workspace'
 import { SESSION_NAME_MAX, mainSessionName, normalizeTempRole, stripTempSuffix, tempProjectName, tempRoleChatName } from './session-name'
+import { initProjectRepository } from './worktree'
 import { CARD_JSON_MAX_BYTES, neutralizeMarkdownImagesInCard, sanitizeMarkdownForCardKit } from './cards/elements'
 import {
   validateConversationLaunch,
@@ -116,7 +118,9 @@ export function loadTempSessionLeases(): void {
       })
     }
   } catch (error: any) {
-    if (error?.code !== 'ENOENT') logError('feishu temporary-session leases load failed', error)
+    if (error?.code === 'ENOENT') return
+    logError('feishu temporary-session leases load failed', error)
+    keepUnreadableState(TEMP_SESSION_LEASES_FILE, error, '临时群登记')
   }
 }
 
@@ -193,14 +197,16 @@ const sdkRequest: SdkHttp['request'] = async <T = any, R = T, D = any>(options: 
     await waitForMessageSlot(chatId, recovery)
     cancel?.throwIfAborted()
   }
-  const timeout = recovery?.timeoutMs(RAW_FETCH_TIMEOUT_MS)
-  const signal = timeout === undefined ? undefined : AbortSignal.timeout(timeout)
+  // Axios itself never gives up on a connection that stays open without an answer, and callers outside a
+  // recovery window hold their chat's queue meanwhile. A window only shortens the limit to the time left.
+  const timeout = recovery ? recovery.timeoutMs(RAW_FETCH_TIMEOUT_MS) : RAW_FETCH_TIMEOUT_MS
+  const signal = AbortSignal.timeout(timeout)
   try {
     // Use the original transport so the SDK's default options and request
     // interceptors (including its User-Agent) remain unchanged.
     const response = await lark.defaultHttpInstance.request({
       ...options,
-      ...(timeout === undefined ? {} : { timeout, signal }),
+      timeout, signal,
       $return_headers: true,
     } as any) as any
     const details = feishuErrorDetails({ data: response.data, headers: response.headers })
@@ -219,7 +225,7 @@ const sdkRequest: SdkHttp['request'] = async <T = any, R = T, D = any>(options: 
     }
     return ((options as any).$return_headers ? response : response.data) as R
   } catch (error) {
-    if (signal?.aborted && signal.reason?.name === 'TimeoutError') throw signal.reason
+    if (signal.aborted && signal.reason?.name === 'TimeoutError') throw signal.reason
     // Preserve the SDK/Axios object, including permission scopes and retry data.
     if (error instanceof Error) {
       const details = feishuErrorDetails(error)
@@ -360,11 +366,14 @@ export const preferredChatForSession = new Map<string, string>()
 export function loadSessionChatMap(): void {
   try {
     const obj = JSON.parse(readFileSync(SESSION_CHAT_MAP_FILE, 'utf8'))
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('chat map must contain an object')
     for (const [name, id] of Object.entries(obj)) {
       if (typeof id === 'string') preferredChatForSession.set(name, id)
     }
   } catch (e: any) {
-    if (e?.code !== 'ENOENT') logError('feishu chat bindings load failed', e)
+    if (e?.code === 'ENOENT') return
+    logError('feishu chat bindings load failed', e)
+    keepUnreadableState(SESSION_CHAT_MAP_FILE, e, '各项目绑定的群')
   }
 }
 
@@ -487,7 +496,9 @@ export function loadSessionResumeMap(): void {
       }
     }
   } catch (e: any) {
-    if (e?.code !== 'ENOENT') logError('feishu resume bindings load failed', e)
+    if (e?.code === 'ENOENT') return
+    logError('feishu resume bindings load failed', e)
+    keepUnreadableState(SESSION_RESUME_MAP_FILE, e, '各群上次对话的位置')
   }
 }
 
@@ -914,7 +925,9 @@ export function loadSessionTurnsMap(): void {
     if (scrubbed) saveSessionTurnsMapChecked()
   } catch (e: any) {
     // ENOENT(首次启动无文件)静默;其他(JSON 损坏等)要暴露,符合 no-fallbacks。
-    if (e?.code !== 'ENOENT') logError('feishu turn anchors load failed', e)
+    if (e?.code === 'ENOENT') return
+    logError('feishu turn anchors load failed', e)
+    keepUnreadableState(SESSION_TURNS_MAP_FILE, e, ' fk、bk 用的历史轮次')
   }
 }
 
@@ -1082,6 +1095,7 @@ const selectedModelByName = new Map<string, SessionModelSelection>()
 export function loadSessionModelMap(): void {
   try {
     const obj = JSON.parse(readFileSync(SESSION_MODEL_MAP_FILE, 'utf8'))
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('model map must contain an object')
     for (const [name, selection] of Object.entries(obj)) {
       if (typeof selection === 'string' && selection.trim()) {
         selectedModelByName.set(name, {
@@ -1120,7 +1134,9 @@ export function loadSessionModelMap(): void {
       })
     }
   } catch (e: any) {
-    if (e?.code !== 'ENOENT') logError('feishu model bindings load failed', e)
+    if (e?.code === 'ENOENT') return
+    logError('feishu model bindings load failed', e)
+    keepUnreadableState(SESSION_MODEL_MAP_FILE, e, '各群选用的模型和账号')
   }
 }
 
@@ -1218,6 +1234,7 @@ export function clearSessionConversationState(sessionName: string, chatIdHint?: 
     // The activity store is a separate file; drop the chat timestamp before
     // the map writes so a permanently deleted conversation leaves no residue.
     if (activityChatId) sessionActivity.forget(activityChatId)
+    setAutoBtw(sessionName, false)
     saveSessionChatMapChecked()
     saveSessionResumeMapChecked()
     saveSessionModelMapChecked()
@@ -1456,6 +1473,23 @@ function chatCreateData(sessionName: string, userOpenId: string, ownerOpenId?: s
   }
 }
 
+/** 发出建群请求，返回新群 ID。超时不等于没建成：飞书可能已经处理，只是应答没有回来，如实告诉用户。 */
+async function requestChatCreate(sessionName: string, userOpenId: string, ownerOpenId?: string): Promise<string> {
+  const res = await client.im.chat.create({
+    params: { user_id_type: 'open_id', uuid: randomUUID() },
+    data: chatCreateData(sessionName, userOpenId, ownerOpenId),
+  }).catch((error: unknown) => {
+    // The request signal and Axios both time the same limit; either may fire first.
+    const { name, code } = error as { name?: unknown; code?: unknown }
+    if (name !== 'TimeoutError' && code !== 'ECONNABORTED') throw error
+    throw new Error('飞书没有及时回应建群请求，群可能已经建好；请先看看飞书里有没有这个群，没有再重试', { cause: error })
+  })
+  if (res.code && res.code !== 0) throw sdkApiError('feishu chat.create', res)
+  const chatId = res.data?.chat_id
+  if (!chatId) throw new Error('feishu chat.create returned no chat_id')
+  return chatId
+}
+
 const TEMP_OWNER_REQUIREMENT = '外部联系人新建的群须由本企业成员当群主'
 const TEMP_OWNER_REMEDY = '请把当前群转让给本企业成员后重试，或由本企业成员发起。'
 
@@ -1527,15 +1561,7 @@ export async function ensureChatForSession(
   // 这里只会建一个仅含外部用户的内部群——与本意相反，宁可报错让用户重试。
   if (joinOnly) throw new Error(`同名群已不存在，请重试：${sessionName}`)
 
-  const res = await client.im.chat.create({
-    params: { user_id_type: 'open_id', uuid: randomUUID() },
-    data: chatCreateData(sessionName, userOpenId, ownerOpenId),
-  })
-  if (res.code && res.code !== 0) {
-    throw sdkApiError('feishu chat.create', res)
-  }
-  const chatId = res.data?.chat_id
-  if (!chatId) throw new Error('feishu chat.create returned no chat_id')
+  const chatId = await requestChatCreate(sessionName, userOpenId, ownerOpenId)
   chatNameCache.set(chatId, sessionName)
   bindSessionToChat(sessionName, chatId)
   return { chatId, created: true, joined: true }
@@ -1555,18 +1581,7 @@ export async function createTempChatForSession(
   const existing = await findNormalChatIdByName(sessionName)
   if (existing) throw new Error(`temporary group name already exists: ${sessionName}`)
   const hint = externalGroupHint(userOpenId, ownerOpenId, null, externalRequester)
-  const res = await withTempChatErrors(hint, async () => {
-    const res = await client.im.chat.create({
-      params: { user_id_type: 'open_id', uuid: randomUUID() },
-      data: chatCreateData(sessionName, userOpenId, ownerOpenId),
-    })
-    if (res.code && res.code !== 0) {
-      throw sdkApiError('feishu chat.create', res)
-    }
-    return res
-  })
-  const chatId = res.data?.chat_id
-  if (!chatId) throw new Error('feishu chat.create returned no chat_id')
+  const chatId = await withTempChatErrors(hint, () => requestChatCreate(sessionName, userOpenId, ownerOpenId))
   chatNameCache.set(chatId, sessionName)
   bindSessionToChat(sessionName, chatId)
   return { chatId, created: true, joined: true }
@@ -2226,6 +2241,50 @@ export async function sendTextRaw(chatId: string, text: string): Promise<string 
   })
 }
 
+/** 把一条消息原样转发到另一个群（机器人须在两边）。飞书明确拒绝（类型不能转发、已撤回、防泄密群）时立即返回 null。 */
+async function forwardMessage(messageId: string, chatId: string, onFailure: (error: unknown) => void): Promise<string | null> {
+  return withChatMessageOrder(chatId, async () => {
+    const recovery = new FeishuRecoveryWindow(20_000, 2)
+    // 重试沿用同一个 uuid，由飞书去重，不会转发两次。
+    const query = `receive_id_type=chat_id&uuid=${randomUUID()}`
+    try {
+      return await withFeishuRetry('forwardMessage', async () => {
+        const token = await getTenantToken(recovery)
+        await waitForMessageSlot(chatId, recovery)
+        const json = await fetchFeishuJson(`${OPEN_API_BASE}/im/v1/messages/${encodeURIComponent(messageId)}/forward?${query}`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ receive_id: chatId }),
+          signal: AbortSignal.timeout(recovery.timeoutMs(RAW_FETCH_TIMEOUT_MS)),
+        }, 'forwardMessage')
+        const id = json.data?.message_id
+        if (!isFeishuPathId(id)) throw new Error('forwardMessage message_id MISS')
+        return id as string
+      }, { recovery })
+    } catch (error) {
+      onFailure(error)
+      return null
+    } // withFeishuRetry logs the final error.
+  })
+}
+
+/** 自动 BTW：新群的第一条消息是需求原文。逐条原样转发，图片和文件也在；有一条转发不了就改发原文文字和附件名。 */
+export async function postRequirement(
+  chatId: string, { text, files, messageIds }: { text: string; files: readonly string[]; messageIds: readonly string[] },
+): Promise<void> {
+  let failure: unknown
+  let forwarded = messageIds.length > 0
+  for (const id of messageIds) {
+    if (await forwardMessage(id, chatId, error => { failure = error })) continue
+    forwarded = false
+    break
+  }
+  // 附件存盘时在原文件名前加了「时间戳-UUID-」（`downloadAttachment`）。
+  const original = [...files.map(file => `[附件] ${basename(file).replace(/^\d+-[0-9a-f-]{36}-/, '')}`), text].filter(Boolean).join('\n')
+  if (forwarded || await sendText(chatId, original, error => { failure = error })) return
+  throw new Error(`需求原文没有发到新群：${failure instanceof Error ? failure.message : String(failure)}`)
+}
+
 // ── Reactions ──────────────────────────────────────────────────────────
 /** Add an emoji reaction. Returns the new reaction_id on success (needed
  * to delete the reaction later via {@link deleteReaction}) or null on
@@ -2300,7 +2359,7 @@ export async function urgentApp(
     const body = JSON.stringify({ user_id_list: openIds })
     const json = await withFeishuRetry('urgentApp', async () => {
       const token = await getTenantToken()
-      // 等待令牌或重试期间，后续轮次可能已经接手汇报。过时的加急不再发送。
+      // 等待令牌或重试期间，问题可能已答完、会话可能已停止。过时的加急不再发送。
       if (stillRelevant && !stillRelevant()) return null
       fields.attempt++
       return fetchFeishuJson(url, {
@@ -2572,6 +2631,8 @@ export async function downloadAttachment(
 // 飞书图片接口（/im/v1/images）单图上限 10 MB；超过 10 MB、不超过 30 MB 的图片改走文件接口（/im/v1/files）；超过 30 MB 由 Session 路由到云空间。
 export const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
 export const MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+/** 超过这个大小的附件排队传；走图片接口的图片不排队。 */
+export const QUEUED_UPLOAD_BYTES = 5 * 1024 * 1024
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp', '.tiff', '.tif', '.ico'])
 
 function looksLikeImage(filePath: string): boolean {
@@ -2612,6 +2673,28 @@ async function readUploadFile(filePath: string, maxBytes = MAX_UPLOAD_BYTES): Pr
   } finally { await handle.close() }
 }
 
+const largeUploads = new SerialQueue()
+/** 队里最近一次传成功的时间。 */
+let largeUploadedAt = 0
+
+/**
+ * 大附件在整个 daemon 里排一条队，一次传一个：上行慢时一起传会平分带宽，个个传到单次超时又从头再来，最后一个都发不出。
+ * 每次请求占一个位置，失败后重新排到队尾，传不动的文件不会一直挡住后面的。轮到了才计单次超时；恢复窗口从第一次
+ * 轮到、或队里最近一次有文件传成功算起，所以排队再久也不会超时，网络真不通时各文件仍各自按窗口报失败，不会逐个拖下去。
+ */
+function queuedUpload(
+  upload: (recovery: FeishuRecoveryWindow) => Promise<string>, signal?: AbortSignal,
+): (recovery: FeishuRecoveryWindow) => Promise<string> {
+  let startedAt = 0
+  return recovery => largeUploads.run(async () => {
+    startedAt ||= Date.now()
+    recovery.restart(Math.max(startedAt, largeUploadedAt))
+    const key = await upload(recovery)
+    largeUploadedAt = Date.now()
+    return key
+  }, signal)
+}
+
 async function uploadMultipart(
   filePath: string, type: 'image' | 'file', file: Blob, signal?: AbortSignal, inline = false,
 ): Promise<string> {
@@ -2647,7 +2730,8 @@ async function uploadMultipart(
   if (inline) return withOutputRecovery(`${label} ${filePath}`, upload, signal)
   // Unlike message/card recovery, rejected uploads must report immediately
   // instead of waiting out the entire long upload window.
-  return withAttachmentRecovery(`${label} ${filePath}`, upload, signal)
+  const queued = type === 'file' && file.size > QUEUED_UPLOAD_BYTES
+  return withAttachmentRecovery(`${label} ${filePath}`, queued ? queuedUpload(upload, signal) : upload, signal)
 }
 
 /** Upload a local image for embedding inside a Card Kit card. Returns the
@@ -2740,9 +2824,9 @@ export async function uploadAndSend(chatId: string, filePath: string, signal?: A
 // Bootstrap ~/{name}: create the directory and `git init`. Codex project trust
 // is passed per launch with `-c` (codex-process.ts); it must not be accumulated
 // in the shared ~/.codex/config.toml, which the backend Agent can read.
-export function provisionProject(workDir: string): void {
+export async function provisionProject(workDir: string): Promise<void> {
   mkdirSync(workDir, { recursive: true })
-  try { execSync('git init -q', { cwd: workDir, stdio: 'ignore' }) } catch {}
+  await initProjectRepository(workDir)
 }
 
 export function isOpenAIChatGPTAuthenticated(accountId = DEFAULT_CODEX_ACCOUNT): boolean {

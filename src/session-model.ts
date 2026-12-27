@@ -6,6 +6,7 @@ import { isCodexReasoningEffort } from './codex-process'
 import {
   DSH_BOOTSTRAP_EFFORT,
   ModelSettingsUpdateError,
+  PERSISTENT_EFFORT,
   agentProviderLabel,
   isAgentProvider,
   isAgyReasoningEffort,
@@ -494,7 +495,8 @@ function modelChoicesFor(s: Session, ts: TokenSource, entries = ts.models): card
       selected,
       efforts: m.efforts.map(e => ({
         effort: e,
-        description: e === 'default' ? '模型未提供 effort 档位，使用模型原生行为。' : '',
+        description: e === 'default' ? '模型未提供 effort 档位，使用模型原生行为。'
+          : e === PERSISTENT_EFFORT ? '持续模式：交出结果后继续检查和改进，没事做时休眠，要停发 stop。用量会明显增加。' : '',
         isDefault: e === m.defaultEffort,
         selected: selected && curEffort === e,
       })),

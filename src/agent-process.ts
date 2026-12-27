@@ -52,6 +52,9 @@ export function isAgyReasoningEffort(value: unknown): value is AgyReasoningEffor
   return value === 'default' || typeof value === 'string' && (AGY_REASONING_EFFORTS as readonly string[]).includes(value)
 }
 export type AgentReasoningEffort = CodexReasoningEffort | ClaudeReasoningEffort | DshReasoningEffort | AgyReasoningEffort
+/** Codex 的持续模式：交出结果后这一轮不结束，继续检查和改进，没事做时休眠。和 ultra 是同一个设置的两档，只能选一个。
+ * 只有主会话能选，而且要订阅目录为该模型列出它：中转站不认它发出的参数，补录的模型无从确认，委派的调用方在等结果。 */
+export const PERSISTENT_EFFORT = 'persistent'
 
 /** 控制台额度数据源。
  * - codex: ChatGPT 登录窗口或 Codex 第三方 /v1/usage
@@ -112,6 +115,14 @@ export interface ModelRefusalNotice {
   uuid: string | null
   /** 原生 `retracted_message_uuids`：本次降级撤回的消息（含被取代的上一条降级通知）。 */
   retracted: string[]
+}
+
+/** Codex `model/rerouted`：这一轮实际由 `toModel` 回答，会话设置的模型不变；原生每轮至多报一次。 */
+export interface ModelReroutedNotice {
+  fromModel: string
+  toModel: string
+  /** 原生给的原因，目前只有 `highRiskCyberActivity`（上游只要回报了别的模型名就这么写，中转站也一样）。 */
+  reason: string | null
 }
 
 /** A Codex retry keeps the logical task open while waiting or reconnecting. */
@@ -194,6 +205,8 @@ export interface AgentProcess extends EventEmitter {
    *  stopIdleMismatchedProcess 据此判定跨 source 切换要杀进程换 env(同 provider 也要杀)。
    *  null 仅用于不绑定来源的底层协议或控制查询。 */
   readonly tokenSourceId: string | null
+  /** Claude only：这个进程给了模型一个工具，把话原样发给用户（`claude-user-message.ts`）；内容以 `assistant_text` 到达。 */
+  readonly userMessageTool?: string | null
   sessionId: string | null
   lastAssistantUuid: string | null
   /** Canonical completed turn id when the backend exposes turn-granular forks (Codex). */
@@ -247,6 +260,9 @@ export interface AgentProcess extends EventEmitter {
    * The visible turn's trigger lets a backend distinguish an autonomous
    * turn claimed by Session from an otherwise idle initialization. */
   steerUserText?(text: string, files?: string[], inputId?: string, trigger?: AgentTurnTrigger): Promise<boolean>
+  /** Claude only: a native turn is running that no input of ours started (cross-session message, task
+   * notification, timer). `sendUserText` would abort it; `steerUserText` lets it take the input. */
+  hasAutonomousTurn?(): boolean
   sendInterrupt(): void
   /** Distinguish local preprocessing from a submitted native turn on stop. */
   hasPendingNativeTurn?(): boolean
@@ -309,8 +325,15 @@ export type AgentProcessEventMap = {
    * this boundary share one card, even when delivered in separate RPC frames. */
   input_batch_end: { itemId: string }
   thinking_progress: { estimatedTokens: number }
+  /** Codex only：主 Agent 用原生休眠工具等一段时间（`durationMs` 读不到时为 null）。到点或收到新消息就醒，随后是 `sleep_ended`。 */
+  sleep_started: { id: string; durationMs: number | null }
+  sleep_ended: { id: string }
   /** Claude only：安全分类器拦截了一次回复（见 ModelRefusalNotice）。 */
   model_refusal: ModelRefusalNotice
+  /** Claude only：磁盘写满或配额用完，有对话记录没存下来，续接后会缺这一段。原生在退出前才报告。 */
+  session_writes_lost: { errorCode: string | null }
+  /** Codex only：上游换了模型来回答这一轮（见 ModelReroutedNotice）。 */
+  model_rerouted: ModelReroutedNotice
   /** Selection succeeded; diagnostics describe unused accounts and are for logs, not proactive alerts. */
   codex_account_changed: { accountId: string; previousAccountId: string | null; diagnostics: string[] }
   token_usage: TokenUsageUpdated
@@ -347,8 +370,6 @@ export type AgentProcessEventMap = {
   bg_task_progress: BgTaskProgressEvent
   bg_task_updated: BgTaskUpdatedEvent
   bg_task_settled: BgTaskSettledEvent
-  /** Antigravity 在回合外已开始处理结果，但还没有可用于开卡的正文或工具。 */
-  background_wake_activity: void
   /** Claude SDK `background_tasks_changed` 电平快照（当前存活的全部后台任务 ID）：用于清理漏掉结算事件的僵尸后台项。 */
   bg_tasks_level: { activeTaskIds: string[] }
   /** 子 agent 过程步骤(codex: 子线程 item 按 thread_id 归属;claude 走

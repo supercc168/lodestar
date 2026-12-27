@@ -91,6 +91,7 @@ describe('renderTeXToPNG native CJK', () => {
     expect(result!.png.length).toBeGreaterThan(1_000)
     expect(result!.width).toBeLessThanOrEqual(__test.constants.MAX_IMAGE_WIDTH)
     expect(result!.height).toBeGreaterThan(40)
+    // 第一个渲染的用例还要加载 MathJax 和系统字体，机器忙时会超过默认的 5 秒。
   }, 60_000)
 
   test('原变量 q 与超过 26 个 CJK 字符互不碰撞', () => {
@@ -275,6 +276,7 @@ describe('renderTeXToPNG native CJK', () => {
     }
     // 含 CJK 的公式仍以原生 <text> 输出，继续走系统字体。
     expect(renderTeXToSVG('\\text{速度} = v')!.svg).toMatch(/<text\b/)
+    // 每个公式都要扫描一遍系统字体，字体多的机器上接近默认的 5 秒。
   }, 60_000)
 
   test('浅色不透明画布、padding 与 PNG 尺寸一致', () => {

@@ -70,6 +70,31 @@ test('SDK diagnostics preserve header request IDs and HTTP response messages', a
   `)
 })
 
+test('an SDK request outside a recovery window gives up instead of waiting forever for an answer', async () => {
+  await runIsolated(`
+    const { createServer } = await import('node:http')
+    // Accepts the request and never answers, as a half-open connection does.
+    const server = createServer(() => {})
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    globalThis.setTimeout = originalSetTimeout
+    const originalTimeout = AbortSignal.timeout
+    const limits = []
+    // Shorten only the clock: the limit asked for is checked below.
+    AbortSignal.timeout = ms => { limits.push(ms); return originalTimeout.call(AbortSignal, 50) }
+    try {
+      await assert.rejects(
+        feishu.client.httpInstance.get('http://127.0.0.1:' + server.address().port + '/im/v1/chats'),
+        error => error.name === 'TimeoutError',
+      )
+      assert.deepEqual(limits, [15000])
+    } finally {
+      AbortSignal.timeout = originalTimeout
+      server.closeAllConnections()
+      server.close()
+    }
+  `)
+})
+
 test('send and upload failure callbacks expose the final Feishu message and log ID', async () => {
   await runIsolated(`
     const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs')
@@ -387,7 +412,7 @@ test('urgent delivery confirms acceptance, bounds transient retries, and drops o
       return response()
     }
     const send = check => feishu.urgentApp('om_urgent', ['ou_user'], check, {
-      notice: 'completion', provider: 'claude', trigger: 'bg_task_resume', chatId: 'oc_private',
+      notice: 'agent', provider: 'claude', trigger: 'bg_task_resume', chatId: 'oc_private',
     })
     response = () => requests.length < 3 ? new Response('busy', { status: 503 }) : Response.json({ code: 0 })
     assert.equal(await send(), true)
@@ -408,7 +433,7 @@ test('urgent delivery confirms acceptance, bounds transient retries, and drops o
     assert.equal(await send(), false)
     assert.equal(requests.length, 6)
   `)
-  const context = 'notice=completion provider=claude trigger=bg_task_resume'
+  const context = 'notice=agent provider=claude trigger=bg_task_resume'
   expect(logs).toContain('feishu urgent delivery accepted ' + context + ' attempt=3')
   expect(logs).toContain('feishu urgent delivery failed ' + context + ' attempt=1 code=230052')
   expect(logs).toContain('feishu urgent delivery partially rejected ' + context + ' attempt=1')
@@ -1178,6 +1203,143 @@ test('a cancelled attachment stops its upload, retry wait and send without posti
   `)
 })
 
+// Uploading several large files at once over a slow uplink let every one of them time out, again and again.
+async function runUploadQueue(script: string): Promise<void> {
+  await runIsolated(`
+    const { mkdtempSync, writeFileSync, truncateSync, rmSync } = await import('node:fs')
+    const { join } = await import('node:path')
+    const { tmpdir } = await import('node:os')
+    const root = mkdtempSync(join(tmpdir(), 'lodestar-upload-queue-'))
+    const file = (name, bytes = feishu.QUEUED_UPLOAD_BYTES + 1) => {
+      const path = join(root, name)
+      writeFileSync(path, '')
+      truncateSync(path, bytes)
+      return path
+    }
+    const realWait = ms => new Promise(resolve => originalSetTimeout(resolve, ms))
+    const until = async (condition, what) => {
+      for (let i = 0; !condition(); i++) {
+        assert.ok(i < 1000, 'timed out waiting for ' + what)
+        await realWait(5)
+      }
+    }
+    // An upload waiting in the queue listens for its caller's cancellation meanwhile.
+    const send = (chat, path) => {
+      const controller = new AbortController()
+      const { signal } = controller
+      const listen = signal.addEventListener.bind(signal)
+      let waiting = false
+      signal.addEventListener = (...args) => { waiting = true; listen(...args) }
+      return {
+        controller,
+        entered: () => waiting || requests.some(item => path.endsWith(item.name)),
+        result: feishu.uploadAndSend(chat, path, signal).catch(error => error.message),
+      }
+    }
+    const originalTimeout = AbortSignal.timeout
+    let limit = 0
+    // Every request stays open until the test answers it.
+    const requests = [], notices = [], delivered = []
+    const inFlight = prefix => requests.filter(item => !item.answered && item.name.startsWith(prefix))
+    feishu.client.im.message.create = async args => {
+      const content = JSON.parse(args.data.content)
+      if (args.data.msg_type === 'text') notices.push(content.text)
+      else delivered.push(content.file_key ?? content.image_key)
+      return { code: 0, data: { message_id: 'message' } }
+    }
+    try {
+      globalThis.fetch = async () => Response.json({ code: 0, tenant_access_token: 'test-token', expire: 7200000 })
+      await feishu.getTenantToken()
+      AbortSignal.timeout = ms => { limit = ms; return new AbortController().signal }
+      globalThis.fetch = (url, init) => new Promise((resolve, reject) => {
+        const field = String(url).endsWith('/images') ? 'image' : 'file'
+        const item = { name: init.body.get(field).name, limit, answered: false }
+        const answer = response => { item.answered = true; resolve(response) }
+        item.succeed = () => answer(Response.json({ code: 0, data: { [field + '_key']: item.name } }))
+        item.fail = () => answer(new Response('busy', { status: 503 }))
+        init.signal.addEventListener('abort', () => { item.answered = true; reject(init.signal.reason) }, { once: true })
+        requests.push(item)
+      })
+      ${script}
+    } finally {
+      AbortSignal.timeout = originalTimeout
+      rmSync(root, { recursive: true, force: true })
+    }
+  `)
+}
+
+test('large attachments of all chats upload one at a time without queue time counting; small files and images do not wait', async () => {
+  await runUploadQueue(`
+    const large = [send('chat-0', file('large-0.zip'))]
+    await until(() => requests.length === 1, 'the first upload')
+    for (let i = 1; i < 10; i++) large.push(send('chat-' + i % 2, file('large-' + i + '.zip')))
+    const direct = [send('chat-1', file('small.pdf', feishu.QUEUED_UPLOAD_BYTES)), send('chat-1', file('photo.png', feishu.MAX_IMAGE_UPLOAD_BYTES))]
+    await until(() => inFlight('small').length && inFlight('photo').length, 'the small file and the image')
+    await until(() => large.every(item => item.entered()), 'the large files to queue')
+    assert.deepEqual(inFlight('large').map(item => item.name), ['large-0.zip'])
+    inFlight('small')[0].succeed()
+    inFlight('photo')[0].succeed()
+    await until(() => delivered.length === 2, 'the small file and the image in the chat')
+
+    // The first one fails once and goes back to the end; the others then take four minutes each.
+    const started = now
+    inFlight('large')[0].fail()
+    for (let done = 0; done < 10; done++) {
+      await until(() => inFlight('large').length, 'the next upload')
+      const [current, ...others] = inFlight('large')
+      assert.deepEqual(others, [])
+      assert.equal(current.limit, 300000)
+      now += 4 * 60000
+      current.succeed()
+    }
+    assert.ok(now - started > 32 * 60000)
+    assert.deepEqual(await Promise.all([...large, ...direct].map(item => item.result)), Array(12).fill(true))
+    assert.equal(requests.at(-1).name, 'large-0.zip')
+    assert.equal(requests.length, 13)
+    assert.equal(new Set(delivered).size, 12)
+    assert.deepEqual(notices, [])
+  `)
+}, 20_000)
+
+test('a queued large attachment is cancelled at once and nothing overtakes the upload in progress', async () => {
+  await runUploadQueue(`
+    const uploads = []
+    for (const name of ['running', 'queued', 'next']) {
+      uploads.push(send('chat-' + name, file(name + '.zip')))
+      await until(uploads.at(-1).entered, name + ' to queue')
+    }
+    const [running, queued, next] = uploads
+    await until(() => requests.length, 'the first upload')
+    queued.controller.abort(new DOMException('用户停止了任务', 'AbortError'))
+    assert.equal(await Promise.race([queued.result, realWait(500).then(() => 'still waiting')]), '用户停止了任务')
+    await realWait(20)
+    assert.deepEqual(requests.map(item => item.name), ['running.zip'])
+    requests[0].succeed()
+    await until(() => requests.length === 2, 'the next upload')
+    requests[1].succeed()
+    assert.deepEqual(await Promise.all([running.result, next.result]), [true, true])
+    assert.deepEqual(delivered, ['running.zip', 'next.zip'])
+    assert.deepEqual(notices, [])
+  `)
+}, 20_000)
+
+test('large attachments that cannot get through take turns and all report within about one recovery window', async () => {
+  await runUploadQueue(`
+    const started = now
+    const uploads = ['a', 'b', 'c'].map(name => send('chat-' + name, file(name + '.zip')))
+    await until(() => requests.length && uploads.every(item => item.entered()), 'all of them to queue')
+    while (notices.length < uploads.length) {
+      const open = inFlight('')
+      assert.ok(open.length <= 1, 'large uploads overlap')
+      if (open.length) { now += 60000; open[0].fail() }
+      await realWait(1)
+    }
+    assert.deepEqual(await Promise.all(uploads.map(item => item.result)), [false, false, false])
+    assert.equal(new Set(requests.slice(0, 3).map(item => item.name)).size, 3)
+    assert.ok(now - started < 40 * 60000, 'failures are reported one window after another')
+  `)
+}, 20_000)
+
 // The file is checked and read through one descriptor, so a path that turns into a FIFO
 // cannot block the open or the read; uploads read no more than the checked size.
 test.skipIf(process.platform === 'win32')('outbound uploads refuse a FIFO at once instead of blocking on it', async () => {
@@ -1373,5 +1535,36 @@ test('real SDK token lookup preserves HTTP 200 diagnostics and retries only the 
     assert.deepEqual(delays, [60000, 6000])
     assert.equal(tokens, 3)
     assert.equal(creates, 1)
+  `)
+})
+
+test('an auto BTW requirement is forwarded message by message, and falls back to its text at once when refused', async () => {
+  await runIsolated(`
+    const requests = [], texts = []
+    let refuse = () => false
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 't' })
+      requests.push([String(url).replace(/uuid=[0-9a-f-]{36}$/, 'uuid=U'), init.method, init.body])
+      return refuse(String(url)) ? Response.json({ code: 230027, msg: 'forward refused' }) : Response.json({ code: 0, data: { message_id: 'om_new' } })
+    }
+    feishu.client.im.message.create = async ({ params, data }) => {
+      texts.push([data.receive_id, data.msg_type, JSON.parse(data.content).text])
+      return { code: 0, data: { message_id: 'om_text' } }
+    }
+    const first = { text: '登录页要点两次', files: ['/tmp/private/1766590000000-3f2504e0-4f89-41d3-9a0c-0305e82c3301-截图.png'], messageIds: ['om_a', 'om_b'] }
+    await feishu.postRequirement('oc_new', first)
+    assert.deepEqual(requests, ['om_a', 'om_b'].map(id => [
+      feishu.OPEN_API_BASE + '/im/v1/messages/' + id + '/forward?receive_id_type=chat_id&uuid=U', 'POST', '{"receive_id":"oc_new"}']))
+    assert.deepEqual(texts, [])
+
+    requests.length = delays.length = 0
+    refuse = url => url.includes('/om_a/')
+    await feishu.postRequirement('oc_new', first)
+    assert.equal(requests.length, 1)
+    assert.deepEqual(delays, [])
+    assert.deepEqual(texts, [['oc_new', 'text', '[附件] 截图.png\\n登录页要点两次']])
+
+    feishu.client.im.message.create = async () => ({ code: 230002, msg: 'bot not in chat' })
+    await assert.rejects(feishu.postRequirement('oc_new', first), /需求原文没有发到新群：.*bot not in chat/)
   `)
 })

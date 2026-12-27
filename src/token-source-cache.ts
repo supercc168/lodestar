@@ -1,9 +1,9 @@
 import { BackgroundRefresh } from './background-refresh'
 import type { TokenSourceConfig } from './config'
-import { DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
+import { codexAccounts, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
 import { customModelEfforts, modelList } from './token-source-visibility'
 import { tokenSourceAccounts, tokenSourceAccountRevision, type TokenSource, type TokenSourceModel, type UsageSnapshotUnified } from './token-source'
-import { invalidateCodexUsage, peekUsage } from './usage'
+import { codexUsageFromCatalog, invalidateCodexUsage, peekUsage } from './usage'
 import { codexUsageToUnified } from './token-source-codex'
 import { isUsageAuthError } from './usage-cache'
 
@@ -186,7 +186,7 @@ export function cachedTokenSource(
   if (old?.identity === identity) {
     if (previous!.modelCatalogState?.status === 'ready') restoreCatalog(committed, previous!, cfg)
     else if (committed.enabled && !previous!.enabled && previous!.modelCatalogState?.status === 'disabled'
-      && !/runtime 未安装|未检测到 /.test(previous!.modelCatalogState.error ?? '')) {
+      && !/未安装|未检测到 /.test(previous!.modelCatalogState.error ?? '')) {
       committed.enabled = false
       committed.modelCatalogState = { ...previous!.modelCatalogState }
     }
@@ -253,7 +253,7 @@ export function cachedTokenSource(
       if (source.modelCatalogState?.status === 'ready' && !isUsageAuthError(error)) {
         source.modelCatalogState = { ...source.modelCatalogState, error }
       } else publish(next)
-      throw failure ?? new Error(error)
+      throw failure ?? Object.assign(new Error(error), { retryAfterMs: next.modelCatalogState?.retryAfterMs })
     }
     const becameEnabled = !committed.enabled && next.enabled
     publish(next)
@@ -262,7 +262,7 @@ export function cachedTokenSource(
         .then(() => !lastUsageReadEnabled && active && currentIdentity() && committed.enabled ? usage.refresh() : undefined)
         .catch(() => {})
     }
-  }, old?.identity === identity ? old.model?.nextRefreshAt : 0, codexSubscription ? modelRefreshMs : 0)
+  }, old?.identity === identity ? old.model?.nextRefreshAt : 0, codexSubscription ? modelRefreshMs : 0, committed.kind)
   const usage = new BackgroundRefresh('usage', usageRefreshMs, async () => {
     usageStartedAt = Date.now()
     lastUsageReadEnabled = committed.enabled
@@ -281,20 +281,14 @@ export function cachedTokenSource(
     if (snapshot.state !== 'ok' && snapshot.state !== 'not_applicable' && snapshot.state !== 'no_credentials') {
       throw Object.assign(new Error(snapshot.reason ?? snapshot.state), { retryAfterMs: snapshot.retryAfterMs })
     }
-  }, old?.identity === identity ? old.usage?.nextRefreshAt : 0, codexSubscription || agy ? usageRefreshMs : 0)
+  }, old?.identity === identity ? old.usage?.nextRefreshAt : 0, codexSubscription || agy ? usageRefreshMs : 0, committed.kind)
   source.refreshModels = () => model.refresh()
   const snapshot = (): UsageSnapshotUnified | undefined => !currentIdentity()
     ? { state: 'no_credentials', windows: [], reason: '账号认证身份已变化，后台刷新中' }
     : !source.enabled ? { state: 'no_credentials', windows: [], reason: source.modelCatalogState?.error }
     : source.kind === 'codex-subscription'
-      ? codexUsageToUnified(peekUsage(selectedId) ?? { state: 'network', reason: '额度缓存尚未就绪，后台刷新中' }) : usageSnapshot
-  source.readUsage = async () => snapshot() ?? (!source.enabled
-    ? { state: 'no_credentials', windows: [], reason: source.modelCatalogState?.error }
-    : source.kind === 'codex-subscription'
-    ? codexUsageToUnified(peekUsage(selectedId) ?? { state: 'network', reason: '额度缓存尚未就绪，后台刷新中' })
-    : usageSnapshot ?? {
-    state: source.enabled ? 'network' : 'no_credentials', windows: [], reason: '额度缓存尚未就绪，后台刷新中',
-  })
+      ? codexUsageToUnified(peekUsage(selectedId) ?? codexUsageFromCatalog(source), codexAccounts.get(selectedId)) : usageSnapshot
+  source.readUsage = async () => snapshot() ?? { state: 'network', windows: [], reason: '额度缓存尚未就绪，后台刷新中' }
   if (committed.forAccount) {
     source.forAccount = id => {
       if (id === selectedId && currentIdentity()) return source

@@ -624,6 +624,19 @@ describe('CardActionAdmission integration', () => {
     expect(h.executeCalls()).toBe(3)
   })
 
+  test('a source can be checked again from the same card while a duplicate delivery is not replayed', async () => {
+    const h = admissionHarness()
+    for (const click of [1, 2]) {
+      const event = actionEvent(`source-check-${click}`, 'chat-a', {
+        kind: 'model_list_open', panel_id: 'panel-1', source_id: 'codex-sub', mode: 'add',
+      })
+      expect(h.admission.accept(event)).toEqual({ state: 'accepted' })
+      await h.drain()
+      expect(h.admission.accept(event)).toEqual({ state: 'completed' })
+    }
+    expect(h.executeCalls()).toBe(2)
+  })
+
   test('the 1:1 panel refresh runs again once done, while a double-click and a redelivery stay merged', async () => {
     const barrier = deferred<void>()
     const h = admissionHarness({ afterAck: () => barrier.promise })

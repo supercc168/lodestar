@@ -1,7 +1,26 @@
 import { describe, expect, test } from 'bun:test'
 
-import { consoleBodyElements, consoleCard, consoleGlmUsageContent, consoleProjectContent, consoleProviderUsageContent, consoleUsageContent, consoleUsageNotApplicableContent, modelChangeStatusCard, modelCustomPromptCard, modelEffortSelectionCard, modelResultCard, modelResultPanelElement, modelSelectionCard, providerSelectionCard, statusCard, streamingOffSettings } from './console'
 import {
+  consoleBodyElements,
+  consoleCard,
+  consoleGlmUsageContent,
+  consoleProjectContent,
+  consoleProviderUsageContent,
+  consoleUsageContent,
+  consoleUsageNotApplicableContent,
+  modelChangeStatusCard,
+  modelCustomPromptCard,
+  modelEffortSelectionCard,
+  modelResultCard,
+  modelResultPanelElement,
+  modelSelectionCard,
+  providerSelectionCard,
+  statusCard,
+  streamingOffSettings,
+  urgentPreview,
+} from './console'
+import {
+  agentNoticeElement,
   askUserQuestionElement,
   contextCompactionElement,
   footerContextPercentLabel,
@@ -323,6 +342,12 @@ describe('main conversation card rendering', () => {
     expect(new Set(elements.map(element => element.element_id)).size).toBe(elements.length)
   })
 
+  test('group hi says when auto BTW is on, and nothing when it is off', () => {
+    const lines = (autoBtw?: boolean) => consoleProjectContent({ sessionName: 'probe', status: 'idle', autoBtw }).split('\n')
+    expect(lines(true).slice(3)).toEqual(['**自动 BTW**　已打开 · 每条消息单独开群'])
+    expect(lines()).toHaveLength(3)
+  })
+
   test('group hi shows only this project and can replace a status card footer in place', () => {
     const usage = { state: 'ok' as const, windows: [{ kind: 'weekly', label: '周配额', percent: 24, resetsAt: null }] }
     const elements = consoleBodyElements({
@@ -549,6 +574,26 @@ describe('main conversation card rendering', () => {
     expect(settings.config.summary.content).toBe(`✅ · ⏱ ${label} · 📶 420`)
   })
 
+  test('a notice box is an orange frame without a fill or a click, with a bell next to bold words read literally', () => {
+    const box = agentNoticeElement('改完了 *别删* <at id=all></at>\n`rm`', 'assistant_3') as any
+    expect(box).toMatchObject({ tag: 'interactive_container', element_id: 'assistant_3', has_border: true, border_color: 'orange-400', behaviors: [] })
+    expect(box.background_style).toBeUndefined()
+    expect(box.elements).toHaveLength(1)
+    expect(box.elements[0].columns.map((column: any) => [column.width, column.elements])).toEqual([
+      ['auto', [{ tag: 'markdown', content: '🔔', text_size: 'heading-4' }]],
+      ['weighted', [{
+        tag: 'markdown',
+        content: "<font color='orange-500'>**改完了 &#42;别删&#42; &#60;at id=all&#62;&#60;/at&#62; &#96;rm&#96;**</font>",
+        text_size: 'heading-4',
+      }]],
+    ])
+  })
+
+  test('an urgent preview says its words first and names the whole group at the end of the first line', () => {
+    expect(urgentPreview('feishu[fix-bell]*修铃铛', '测试全部通过')).toBe('测试全部通过（feishu[fix-bell]*修铃铛）')
+    expect(urgentPreview('feishu', '⚠️ 异常退出：第一行\n第二行')).toBe('⚠️ 异常退出：第一行（feishu）\n第二行')
+  })
+
   test('usage panel shows MISS for missing percentages and no stale badge', () => {
     const content = consoleUsageContent({
       state: 'ok',
@@ -573,11 +618,11 @@ describe('main conversation card rendering', () => {
     expect(content).not.toContain('~')
   })
 
-  test('usage panel does not ask for codex login when auth is non-ChatGPT', () => {
+  test('usage panel reports expired login when auth_failed', () => {
     const content = consoleUsageContent({ state: 'auth_failed' })
 
-    expect(content).toContain('官方 ChatGPT 额度不适用')
-    expect(content).not.toContain('codex login')
+    expect(content).toContain('登录已失效')
+    expect(content).toContain('codex-login')
     expect(content).not.toContain('请运行')
   })
 

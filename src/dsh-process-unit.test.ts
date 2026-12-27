@@ -238,34 +238,43 @@ describe('DshProcess 契约', () => {
     expect((proc as any).pendingInputs).toBe(0)
   })
 
-  test('文本 [file: …] 读失败降级为 skip/error,不杀会话', async () => {
+  test('文本 [file: …] 读失败经 input_rejected 只失败本轮,不杀会话', async () => {
     const proc = processFor()
     const runtime = FakeDshRuntime.latest()
     await proc.initializationPromise()
     const errors: Error[] = []
+    const results: any[] = []
     proc.on('error', error => errors.push(error))
+    proc.on('result', result => results.push(result))
     const missing = join(scratch, 'missing-text-ref.png')
     const dispatch = proc.sendUserText(`引用已失效 [file: ${missing}]`)
     expect(dispatch.kind).toBe('queued')
-    await waitFor(() => prompts(runtime).length === 1)
-    expect(prompts(runtime)[0].params.content).toEqual([{ type: 'text', text: `引用已失效 [file: ${missing}]` }])
-    expect(errors.map(error => error.message)).toEqual([`DSH image reference skipped: ${missing}`])
+    await waitFor(() => results.length === 1)
+    expect(prompts(runtime)).toEqual([])
+    expect(results[0]).toMatchObject({ is_error: true, subtype: 'input_rejected' })
+    expect(results[0].error).toContain('图片附件无法读取')
+    expect(errors).toEqual([])
     expect(proc.isAlive()).toBe(true)
     expect((proc as any).pendingInputs).toBe(0)
     expect(proc.sendUserText('still here').kind).toBe('queued')
   })
 
-  test('显式 files 读失败仍 fail loud,计数在 finally 归零', async () => {
+  test('显式 files 读失败经 input_rejected 只失败本轮,计数在 finally 归零', async () => {
     const proc = processFor()
     await proc.initializationPromise()
     const errors: Error[] = []
+    const results: any[] = []
     proc.on('error', error => errors.push(error))
+    proc.on('result', result => results.push(result))
     proc.sendUserText('附件', [join(scratch, 'missing-explicit.png')])
-    await waitFor(() => errors.length > 0)
-    expect(errors[0].message).toContain('ENOENT')
-    await waitFor(() => !proc.isAlive())
+    await waitFor(() => results.length === 1)
+    expect(results[0]).toMatchObject({ is_error: true, subtype: 'input_rejected' })
+    expect(results[0].error).toContain('图片附件无法读取')
+    expect(results[0].error).toContain('ENOENT')
+    expect(errors).toEqual([])
+    expect(proc.isAlive()).toBe(true)
     expect((proc as any).pendingInputs).toBe(0)
-    expect(proc.sendUserText('again').kind).toBe('rejected')
+    expect(proc.sendUserText('again').kind).toBe('queued')
   })
 
   test('listModels 返回 AgentModel 形状(原生窗口与档位)', async () => {
@@ -418,10 +427,16 @@ describe('DSH 事件映射', () => {
     const bad = join(scratch, 'unknown-download.png')
     await writeFile(bad, Buffer.from('definitely not an image'))
     const errors: Error[] = []
+    const results: any[] = []
     proc.on('error', error => errors.push(error))
+    proc.on('result', result => results.push(result))
     proc.sendUserText('inspect the attachment', [bad])
-    await waitFor(() => errors.length > 0)
-    expect(errors[0].message).toContain('unsupported or invalid raster bytes')
+    await waitFor(() => results.length > 0)
+    expect(results[0]).toMatchObject({ is_error: true, subtype: 'input_rejected' })
+    expect(results[0].error).toContain('图片附件无法读取')
+    expect(results[0].error).toContain('不是 PNG、JPEG、GIF 或 WebP 图片')
+    expect(errors).toEqual([])
+    expect(proc.isAlive()).toBe(true)
     expect(prompts(runtime)).toHaveLength(cases.length)
   })
 })

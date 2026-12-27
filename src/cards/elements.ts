@@ -9,11 +9,13 @@
  *   goal_update_<i>   — timeline snapshot inserted where a goal update occurs
  *   context_compact_<i> — collapsible context-compaction lifecycle panel.
  *                       item/started creates it; item/completed replaces it.
- *   assistant         — completed assistant answer segment
- *   footer            — runtime footer. While active it shows a coarse
- *                       elapsed bucket: `Thinking... (<30s)`,
- *                       `Writing... (<1m)`, or `Working... (10m+)`; at turn
- *                       close it becomes the terminal status line.
+ *   assistant_<i>     — completed assistant answer segment, or the notice box
+ *                       made from a `[[notice: …]]` line right after it
+ *   footer            — runtime footer. While the model is silent it
+ *                       shows `Thinking...(Ns)` while the model is silent,
+ *                       `Writing...(Ns)` while assistant text is buffered,
+ *                       `Working...(Ns)` while tools/non-text work run; at
+ *                       turn close it becomes the terminal status line.
  */
 import { fencedCodeBlock, findMarkdownFenceRanges, inlineCodeSpans, transformMarkdownProse } from '../markdown-code'
 

@@ -29,6 +29,7 @@ import {
   type PermissionResult,
 } from '@anthropic-ai/claude-agent-sdk'
 import { agentPackagePath, loadClaudeSdk } from './agent-updates'
+import { ProgressUpdates, USER_MESSAGE_TOOL, userMessageServer } from './claude-user-message'
 import { config, type ProjectProfile } from './config'
 import { scrubAgentHostEnv } from './agent-env'
 import { logError, logDiagnostic } from './log'
@@ -67,6 +68,11 @@ import { acquireClaudeSessionLease, type ClaudeSessionLease } from './claude-ses
 import { keepLauncherStderr, LauncherDiagnostics, spawnThroughLauncher, type ClaudeLauncher } from './claude-launcher'
 import { RECLAUDE_DIAGNOSTIC_PREFIX } from './reclaude'
 import { claudeTranscriptPath, type ClaudeTranscriptOptions } from './claude-transcript'
+
+/** 空闲进程结束输入后自行退出的等待上限；实测几毫秒，SessionEnd hook 等会更久。 */
+const IDLE_EXIT_GRACE_MS = 1_000
+/** 收到关闭请求后自行退出的等待上限；实测空闲约半秒，有任务或命令在跑约 2.6 秒。 */
+const NATIVE_SHUTDOWN_GRACE_MS = 4_000
 
 type QueueWaiter<T> = (value: IteratorResult<T>) => void
 
@@ -177,6 +183,10 @@ export interface ClaudeSpawnOpts extends Omit<SpawnOpts, 'effort'> {
   validateAccount?: (account: AccountInfo) => void | Promise<void>
   /** Native account/model/usage probes cannot submit user turns or own a writer lease. */
   controlOnly?: boolean
+  /** 只问一句话（起群名备注）：不给工具、不读设置与 MCP、关掉思考、不留会话记录，`appendSystemPrompt` 就是全部系统提示。 */
+  textOnly?: boolean
+  /** 给模型 `send_to_user` 工具：任务中途要用户原样看到的话由它发（见 `claude-user-message.ts`）。 */
+  userMessageTool?: boolean
   /** 该进程 spawn 时绑定的 token source id;stopIdleMismatchedProcess 据此判跨 source 重启。 */
   tokenSourceId?: string | null
   /** Start Claude Code through this wrapper (reclaude) instead of directly. */
@@ -912,7 +922,7 @@ export interface BgTaskStartedEvent {
   workflow_name?: string
   prompt?: string
   is_backgrounded?: boolean
-  /** 常驻后台进程（如 Antigravity IsDaemon=true 命令）：不预期随本轮工作结束退出，不阻塞完成加急通知。 */
+  /** 常驻后台进程（如 Antigravity IsDaemon=true 命令）：不预期随本轮工作结束退出，没有人在等它。 */
   daemon?: boolean
 }
 
@@ -938,6 +948,8 @@ export interface BgTaskUpdatedEvent {
     error?: string
     is_backgrounded?: boolean
     daemon?: boolean
+    /** 子 Agent 结束了一轮、在等它自己启动的后台工作或它启动的 Agent：任务没有结束。 */
+    waiting?: boolean
   }
 }
 
@@ -951,11 +963,17 @@ export interface BgTaskSettledEvent {
   no_resume_turn?: boolean
 }
 
+/** Claude Code 自己的内务任务（记忆整理、自动模式扫描等）：不是谁派出的工作。 */
+function isHousekeepingSdkTask(raw: any): boolean {
+  if (!raw || typeof raw !== 'object') return false
+  if (raw.ambient === true || raw.skip_transcript === true) return true
+  return raw.task_type === 'post_turn_memory' || raw.task_type === 'dream' || raw.task_type === 'auto_mode_scan'
+}
+
 function isIgnoredSdkTask(raw: any): boolean {
   if (!raw || typeof raw !== 'object') return false
-  if (raw.ambient === true || raw.skip_transcript === true || raw.owned_by_subagent === true) return true
+  if (isHousekeepingSdkTask(raw) || raw.owned_by_subagent === true) return true
   const taskType = typeof raw.task_type === 'string' ? raw.task_type : ''
-  if (taskType === 'post_turn_memory' || taskType === 'dream' || taskType === 'auto_mode_scan') return true
   if (
     typeof raw.parent_task_id === 'string'
     && raw.parent_task_id.length > 0
@@ -1014,6 +1032,7 @@ const NOTHING_TO_COMPACT_TEXTS = ['Not enough messages to compact', 'No messages
 export class ClaudeAgentProcess extends EventEmitter {
   readonly provider = 'claude' as const
   readonly tokenSourceId: string | null
+  readonly userMessageTool: string | null
 
   private opts: ClaudeSpawnOpts
   private input = new AsyncQueue<SDKUserMessage>(() => { this.nativeInputTaken = true })
@@ -1042,6 +1061,8 @@ export class ClaudeAgentProcess extends EventEmitter {
   private sdkTurnOpen = false
   /** Native turn submitted or running; shared session leases observe this. */
   private nativeTurnPending = false
+  /** An interrupt was sent and no native result has arrived since. */
+  private interruptUnanswered = false
   private compactionPending = false
   private steeringInputs = new Set<string>()
   /** A native result can beat a streaming-input write. Keep that native
@@ -1070,12 +1091,17 @@ export class ClaudeAgentProcess extends EventEmitter {
       hooks: [async (input: HookInput): Promise<HookJSONOutput> => this.handleSdkToolFailure(input)],
     }],
   } satisfies Partial<Record<HookEvent, HookCallbackMatcher[]>>
+  private readonly progressUpdates = new ProgressUpdates()
   private readonly launcherDiagnostics = new LauncherDiagnostics()
 
   /** Latest SDK `background_tasks_changed` level: every live background task,
    * replaced as a whole on each change. The level is per process and nothing is
    * sent at startup, so null means no level yet; `invalid` is an unreadable payload. */
   private backgroundTaskLevel: Array<{ subagent: boolean; ambient: boolean }> | 'invalid' | null = null
+  /** Background work that subagents started themselves, from the latest level: child task id →
+   * the subagent's task id. A subagent that ends a turn while such work still runs has not ended:
+   * Claude Code wakes it when the work finishes and the same task id reports again. */
+  private ownedBackgroundWork = new Map<string, string>()
 
   sessionId: string | null = null
   lastAssistantUuid: string | null = null
@@ -1098,6 +1124,7 @@ export class ClaudeAgentProcess extends EventEmitter {
     this.exitPromise = new Promise(resolve => { this.resolveExit = resolve })
     this.opts = opts
     this.tokenSourceId = opts.tokenSourceId ?? null
+    this.userMessageTool = opts.userMessageTool ? USER_MESSAGE_TOOL : null
     this.lastEffort = opts.effort
     this.lastModel = opts.model ? claudeModelKey(opts.model) : null
     this.tokenSourceId = opts.tokenSourceId ?? null
@@ -1177,7 +1204,8 @@ export class ClaudeAgentProcess extends EventEmitter {
     const routeDegraded = degradedContextRoutes.has(claudeRouteKey(this.opts.model, this.tokenSourceId))
     const model = routeDegraded && resolvedModel ? stripOneMSuffix(resolvedModel) : resolvedModel
     const profile = this.opts.profile
-    const settingSources = this.opts.settingSources ?? settingSourcesFromProfile(profile, this.opts.workDir)
+    const textOnly = this.opts.textOnly === true
+    const settingSources = textOnly ? [] : this.opts.settingSources ?? settingSourcesFromProfile(profile, this.opts.workDir)
     const managedSkillOptions = claudeManagedSkillOptions(
       settingSources,
       this.opts.managedSkillPluginPath,
@@ -1186,11 +1214,11 @@ export class ClaudeAgentProcess extends EventEmitter {
     const disallowedTools = [
       ...(this.opts.allowUserInput === false ? ['AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode'] : []),
     ]
-    const strictMcpConfig = profile?.strictMcp === true
+    const strictMcpConfig = textOnly || profile?.strictMcp === true
     // Default true (CLI parity): discover <cwd>/.mcp.json like bare `claude`.
     // readProjectMcpServers returns undefined when no .mcp.json is present, so
     // this is a no-op for projects without one. Opt out: load_project_mcp = "false".
-    const mcpServers = profile?.loadProjectMcp !== false ? readProjectMcpServers(this.opts.workDir) : undefined
+    const mcpServers = !textOnly && profile?.loadProjectMcp !== false ? readProjectMcpServers(this.opts.workDir) : undefined
     try {
       const isApiRoute = claudeModelIsApiRoute(this.opts.model)
       const executable = resolveClaudeExecutableConfig({ apiRoute: isApiRoute })
@@ -1201,22 +1229,26 @@ export class ClaudeAgentProcess extends EventEmitter {
         configDir: env.CLAUDE_CONFIG_DIR ?? '',
         projectDirName: env.CLAUDE_CODE_PROJECT_DIR_NAME ?? '',
       }
-      if (!this.opts.controlOnly) {
+      if (!this.opts.controlOnly && !textOnly) {
         this.nativeSessionId = this.opts.resumeSessionId && !this.opts.forkSession ? this.opts.resumeSessionId : randomUUID()
         this.sessionLease = acquireClaudeSessionLease({
           historyRoot: join((env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')).normalize('NFC'), 'projects'),
           sessionId: this.nativeSessionId,
-          isActive: () => this.turnActive || this.inputTurnPending || this.nativeTurnPending
-            || this.compactionPending || this.steeringInputs.size > 0,
+          isActive: () => this.isBusy(),
           ...(this.opts.forkSession && this.opts.resumeSessionId ? { sourceSessionId: this.opts.resumeSessionId } : {}),
           ...(this.opts.forkSession && this.opts.resumeSessionAt ? { sourceCheckpointId: this.opts.resumeSessionAt } : {}),
         })
       }
       // resolveClaudeExecutableConfig 在 [claude].bin 配错路径时同步抛出;
       // 必须在 try 内调用,确保错误走 error/exit 事件而非穿透到调用方。
-      const { query } = await loadClaudeSdk()
+      const sdk = await loadClaudeSdk()
       if (!this.alive || this.abortController.signal.aborted) return
-      this.query = query({
+      const servers = { ...mcpServers, ...(this.userMessageTool ? userMessageServer(sdk) : {}) }
+      // Claude Code 2.1.268+ hides task tracking on newer/unknown models unless
+      // the host opts in. The session card consumes these Task tool events.
+      env.CLAUDE_CODE_ENABLE_TODO_TOOLS = '1'
+      if (this.opts.effort === 'default') env.CLAUDE_CODE_EFFORT_LEVEL = 'unset'
+      this.query = sdk.query({
         prompt: this.opts.validateAccount ? this.validatedInput() : this.input,
         options: {
           cwd: this.opts.workDir,
@@ -1229,8 +1261,9 @@ export class ClaudeAgentProcess extends EventEmitter {
             : ((this.opts.effort === 'default' ? 'high' : this.opts.effort) as EffortLevel),
           ...(reasoningOptions.thinking ? { thinking: reasoningOptions.thinking } : {}),
           resume: this.opts.resumeSessionId,
-          ...(!this.opts.controlOnly && (!this.opts.resumeSessionId || this.opts.forkSession)
-            ? { sessionId: this.nativeSessionId! } : {}),
+          ...(this.nativeSessionId && (!this.opts.resumeSessionId || this.opts.forkSession)
+            ? { sessionId: this.nativeSessionId } : {}),
+          ...(textOnly ? { thinking: { type: 'disabled' as const }, persistSession: false } : {}),
           ...(this.opts.resumeSessionAt ? { resumeSessionAt: this.opts.resumeSessionAt } : {}),
           ...(this.opts.forkSession ? { forkSession: true } : {}),
           ...(executable.pathToClaudeCodeExecutable
@@ -1246,19 +1279,19 @@ export class ClaudeAgentProcess extends EventEmitter {
           settingSources: [...settingSources] as SettingSource[],
           ...(this.opts.settings ? { settings: this.opts.settings } : {}),
           ...managedSkillOptions,
-          tools: toolsOption,
-          ...(disallowedTools.length || this.opts.allowDelegation === false
-            ? { disallowedTools: [...disallowedTools, ...(this.opts.allowDelegation === false ? ['Agent', 'Task'] : [])] }
+          tools: textOnly ? [] : toolsOption,
+          ...(disallowedTools.length || (!textOnly && this.opts.allowDelegation === false)
+            ? { disallowedTools: [...disallowedTools, ...(!textOnly && this.opts.allowDelegation === false ? ['Agent', 'Task'] : [])] }
             : {}),
           ...(strictMcpConfig ? { strictMcpConfig: true } : {}),
-          ...(mcpServers ? { mcpServers } : {}),
+          ...(Object.keys(servers).length ? { mcpServers: servers } : {}),
           toolConfig: {
             askUserQuestion: { previewFormat: 'markdown' },
           },
           canUseTool: (toolName, input, opts) => this.canUseTool(toolName, input, opts),
-          hooks: this.sdkToolFailureHooks,
+          ...(textOnly ? {} : { hooks: this.sdkToolFailureHooks }),
           includePartialMessages: false,
-          systemPrompt: {
+          systemPrompt: textOnly ? this.opts.appendSystemPrompt ?? '' : {
             type: 'preset',
             preset: 'claude_code',
             // Native prompt snapshots otherwise keep an earlier host's append
@@ -1330,8 +1363,10 @@ export class ClaudeAgentProcess extends EventEmitter {
     if (this.opts.controlOnly) return false
     // Session has to recognize the autonomous turn too. Its card can still
     // be visible after a native result, e.g. while a card switch is pending.
-    const autonomous = trigger !== 'user_message' && this.sdkTurnOpen && !this.compactionPending
-    if (!this.turnActive && !this.inputTurnPending && !autonomous && this.steeringResults.length === 0) return false
+    const autonomous = trigger !== 'user_message' && this.hasAutonomousTurn()
+    // An input still waiting for its turn keeps the task open: a second one joins it.
+    if (!this.turnActive && !this.inputTurnPending && !autonomous && !this.steeringInputs.size
+      && this.steeringResults.length === 0) return false
     const uuid = inputId
     const fileHints = files.length ? files.map(f => `[file: ${f}]`).join(' ') + '\n\n' : ''
     this.steeringInputs.add(uuid)
@@ -1349,7 +1384,12 @@ export class ClaudeAgentProcess extends EventEmitter {
     return true
   }
 
+  hasAutonomousTurn(): boolean {
+    return this.sdkTurnOpen && !this.inputTurnPending && !this.compactionPending
+  }
+
   sendInterrupt(): void {
+    this.interruptUnanswered = true
     const dropped = this.input.size
     this.input.clear()
     // Inputs that never left the local queue started no native turn, so no
@@ -1362,6 +1402,15 @@ export class ClaudeAgentProcess extends EventEmitter {
     this.steeringFailures = []
     this.deferredSteeringResult = null
     this.requestNativeInterrupt()
+  }
+
+  /** 请原生进程结束它启动的命令、写完对话记录再退出；要在输入关闭之前发出。记录里写的是“关闭时被中断”，不像 `interrupt()`
+   * 记成用户拒绝，让续接后的模型停下来等用户。SDK 的公开声明里没有这个方法；没有时返回 null，请求失败时得到 false。 */
+  private requestNativeShutdown(): Promise<false> | null {
+    const query = this.query as (Query & { shutDownForHostClosing?(): Promise<void> }) | null
+    if (!query?.shutDownForHostClosing) return null
+    const request = query.shutDownForHostClosing()
+    return new Promise(resolve => { request.catch(() => resolve(false)) })
   }
 
   private requestNativeInterrupt(): void {
@@ -1412,10 +1461,20 @@ export class ClaudeAgentProcess extends EventEmitter {
     return this.alive
   }
 
+  private isBusy(): boolean {
+    return this.turnActive || this.inputTurnPending || this.nativeTurnPending
+      || this.compactionPending || this.steeringInputs.size > 0
+  }
+
   async kill(timeoutMs = 5000): Promise<void> {
     if (!this.alive) return
+    // 先请原生进程自己退出，等不到才用 SDK close()：它立即停止读取，退出前的最后一条消息（对话记录没写进磁盘）会丢；
+    // 有任务或命令在跑时，它 2 秒就报告已退出，Windows 上旧进程其实还会再干 5 秒活，它启动的命令之后也一直留着。
+    // SDK 没有关闭请求时只能结束输入，空闲的才会自己退出；还没跑过一轮的没有新记录，SDK 又为它的首个 result 保留输入，不等。
+    const drain = this.lastResult.subtype !== null && !this.isBusy()
     this.expectedExit = true
     this.denyPendingPermissions('claude process is stopping')
+    const refused = this.requestNativeShutdown()
     // Hard process stop: queued user turns belong to the discarded process
     // generation and must never drain during the SDK abort window.
     this.input.abort()
@@ -1423,6 +1482,9 @@ export class ClaudeAgentProcess extends EventEmitter {
       this.finishExit(null, null)
       return
     }
+    const grace = Math.min(refused ? NATIVE_SHUTDOWN_GRACE_MS : drain ? IDLE_EXIT_GRACE_MS : 0, timeoutMs)
+    if (grace > 0 && await Promise.race([this.waitForExit(grace), ...(refused ? [refused] : [])])) return
+    if (refused) logDiagnostic('claude-agent-process: native shutdown incomplete; closing')
 
     let closeError: Error | null = null
     try {
@@ -1530,22 +1592,41 @@ export class ClaudeAgentProcess extends EventEmitter {
     return level?.filter(task => !task.subagent && !task.ambient).length
   }
 
-  private recordBackgroundTaskLevel(tasks: unknown): void {
-    const entries = Array.isArray(tasks) ? tasks : null
-    if (!entries?.every(task => typeof task?.task_id === 'string' && typeof task.task_type === 'string')) {
+  private recordBackgroundTaskLevel(raw: any): void {
+    const entries = Array.isArray(raw.tasks) ? raw.tasks : null
+    if (!entries?.every((task: any) => typeof task?.task_id === 'string' && typeof task.task_type === 'string')) {
       this.backgroundTaskLevel = 'invalid'
       logDiagnostic('claude-agent-process: malformed background task level')
       return
     }
-    this.backgroundTaskLevel = entries.map(task => ({
-      subagent: bgTaskTypeOf(task.task_type, typeof task.subagent_type === 'string' ? task.subagent_type : undefined) === 'subagent',
+    const typeOf = (task: any) => bgTaskTypeOf(task.task_type, typeof task.subagent_type === 'string' ? task.subagent_type : undefined)
+    this.backgroundTaskLevel = entries.map((task: any) => ({
+      subagent: typeOf(task) === 'subagent',
       ambient: task.ambient === true || isIgnoredSdkTask(task) || this.ignoredTaskIds.has(task.task_id),
     }))
-    this.safeEmit('bg_tasks_level', {
-      activeTaskIds: entries
-        .filter(task => task.ambient !== true && !isIgnoredSdkTask(task) && !this.ignoredTaskIds.has(task.task_id))
-        .map(task => task.task_id),
-    })
+    // 子 Agent 自己启动、仍在跑的后台工作。它启动的子 Agent 另有自己的任务行；监控是不预期结束的常驻任务。
+    const owned = new Map<string, string>()
+    for (const task of entries) {
+      if (isHousekeepingSdkTask(task) || typeof task.parent_task_id !== 'string' || !task.parent_task_id) continue
+      const type = typeOf(task)
+      if (type !== 'subagent' && type !== 'monitor') owned.set(task.task_id, task.parent_task_id)
+    }
+    this.ownedBackgroundWork = owned
+    const active = new Set<string>(entries
+      .filter((task: any) => task.ambient !== true && !isIgnoredSdkTask(task) && !this.ignoredTaskIds.has(task.task_id))
+      .map((task: any) => task.task_id))
+    // 停下一轮、还在等的子 Agent 不在 tasks 里：原生另用 waiting_task_ids 列出，它名下仍在跑的后台工作也说明它没结束。
+    for (const owner of owned.values()) active.add(owner)
+    if (Array.isArray(raw.waiting_task_ids)) {
+      for (const id of raw.waiting_task_ids) if (typeof id === 'string' && id) active.add(id)
+    }
+    this.safeEmit('bg_tasks_level', { activeTaskIds: [...active] })
+  }
+
+  /** 该子 Agent 名下是否还有它自己启动、仍在跑的后台工作（以最近一次电平为准）。 */
+  private hasOwnedBackgroundWork(taskId: string): boolean {
+    for (const owner of this.ownedBackgroundWork.values()) if (owner === taskId) return true
+    return false
   }
 
   async compactThread(): Promise<void> {
@@ -1702,7 +1783,7 @@ export class ClaudeAgentProcess extends EventEmitter {
       }
       this.finishExit(null, null)
     } catch (e) {
-      if (this.expectedExit && this.abortController.signal.aborted) {
+      if (this.expectedExit) {
         this.finishExit(null, null)
         return
       }
@@ -1800,6 +1881,13 @@ export class ClaudeAgentProcess extends EventEmitter {
           logDiagnostic('claude-agent-process: malformed command lifecycle')
           return
         }
+        // 定时任务触发（CronCreate、动态 /loop 的 ScheduleWakeup、错过任务的提示）：原生开始处理这条命令时
+        // 用 wakeup_source 标出，随后是一轮没有宿主输入的 init，提示词本身不出现在流里（init 的
+        // `lifecycle_wakeup_source_v1` 能力）。旧版 CLI 用 user 行表示，见 handleUserMessage。
+        if (raw.state === 'started' && typeof raw.wakeup_source === 'string' && raw.wakeup_source) {
+          this.sdkTurnOpen = !this.compactionPending
+          this.safeEmit('scheduled_turn_input', { text: '', promptId: raw.command_uuid })
+        }
         if (raw.state === 'started' || raw.state === 'completed') {
           if (this.steeringInputs.delete(raw.command_uuid)) {
             this.inputTurnPending = true
@@ -1857,7 +1945,7 @@ export class ClaudeAgentProcess extends EventEmitter {
     }
     switch (raw.subtype) {
       case 'background_tasks_changed':
-        this.recordBackgroundTaskLevel(raw.tasks)
+        this.recordBackgroundTaskLevel(raw)
         return
       case 'vcs_state_changed':
       case 'hook_started':
@@ -1945,6 +2033,13 @@ export class ClaudeAgentProcess extends EventEmitter {
       case 'permission_denied':
         logDiagnostic('claude-agent-process: permission denied')
         return
+      case 'session_writes_lost':
+        logDiagnostic('claude-agent-process: native session writes lost')
+        // `global_config` 只是 ~/.claude.json 的改动，与对话内容无关。
+        if (Array.isArray(raw.lost) && raw.lost.includes('transcript')) {
+          this.safeEmit('session_writes_lost', { errorCode: typeof raw.error_code === 'string' ? raw.error_code : null })
+        }
+        return
       case 'local_command_output':
         if (typeof raw.content === 'string') this.safeEmit('local_command_output', { text: raw.content })
         return
@@ -1986,10 +2081,15 @@ export class ClaudeAgentProcess extends EventEmitter {
       case 'task_updated': {
         const taskId = String(raw.task_id ?? '')
         if (this.ignoredTaskIds.has(taskId)) return
-        this.safeEmit('bg_task_updated', {
-          task_id: taskId,
-          patch: raw.patch && typeof raw.patch === 'object' ? raw.patch : {},
-        })
+        const patch = raw.patch && typeof raw.patch === 'object' ? raw.patch : {}
+        // 子 Agent 结束了一轮，但它自己启动的后台工作还在跑：原生之后会唤醒它、同一任务再次汇报，
+        // 这里的 completed 只是这一轮的结束，不是任务结束。
+        if (patch.status === 'completed' && this.hasOwnedBackgroundWork(taskId)) {
+          const { status: _status, end_time: _endTime, ...rest } = patch
+          this.safeEmit('bg_task_updated', { task_id: taskId, patch: { ...rest, waiting: true, is_backgrounded: true } })
+          return
+        }
+        this.safeEmit('bg_task_updated', { task_id: taskId, patch })
         return
       }
       case 'task_notification':
@@ -2006,6 +2106,21 @@ export class ClaudeAgentProcess extends EventEmitter {
         }
         if (raw.status !== 'completed' && raw.status !== 'failed' && raw.status !== 'stopped') {
           logDiagnostic('claude-agent-process: unknown task status')
+          return
+        }
+        // 这条通知不是任务的结束：子 Agent 在等它自己的后台工作，或在等它启动/唤醒的 Agent
+        // （原生标记 waiting_on_agents / summary_ends_in_waiting_note）。等待以该任务的下一次
+        // task_started、下一条通知或 task_updated(killed) 结束；摘要只是中途的话，按进度显示。
+        if (raw.status === 'completed' && (raw.waiting_on_agents === true || raw.summary_ends_in_waiting_note === true
+          || this.hasOwnedBackgroundWork(raw.task_id))) {
+          logDiagnostic('claude-agent-process: subagent turn ended with work still pending')
+          this.safeEmit('bg_task_updated', {
+            task_id: raw.task_id,
+            patch: { status: 'running', waiting: true, is_backgrounded: true },
+          })
+          if (typeof raw.summary === 'string' && raw.summary.trim()) {
+            this.safeEmit('bg_task_progress', { task_id: raw.task_id, summary: raw.summary })
+          }
           return
         }
         this.safeEmit('bg_task_settled', {
@@ -2077,14 +2192,25 @@ export class ClaudeAgentProcess extends EventEmitter {
         text: content.flatMap((block: any) => block?.type === 'text' && typeof block.text === 'string' ? [block.text] : []).join('\n'),
       })
     }
+    const say = (text: string) => {
+      const uuid = raw.uuid ?? message?.id
+      this.safeEmit('assistant_text', { uuid, text, parentToolUseId })
+      this.safeEmit('assistant_block_stop', { index: uuid, parentToolUseId })
+    }
     for (const block of content) {
       if (!block || typeof block !== 'object') continue
-      if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
+      const update = this.progressUpdates.read(raw, block)
+      if (update) {
+        say(update)
+      } else if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
         this.rememberServerToolInput(block.text)
         if (isServerToolScaffoldText(block.text)) continue
-        const uuid = raw.uuid ?? message?.id
-        this.safeEmit('assistant_text', { uuid, text: block.text, parentToolUseId })
-        this.safeEmit('assistant_block_stop', { index: uuid, parentToolUseId })
+        say(block.text)
+      } else if (block.type === 'tool_use' && block.name === USER_MESSAGE_TOOL && typeof block.id === 'string') {
+        // 内容按正文上卡，工具调用和它的回执都不显示。
+        if (!rememberEmittedId(this.emittedToolUseIds, block.id)) continue
+        rememberEmittedId(this.emittedToolResultIds, block.id)
+        if (typeof block.input?.text === 'string' && block.input.text.trim()) say(block.input.text)
       } else if (block.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
         this.emitToolUseOnce(block.id, block.name, block.input ?? {}, parentToolUseId)
       } else if (block.type === 'server_tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
@@ -2204,6 +2330,13 @@ export class ClaudeAgentProcess extends EventEmitter {
   private handleResultMessage(raw: any): void {
     this.sdkToolFailureLoop.reset()
     if (typeof raw.session_id === 'string' && raw.session_id) this.sessionId = raw.session_id
+    const interrupted = this.interruptUnanswered
+    this.interruptUnanswered = false
+    // 续接后原生先用一个不调模型的空轮报告上个进程没跑完的后台任务。已送入的消息还排在它后面：这条 result 不是
+    // 那条消息的，放过去会让用户的卡空着收尾、回答另落一张。刚打断过则照常转发：排队时被取消的消息没有自己的
+    // result，Session 要靠这一条结清打断，否则会吞掉下一条消息的 result。
+    if (!interrupted && !raw.is_error && raw.num_turns === 0 && raw.origin?.kind === 'task-notification'
+      && (this.inputTurnPending || this.steeringInputs.size)) return
     this.turnActive = false
     this.nativeTurnPending = false
     this.nativeInputTaken = false

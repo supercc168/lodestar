@@ -24,6 +24,7 @@ import { startCodexLiveUsageRefresh, stopCodexLiveUsageRefresh } from './src/cod
 import { codexActivation } from './src/codex-activation'
 import { refreshTokenSourceUsage } from './src/token-source-cache'
 import { cancelCompactionOnArrival, pendingSourceCommands } from './src/session-commands'
+import { stopAutoBtw } from './src/session-temp'
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { Session } from './src/session'
@@ -76,7 +77,7 @@ import { config } from './src/config'
 import { log, logError, logDiagnostic } from './src/log'
 import { startAgentAutoUpdates } from './src/agent-updates'
 import { DEBUG_CTX_FILE, DEBUG_SOCK_FILE, PID_FILE } from './src/paths'
-import { writeJsonStateAtomic } from './src/state-store'
+import { takeUnreadableStateNotices, writeJsonStateAtomic } from './src/state-store'
 import { pruneStaleAttachmentDirs, removeAttachmentDir } from './src/attachments'
 import { scrubLegacyDeliveryReceipts } from './src/file-delivery-runtime'
 import { codexConfigFile, pruneLodestarProjectTrust } from './src/codex-config'
@@ -188,9 +189,12 @@ function requestShutdown(reason: string, exitCode: number): Promise<void> {
   const agentUpdatesStopped = (step(() => stopAgentAutoUpdates?.()) ?? Promise.resolve()).then(
     () => ({ status: 'fulfilled' as const, value: undefined }), reason => ({ status: 'rejected' as const, reason }),
   )
+  // A `codex-login` still installing Codex is drained below, so its installation must end first.
+  step(() => codexLogins.cancelInstall())
   // 同步封住准入(消息与卡片动作共用同一 per-key actor),再取动态工作快照;
   // 已准入的队尾仍可被 drain。
   step(() => chatActor.close())
+  step(stopAutoBtw)
   step(() => { for (const session of sessions.values()) session.closeModelSettingsChanges() })
   try { stopFeishuWs?.() }
   catch (error) {
@@ -283,7 +287,7 @@ const agentService = new AgentService()
 // Agent runs rank Claude subscription accounts with the same live chat load as main Sessions.
 agentService.setClaudeActiveSessionsSource(() => countActiveClaudeSessions(Session.all))
 const chatActor = new PerKeyActor()
-/** 从别的群进入某群 actor（wt 删除 WT 群与其临时群）的等待上限：持有本群 actor 再等别的群可能成环，超时就放弃、报错重试。 */
+/** 从别的群进入某群 actor（wt 删除 WT 群与其临时群、`bind` 接管）的等待上限：持有本群 actor 再等别的群可能成环，超时就放弃、报错重试。 */
 const CROSS_CHAT_ACTOR_WAIT_MS = 30_000
 const runInChat = <T>(chatId: string, task: () => Promise<T>): Promise<T> =>
   chatActor.enqueueWithin(chatId, task, CROSS_CHAT_ACTOR_WAIT_MS)
@@ -386,6 +390,11 @@ const tempSessionRuntime = createTempSessionRuntime<Session>({
   registerTempSessionLease: feishu.registerTempSessionLease,
   hasTempSessionLease: feishu.hasTempSessionLease,
   replaceTurnAnchors: feishu.replaceTurnAnchors,
+  async postRequirement(chatId, first) {
+    await feishu.postRequirement(chatId, first)
+    // 需求是用户刚发的：新群从这时起算活跃，参与 Claude 账号分配。
+    sessionActivity.recordUserMessage(chatId, Date.now(), Date.now())
+  },
   runExclusive: (chatId, task) => chatActor.enqueue(chatId, task),
   runInChat,
   log,
@@ -521,7 +530,7 @@ const chatBinding = createChatBindingRuntime<Session>({
   bindSessionToChat: feishu.bindSessionToChat,
   readChat: feishu.readBoundChat,
   tempLeaseChatId: name => feishu.listTempSessionLeases().find(lease => lease.sessionName === name)?.chatId ?? null,
-  runExclusive: (chatId, task) => chatActor.enqueue(chatId, task),
+  runExclusive: runInChat,
   sendText: feishu.sendText,
   persistRecovery: () => sessionRecovery.persist(),
   log,
@@ -619,6 +628,8 @@ async function handleMessage(data: any, receivedAt = Date.now()): Promise<void> 
   const sessionName = feishu.sanitizeSessionName(groupName)
   // 改绑与 `bind` 都在建 Session、记活跃时间和执行命令之前：被拒的同名群不建会话、不接走恢复意图。
   if (!await chatBinding.admit(chatId, sessionName, message.message_type === 'text' ? String(contentObjForDebug.text ?? '') : '')) return
+  // 启动时读不出来的状态文件：告诉第一个说话的群，每个文件只说一次。
+  for (const notice of takeUnreadableStateNotices()) void feishu.sendTextRaw(chatId, notice)
   const session = sessionFor(chatId, sessionName)
   try { sessionActivity.recordUserMessage(chatId, createTime, receivedAt) }
   catch (error) {
@@ -741,8 +752,8 @@ async function handleMessage(data: any, receivedAt = Date.now()): Promise<void> 
   }
   // 多条消息缓冲:>>> 开始收集 / <<< 收尾合并。返回 true = 已缓冲或已合并,
   // 不再往下走 onUserMessage。裸词控制命令已在上面 runCommand 先于本拦截。
-  if (await session.onMultiMessageInbound(text, filePaths, userOpenId, msgId ?? '')) return
-  await session.onUserMessage(text || '(empty)', filePaths, userOpenId, msgId ?? '')
+  if (await session.onMultiMessageInbound(text, filePaths, userOpenId, msgId ?? '', requester)) return
+  await session.acceptGroupMessage(text, filePaths, userOpenId, msgId ? [msgId] : [], requester)
 }
 
 // ── Card action handler ────────────────────────────────────────────────
@@ -1746,8 +1757,8 @@ async function boot(): Promise<void> {
     }, delayMs)
   }
 
-  // Retired clients are re-closed for a while because close() cannot cancel an
-  // in-flight connect (see src/ws-retire.ts).
+  // Retired clients are re-closed for a while: close() of an older SDK cannot
+  // cancel an in-flight connect (see src/ws-retire.ts).
   const wsRetirement = createWsRetirement<lark.WSClient>({
     close: client => client.close({ force: true }),
     onCloseError: e => logError('daemon.websocket.old_close_failed', e),
@@ -2049,6 +2060,7 @@ async function boot(): Promise<void> {
   stopAgentAutoUpdates = startAgentAutoUpdates(message => {
     if (message.includes('自动更新未完成:')) logError('daemon.agent_update.failed', message)
     else if (message.includes('已更新，新进程使用新版')) log('daemon.agent_update.completed')
+    else if (message.includes('npm 跳过了')) log('daemon.agent_update.install_scripts_skipped')
   }, { enabled: config.runtime.agent_auto_update })
   startWs(ws, 'daemon.websocket.start_failed', 'initial start failed', false)
   log('daemon.ready')

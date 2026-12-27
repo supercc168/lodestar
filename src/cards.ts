@@ -11,7 +11,7 @@
  */
 
 export { ELEMENTS, sanitizeMarkdownForCardKit } from './cards/elements'
-export { formatDuration } from './cards/duration'
+export { formatDuration, sleepStatus } from './cards/duration'
 export { fileDeliveryCard, fileSizeLabel } from './cards/files'
 export {
   elapsedBucket,
@@ -30,6 +30,7 @@ export {
   footerTokenDetailLine,
   footerModelLabel,
   mainConversationCard,
+  agentNoticeElement,
   userInputPanel,
   contextCompactionElement,
   goalDisplaySignature,
@@ -77,6 +78,7 @@ export {
   statusCardContent,
   menuCard,
   streamingOffSettings,
+  urgentPreview,
   fmtResetIn,
 } from './cards/console'
 export {
@@ -190,6 +192,7 @@ export {
   resurrectSettled,
   isBgTerminal,
   hasActiveBgTask,
+  isAwaitedBgTask,
   isNoticeBlockingBgTask,
   splitTerminal,
   summarizeBackground,
@@ -211,3 +214,4 @@ export {
   modelRefusalNoticeText,
   modelRefusalNoticeTitle,
 } from './cards/model-refusal'
+export { modelRerouteNoticeCard, modelRerouteNoticeText } from './cards/model-reroute'

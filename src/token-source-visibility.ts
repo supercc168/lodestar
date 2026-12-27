@@ -1,7 +1,8 @@
 import type { TokenSourceConfig } from './config'
 import type { TokenSource } from './token-source'
-import { CLAUDE_REASONING_EFFORTS, type AgentReasoningEffort } from './agent-process'
+import { CLAUDE_REASONING_EFFORTS, PERSISTENT_EFFORT, type AgentReasoningEffort } from './agent-process'
 import { CODEX_REASONING_EFFORTS } from './codex-process'
+import { failedModelCatalog } from './token-source-errors'
 
 export function modelList(value: string | undefined): string[] {
   return [...new Set((value ?? '').split(',').map(model => model.trim()).filter(Boolean))]
@@ -12,7 +13,7 @@ export function modelList(value: string | undefined): string[] {
 export function customModelEfforts(source: TokenSource, cfg: TokenSourceConfig): { efforts: AgentReasoningEffort[]; defaultEffort: AgentReasoningEffort } {
   if (source.agent === 'agy') return { efforts: ['default'], defaultEffort: 'default' }
   const efforts: AgentReasoningEffort[] = source.agent === 'claude' ? CLAUDE_REASONING_EFFORTS.filter(effort => effort !== 'default')
-    : source.agent === 'codex' ? [...CODEX_REASONING_EFFORTS] : ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+    : source.agent === 'codex' ? CODEX_REASONING_EFFORTS.filter(effort => effort !== PERSISTENT_EFFORT) : ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
   const requested = cfg.effort?.trim() as AgentReasoningEffort | undefined
   return { efforts, defaultEffort: requested && efforts.includes(requested) ? requested
     : source.agent === 'claude' ? 'max' : source.agent === 'codex' ? 'xhigh' : 'high' }
@@ -33,7 +34,7 @@ export function withModelVisibility(source: TokenSource, cfg: TokenSourceConfig)
     try { await refresh() }
     catch (error) {
       source.models = []
-      source.modelCatalogState = { status: 'failed', updatedAt: Date.now(), error: error instanceof Error ? error.message : String(error) }
+      source.modelCatalogState = failedModelCatalog(error)
       throw error
     }
     if (source.modelCatalogState?.status !== 'ready') return

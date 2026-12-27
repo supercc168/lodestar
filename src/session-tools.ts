@@ -325,7 +325,7 @@ export function addTool(s: Session, source: AgentProcess, toolUseId: string, nam
  * 只在主 turn 卡的工具渲染完成点调用;agy/gsd/bg 等非主 turn 卡路径不进这里。
  * 导出仅为测试锁定(上游 8de138c 中为模块私有函数,行为一致)。 */
 export function toolSummaryToPreview(turn: TurnState | null, name: string, input: any): void {
-  if (!turn) return
+  if (!turn || turn.agentNoticePush) return
   const raw = cards.summarizeToolInput(name, input)
   const summary = raw.length > 80 ? raw.slice(0, 80) + '…' : raw
   const toolName = cards.displayToolName(name)
@@ -354,6 +354,9 @@ export function completeTool(s: Session, source: AgentProcess, toolUseId: string
     meta.input = { ...meta.input, ...Object.fromEntries(Object.entries(finalInput).filter(([, value]) => value !== undefined)) }
   }
   const output = toolResultText(content)
+  if (!isError && meta.output === undefined && s.currentTurn) {
+    (s.currentTurn.fileWrites ??= []).push(...cards.writeLogEntriesFromToolInput(meta.name, meta.input))
+  }
   s.observeToolFailureLoop(source, meta.name, meta.input, output, isError)
   // Stash on the meta so rotation can rebuild unfinished or failed
   // panels after this result lands.
@@ -471,7 +474,8 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
       }
     }
     signal.throwIfAborted()
-    if (imageKey) {
+    // 进程退出的那一轮卡片已经收尾，图片单独发。
+    if (imageKey && !turn.filesInBackground) {
       let landed = false
       try {
         landed = await cardkit.replaceElementChecked(cardId, elementId,
@@ -505,9 +509,9 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
       : (sent ? '图片已单独发送。' : '图片发送失败。')
     meta.resolvedNote = [statusHeadline, ...failures].join('\n')
     let noteFailure: unknown
-    let noteLanded = false
+    let noteLanded = turn.filesInBackground === true
     try {
-      noteLanded = await cardkit.replaceElementChecked(cardId, elementId,
+      noteLanded ||= await cardkit.replaceElementChecked(cardId, elementId,
         cards.toolCallElement(meta.i, meta.name, meta.input, meta.output ?? null, sent ? '✅' : '❌', meta.resolvedNote),
         { notifyCardFailure: false, onFailure: failure => { noteFailure = failure } })
     } catch (error) {

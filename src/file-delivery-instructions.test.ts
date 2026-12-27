@@ -45,7 +45,7 @@ test('main Agent launches share channel instructions without reading file delive
   const { launches } = JSON.parse(result.stdout.toString().trim().split('\n').at(-1)!)
   expect(launches).toHaveLength(3)
   for (const launch of launches) {
-    expect(launch.instructions).toBe(channelInstructions())
+    expect(launch.instructions).toBe(channelInstructions(launch.provider))
     expect(launch.inputs).toEqual(['生成报告', '继续'])
   }
 })
@@ -73,7 +73,7 @@ test('BTW shares the main profile and WT keeps its own profile with identical in
     } }))
     // 合并语义:dsd 档位直连 DshProcess,构造同口径计入 launches(见上一个用例)。
     mock.module('./src/dsh-process', () => ({ DshProcess: class {
-      constructor(options) { launches.push(options) }
+      constructor(options) { launches.push({ ...options, provider: 'dsh' }) }
     } }))
     const { Session } = await import('./src/session')
     for (const provider of ['codex', 'claude', 'dsh']) {
@@ -96,6 +96,6 @@ test('BTW shares the main profile and WT keeps its own profile with identical in
     expect(launch.workDir).toBe(wt ? wtDir : mainDir)
     expect(launch.profile.tools).toBe(wt ? 'Read,Edit' : 'Read')
     expect(launch.profile.loadProjectMcp).toBe(wt)
-    expect(launch.developerInstructions).toBe(channelInstructions())
+    expect(launch.developerInstructions).toBe(channelInstructions(launch.provider))
   }
 })

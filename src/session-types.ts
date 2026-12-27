@@ -2,8 +2,8 @@
 
 import type { AgentProvider, AgentReasoningEffort, AgentTurnTrigger, AgentUsageSource } from './agent-process'
 import type { ConversationBranchBase, ConversationLaunch, ConversationRouting } from './conversation'
-import type { TurnAnchor } from './feishu'
-import type { FileDeliveryHandle } from './file-delivery-types'
+import type { TurnAnchor, TurnWrite } from './feishu'
+import type { ChatAttachmentHandle, FileDeliveryHandle } from './file-delivery-types'
 
 /**
  *   'user_message'   — 用户消息批次
@@ -19,7 +19,7 @@ export interface TurnState {
   /** Runtime model snapshot captured when this turn opens. Persistent model
    * selection may change for a later turn, but must not rewrite this card. */
   provider: AgentProvider
-  /** 原生安全拦截把会话换到降级模型时，改为实际接着回答的模型。 */
+  /** 原生安全拦截把会话换到降级模型、或 Codex 上游换了模型时，改为实际回答的模型。 */
   model: string | null
   /** 运行时档位快照(上游允许 null:provider 未确认 effort 时的默认态;
    *  展示/日志读点一律 `?? 'MISS'` 兜底)。 */
@@ -28,9 +28,9 @@ export interface TurnState {
   usageSource: AgentUsageSource
   /** 本轮已提醒过的子 Agent 局部降级（原模型→降级模型），同一对只发一次提醒卡。 */
   localRefusalNotices?: Set<string>
-  /** Feishu message_id of the card — needed for urgent_app push on clean
-   * turn close. Kept separate from cardId because cardkit's stream APIs
-   * operate on card_id but the urgent_app endpoint takes message_id. */
+  /** Feishu message_id of the card — the target of urgent_app pushes.
+   * Kept separate from cardId because cardkit's stream APIs operate on
+   * card_id but the urgent_app endpoint takes message_id. */
   messageId: string
   /** open_id of the user who started this turn. Used to scope the
    * urgent_app push so only the initiator gets pinged (in case there
@@ -48,12 +48,16 @@ export interface TurnState {
   trigger: TurnTrigger
   /** 本卡在会话里的 turn 编号，重绘输入面板标题时用（`📥 收到 (N) #n`）。 */
   turnNo?: number
-  /** 完成加急判断「本任务的后台工作是否都结束」时的起点 turn：用户消息轮是它自己；
-   *  后台任务结算触发的续跑轮沿用发起这批工作的那个用户消息轮，同一任务链里还在跑的后台工作照样挡住加急。 */
-  noticeTurnNo?: number
-  /** Claude：本轮最后一次请求之后才结算的后台任务，其通知在原生侧排队，回合结束后会立刻开续跑轮汇报，
-   *  本轮收尾不抢先加急，交给续跑轮（没有续跑轮时按欠账补发到本卡）。 */
-  claudeResumeExpected?: boolean
+  /** 模型用 `[[notice: 文字]]` 请求、还没推出去的手机通知（已经过 `clipNotice`）。 */
+  agentNotice?: string
+  /** 已从正文取下、还没写进卡片的通知框。`at` 是它在 `currentAssistantText` 里的位置，写卡时排在这之前的正文后面。 */
+  pendingNotices?: Array<{ at: number; text: string }>
+  /** 标签写完后这一轮还没收尾时先推送的计时，见 `Session.queueAgentNotice`。 */
+  agentNoticeTimer?: ReturnType<typeof setTimeout>
+  /** 中途的通知正在写摘要、加急。手机显示的是加急那一刻的摘要，所以下一条通知、收尾和群列表预览都让着它。 */
+  agentNoticePush?: Promise<void>
+  /** 中途插过话的人，和发起人一起收通知。 */
+  steeredBy?: Set<string>
   /** 冷启动首轮「📥 收到 (N) 🚀」面板的输入原文与标题里的账号标注。进程就绪后
    *  用实际分配结果重绘这块面板，其他 turn 不带账号标注。 */
   userInputs?: string[]
@@ -64,6 +68,8 @@ export interface TurnState {
   backendThreadId: string | null
   backendTurnId: string | null
   toolCount: number
+  /** 本轮写成功的文件改动，供 `bk`/`fk` 列出。换卡会清空 `toolByUseId`，所以在结果回来时就记下。 */
+  fileWrites?: TurnWrite[]
   /** `output` / `isError` are filled in by completeTool and kept so
    * card rotation can rebuild unfinished or failed tool panels. */
   toolByUseId: Map<string, {
@@ -84,6 +90,10 @@ export interface TurnState {
   imageDeliveryInflight?: Map<string, Set<Promise<void>>>
   /** 等待原轮次收尾时和其他取消提示一起处理，群解散时不再发消息。 */
   cancelledImages?: string[]
+  /** 后端进程已退出：卡片马上收尾，没传完的文件在后台传完；图片赶不上嵌进卡片，改为单独发。 */
+  filesInBackground?: boolean
+  /** 换卡收旧卡时正在等上面的图片；进程退出时调用它，不再等。 */
+  releaseImageWait?: () => void
   /** Current turn plan as reported by Codex app-server
    * turn/plan/updated. Deltas are only for the pre-authoritative
    * planning draft shown before this structure lands. */
@@ -156,6 +166,8 @@ export interface TurnState {
   currentAssistantText: string
   /** 当前流式段已扫描 [[send: ...]] 标记的安全字节游标，确保完整标记一闭合即触发一次，不重扫已发标记。 */
   currentAssistantOutboundOffset?: number
+  /** 换卡时新卡还没接手，正文只攒着不入卡：`open` 这一段还在写，`ended` 已经写完，新卡接手时入卡。 */
+  assistantHold?: 'open' | 'ended'
   // Per-segment raw text. File markers are admitted during delta handling;
   // turn close finalizes the prose and publishes the independent file receipt.
   segmentTexts: Map<string, string>
@@ -191,8 +203,9 @@ export interface TurnState {
   /** 降级瞬时通知的自动清除 timer(~8s 后把 footerStatusOverride 恢复 null,
    *  让 Thinking/Writing/Working 相位标签恢复)。stopFooterStatus / closeTurnCard 清它。 */
   modelFallbackOverrideTimer: ReturnType<typeof setTimeout> | null
-  /** Coalesce clock ticks across phase changes while a write is pending.
-   * (上游) */
+  /** Codex 主 Agent 正在休眠；醒来之前页脚一直显示 `status`。 */
+  sleeping?: { id: string; status: string }
+  /** Coalesce clock ticks across phase changes while a write is pending. */
   footerStatusWriteCardId?: string
   /** Latest phase/clock snapshot to render when the current write finishes.
    * (上游) */
@@ -271,8 +284,9 @@ export interface TurnState {
    * 不去重会在每次 delta 上重复建 ask 卡。 */
   hostAskMarkersSeen: Set<string>
   /** Chat attachments (≤ 30 MB), like cloud uploads: settle before the turn closes, cancelled by stop/kill/restart. */
-  chatAttachments?: FileDeliveryHandle
-  /** Cloud uploads survive conversation-card rotations and settle before the turn closes. */  fileDelivery?: FileDeliveryHandle
+  chatAttachments?: ChatAttachmentHandle
+  /** Cloud uploads survive conversation-card rotations and settle before the turn closes. */
+  fileDelivery?: FileDeliveryHandle
 }
 
 export type Status = 'idle' | 'working' | 'awaiting_permission' | 'starting' | 'stopped'

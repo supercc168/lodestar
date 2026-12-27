@@ -189,10 +189,14 @@ describe('project request binding and cancellation fence', () => {
 
   test('an action error after run creation retains request association and reports uncertainty', async () => {
     let starts = 0
-    const h = harness({
-      startWorker: () => { starts++; return resolvedHandle() },
-      writeArtifact: () => { throw new Error('artifact storage unavailable') },
-    })
+    const control = controlledHandle()
+    const h = harness({ startWorker: () => { starts++; return control.handle } })
+    const readSnapshot = (h.service as any).readSnapshot.bind(h.service)
+    let failOnce = true
+    ;(h.service as any).readSnapshot = (run: unknown) => {
+      if (failOnce) { failOnce = false; throw new Error('post-admission response unavailable') }
+      return readSnapshot(run)
+    }
     const principal = h.service.projectPrincipal(context())
     const binding = h.service.getProjectBinding(principal).binding_id
     await expect(h.service.startRun(principal, request('created-before-error'), binding)).rejects.toThrow(/same request_id/)
@@ -201,7 +205,9 @@ describe('project request binding and cancellation fence', () => {
     expect(observed.state).toBe('admitted')
     const replay = await h.service.startRun(principal, request('created-before-error'), binding)
     expect(replay.runId).toBe(observed.run!.runId)
-    expect(starts).toBe(0)
+    expect(starts).toBe(1)
+    control.resolve()
+    await waitForRun(h.service, principal, replay.runId, 'completed')
   })
 
   test('pre-admission rejection exposes a durable null runId without inventing a run', async () => {

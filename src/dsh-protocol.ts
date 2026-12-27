@@ -5,6 +5,11 @@ import type { ConversationLaunch } from './conversation'
 /** Offline test fixture snapshot only; production selects latest and checks the protocol version. */
 export const DSH_VERSION = '0.2.1-rc.2'
 export const DSH_PROTOCOL_VERSION = 1
+/** One frame per line. `node:readline` on the other side also breaks lines at U+2028/U+2029,
+ * which JSON allows unescaped inside strings. */
+export function dshLine(frame: unknown): string {
+  return JSON.stringify(frame).replace(/[\u2028\u2029]/g, char => char === '\u2028' ? '\\u2028' : '\\u2029') + '\n'
+}
 export interface DshModel {
   model: string
   display: string

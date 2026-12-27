@@ -34,6 +34,8 @@ export interface TokenSourceModelCatalogState {
   status: 'idle' | 'loading' | 'ready' | 'disabled' | 'failed'
   updatedAt: number | null
   error?: string
+  /** 上游要求的等待（Retry-After），后台刷新据此推迟下一次。 */
+  retryAfterMs?: number
 }
 
 // ── 统一用量(codex 5h/weekly、glm 5h/monthly 归一) ────────────────────
@@ -71,6 +73,8 @@ export interface UsageSnapshotUnified {
   tier?: string
   windows: UsageWindowUnified[]
   reason?: string
+  /** A saved login that no longer works; `reason` says how to sign in again. Set together with `no_credentials`. */
+  loginExpired?: true
   fetchedAt?: number
   /** Minimum delay reported by the quota service after a failed read. */
   retryAfterMs?: number
