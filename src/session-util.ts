@@ -57,7 +57,10 @@ export type LifecycleProgressOpts = {
   preservedRecoveryToken?: object
   /** stop only: the group is gone (dissolved, or the bot left). Card endings and notices cannot be delivered and a
    * failed one still waits out its one-minute recovery window, so stop only cleans up locally. */
-  chatGone?: boolean}
+  chatGone?: boolean
+  /** stop only: files the Agent already delivered are neither cancelled nor waited for; they go on in the background. */
+  keepFiles?: boolean
+}
 
 export type WorktreeActionResult = { ok: boolean; message: string; card: object }
 export type ModelActionResult = {

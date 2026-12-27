@@ -90,9 +90,9 @@ export interface TurnState {
   imageDeliveryInflight?: Map<string, Set<Promise<void>>>
   /** 等待原轮次收尾时和其他取消提示一起处理，群解散时不再发消息。 */
   cancelledImages?: string[]
-  /** 后端进程已退出：卡片马上收尾，没传完的文件在后台传完；图片赶不上嵌进卡片，改为单独发。 */
+  /** `stop` 或后端进程退出：卡片马上收尾，没传完的文件在后台传完；图片赶不上嵌进卡片，改为单独发。 */
   filesInBackground?: boolean
-  /** 换卡收旧卡时正在等上面的图片；进程退出时调用它，不再等。 */
+  /** 换卡收旧卡时正在等上面的图片；`stop` 或进程退出时调用它，不再等。 */
   releaseImageWait?: () => void
   /** Current turn plan as reported by Codex app-server
    * turn/plan/updated. Deltas are only for the pre-authoritative
@@ -283,10 +283,10 @@ export interface TurnState {
   /** 已识别过的宿主 askusr marker 原文。assistant 文本是累积增量，
    * 不去重会在每次 delta 上重复建 ask 卡。 */
   hostAskMarkersSeen: Set<string>
-  /** Chat attachments (≤ 30 MB), like cloud uploads: settle before the turn closes, cancelled by stop/kill/restart. */
+  /** Chat attachments (≤ 30 MB), like cloud uploads: settle before the turn closes, cancelled by kill/restart. */
   chatAttachments?: ChatAttachmentHandle
-  /** Cloud uploads survive conversation-card rotations and settle before the turn closes. */
-  fileDelivery?: FileDeliveryHandle
+  /** 云空间交付，一批一张卡：传完就发，之后再来的文件另开一批。换卡不影响，收尾等全部落定。 */
+  driveDeliveries?: FileDeliveryHandle[]
 }
 
 export type Status = 'idle' | 'working' | 'awaiting_permission' | 'starting' | 'stopped'
