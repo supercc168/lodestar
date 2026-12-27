@@ -15,7 +15,7 @@
  * 并在原群留一句说明。提示文案不带 chat_id 或成员 ID，日志只记固定字面量。
  */
 import { feishuErrorDetails, redactMemberIds } from './feishu-errors'
-import { sanitizeSessionName } from './session-name'
+import { isRenameStopOrKillCommand, isSameBaseTempRename, runningRenameErrorText, sanitizeSessionName } from './session-name'
 
 /** 改绑规则读取的 Session 字段；`Session` 满足这个结构。 */
 export interface ChatBindingSession {
@@ -197,6 +197,18 @@ export function createChatBindingRuntime<TSession extends ChatBindingSession>(
   }
 
   const admit = async (chatId: string, sessionName: string, commandText: string): Promise<boolean> => {
+    const existing = deps.registry.get(chatId)
+    if (existing && existing.sessionName !== sessionName
+      && !isSameBaseTempRename(existing.sessionName, sessionName)
+      && existing.isRunning()) {
+      if (isRenameStopOrKillCommand(commandText)) {
+        deps.log('chat-binding: stop allowed on renamed chat')
+        return true
+      }
+      deps.log('chat-binding: running rename rejected')
+      await deps.sendText(chatId, `❌ ${runningRenameErrorText(existing.sessionName, sessionName)}`)
+      return false
+    }
     if (BIND_COMMAND.test(commandText.trim())) {
       await deps.sendText(chatId, await takeOver(chatId, sessionName))
       return false

@@ -588,9 +588,13 @@ describe('sessionFor after a group rename', () => {
     const events: string[] = []
     class NamedSession implements TempSessionHandle {
       running = false
-      readonly workDir: string
-      constructor(readonly sessionName: string) { this.workDir = `/projects/${sessionName}` }
+      workDir: string
+      constructor(public sessionName: string) { this.workDir = `/projects/${sessionName}` }
       isRunning(): boolean { return this.running }
+      renameSession(nextName: string): void {
+        events.push(`rename:${this.sessionName}->${nextName}`)
+        this.sessionName = nextName
+      }
       applyConversationRouting(): void {}
       async start(): Promise<boolean> { return true }
       async startForked(): Promise<boolean> { return true }
@@ -600,6 +604,7 @@ describe('sessionFor after a group rename', () => {
     }
     const sessions = new Map<string, NamedSession>()
     const bindings = new Map<string, string>([['foo', 'chat-1']])
+    const leases = new Map<string, string>()
     const runtime = createTempSessionRuntime({
       registry: sessions,
       createSession: (sessionName, chatId) => {
@@ -610,13 +615,23 @@ describe('sessionFor after a group rename', () => {
       disbandChatForSessionExact: async () => ({ chatId: 'chat-1', disbanded: true }),
       chatIdForSession: name => bindings.get(name) ?? null,
       unbindSessionChat: name => { events.push(`unbind:${name}`); bindings.delete(name) },
+      leasedTempSessionForChat: chatId => leases.get(chatId) ?? null,
+      renameTempSessionState: (prev, next, chatId) => {
+        events.push(`migrate:${prev}->${next}@${chatId}`)
+        if (bindings.get(prev) === chatId) {
+          bindings.delete(prev)
+          bindings.set(next, chatId)
+        }
+        if (leases.get(chatId) === prev) leases.set(chatId, next)
+      },
+      onSessionRetired: () => { events.push('retired') },
       clearSessionConversationState: () => {},
-      registerTempSessionLease: () => {},
-      hasTempSessionLease: () => true,
+      registerTempSessionLease: (name, chatId) => { leases.set(chatId, name) },
+      hasTempSessionLease: (name, chatId) => leases.get(chatId) === name,
       replaceTurnAnchors: () => {},
       log: () => {},
     })
-    return { runtime, sessions, bindings, events }
+    return { runtime, sessions, bindings, leases, events }
   }
 
   test('a stopped session is retired so the new name maps to its own project', () => {
@@ -630,7 +645,7 @@ describe('sessionFor after a group rename', () => {
     expect(sessions.get('chat-1')).toBe(renamed)
     // The old name no longer points notifications at the renamed group.
     expect(bindings.has('foo')).toBe(false)
-    expect(events).toEqual(['create:foo@chat-1', 'dispose:foo', 'unbind:foo', 'create:bar@chat-1'])
+    expect(events).toEqual(['create:foo@chat-1', 'dispose:foo', 'unbind:foo', 'retired', 'create:bar@chat-1'])
   })
 
   test('running work keeps its project and the conflict is reported instead of stopping it', () => {
@@ -639,11 +654,104 @@ describe('sessionFor after a group rename', () => {
     sessions.get('chat-1')!.running = true
 
     expect(() => runtime.sessionFor('chat-1', 'bar')).toThrow('原群名「foo」的会话仍在运行')
+    expect(() => runtime.sessionFor('chat-1', 'bar')).toThrow('请先发送 kill 结束原会话')
     expect(sessions.get('chat-1')).toBe(original)
     expect(bindings.get('foo')).toBe('chat-1')
     expect(events).toEqual(['create:foo@chat-1'])
     // Renaming back reaches the same session again, so it can be stopped normally.
     expect(runtime.sessionFor('chat-1', 'foo')).toBe(original)
+  })
+
+  test('allowRunningControl reaches the running session and retires it once stopped', () => {
+    const { runtime, sessions, bindings, events } = renameHarness()
+    const original = runtime.sessionFor('chat-1', 'foo')
+    original.running = true
+
+    expect(runtime.sessionFor('chat-1', 'bar', { allowRunningControl: true })).toBe(original)
+    expect(runtime.retireStoppedRenamedSession('chat-1', 'bar')).toBe(false)
+    original.running = false
+    expect(runtime.retireStoppedRenamedSession('chat-1', 'bar')).toBe(true)
+    expect(bindings.has('foo')).toBe(false)
+    expect(sessions.has('chat-1')).toBe(false)
+    const next = runtime.sessionFor('chat-1', 'bar')
+    expect(next).not.toBe(original)
+    expect(next.sessionName).toBe('bar')
+    expect(events).toEqual([
+      'create:foo@chat-1',
+      'dispose:foo',
+      'unbind:foo',
+      'retired',
+      'create:bar@chat-1',
+    ])
+  })
+
+  test('same-base temporary group renames migrate in place without stopping work', () => {
+    const { runtime, sessions, bindings, leases, events } = renameHarness()
+    bindings.clear()
+    bindings.set('lodestar-ms*1227-1410', 'chat-1')
+    leases.set('chat-1', 'lodestar-ms*1227-1410')
+    const original = runtime.sessionFor('chat-1', 'lodestar-ms*1227-1410')
+    original.running = true
+
+    const renamed = runtime.sessionFor('chat-1', 'lodestar-ms*blood语言研究')
+    expect(renamed).toBe(original)
+    expect(renamed.sessionName).toBe('lodestar-ms*blood语言研究')
+    expect(renamed.isRunning()).toBe(true)
+    expect(bindings.has('lodestar-ms*1227-1410')).toBe(false)
+    expect(bindings.get('lodestar-ms*blood语言研究')).toBe('chat-1')
+    expect(leases.get('chat-1')).toBe('lodestar-ms*blood语言研究')
+    expect(sessions.get('chat-1')).toBe(original)
+
+    original.running = false
+    bindings.set('proj[feat]*1227-1410', 'chat-2')
+    leases.set('chat-2', 'proj[feat]*1227-1410')
+    const wt = runtime.sessionFor('chat-2', 'proj[feat]*1227-1410')
+    expect(runtime.sessionFor('chat-2', 'proj[feat]*notes')).toBe(wt)
+    expect(wt.sessionName).toBe('proj[feat]*notes')
+    expect(events).toEqual([
+      'create:lodestar-ms*1227-1410@chat-1',
+      'migrate:lodestar-ms*1227-1410->lodestar-ms*blood语言研究@chat-1',
+      'rename:lodestar-ms*1227-1410->lodestar-ms*blood语言研究',
+      'create:proj[feat]*1227-1410@chat-2',
+      'migrate:proj[feat]*1227-1410->proj[feat]*notes@chat-2',
+      'rename:proj[feat]*1227-1410->proj[feat]*notes',
+    ])
+  })
+
+  test('unloaded temporary group lease migrates before creating the session', () => {
+    const { runtime, bindings, leases, events } = renameHarness()
+    bindings.clear()
+    bindings.set('proj*1227-1410', 'chat-3')
+    leases.set('chat-3', 'proj*1227-1410')
+
+    const created = runtime.sessionFor('chat-3', 'proj*topic')
+    expect(created.sessionName).toBe('proj*topic')
+    expect(bindings.get('proj*topic')).toBe('chat-3')
+    expect(leases.get('chat-3')).toBe('proj*topic')
+    expect(events).toEqual([
+      'migrate:proj*1227-1410->proj*topic@chat-3',
+      'create:proj*topic@chat-3',
+    ])
+  })
+
+  test('disbandTempSession migrates a same-base renamed temporary group before deleting it', async () => {
+    const { runtime, bindings, leases, events } = renameHarness()
+    bindings.clear()
+    bindings.set('proj[feat]*1227-1410', 'chat-1')
+    leases.set('chat-1', 'proj[feat]*1227-1410')
+
+    const result = await runtime.disbandTempSession('proj[feat]*blood 语言研究', 'chat-1')
+    expect(result).toEqual({ ok: true })
+    expect(events).toEqual([
+      'migrate:proj[feat]*1227-1410->proj[feat]*blood_语言研究@chat-1',
+    ])
+  })
+
+  test('main project <-> temporary group rename is treated as cross-workspace', () => {
+    const { runtime } = renameHarness()
+    const main = runtime.sessionFor('chat-1', 'foo')
+    main.running = true
+    expect(() => runtime.sessionFor('chat-1', 'foo*note')).toThrow('原群名「foo」的会话仍在运行')
   })
 
   test('a binding that already moved to another chat is left alone', () => {

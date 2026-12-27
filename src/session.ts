@@ -975,7 +975,7 @@ export class Session {
   watchdogOpeningToken: object | null = null
 
   constructor(
-    public readonly sessionName: string,
+    public sessionName: string,
     public readonly chatId: string,
     public opts: SessionOpts = {},
   ) {
@@ -1118,6 +1118,14 @@ export class Session {
     return sessionWorktree.worktreeSessionDir(this)
   }
   isRunning(): boolean { return !!this.proc && this.proc.isAlive() }
+  renameSession(nextName: string): void {
+    if (this.sessionName === nextName) return
+    if (!feishu.isSameBaseTempRename(this.sessionName, nextName)) {
+      throw new Error(`cannot rename active session "${this.sessionName}" across workspaces to "${nextName}"`)
+    }
+    this.sessionName = nextName
+    this.opts.onLifecycleChange?.()
+  }
   currentProvider(): AgentProvider { return this.selectedProvider }
 
   abandonModelCustomPrompt(): void { sessionModel.abandonModelCustomPrompt(this) }

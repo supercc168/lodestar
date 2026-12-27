@@ -437,6 +437,29 @@ export class AgentService {
     throwCancellationFailures(results)
   }
 
+  renameSession(previousName: string, nextName: string, chatId: string): void {
+    if (previousName === nextName || !chatId) return
+    const oldKey = this.sessionKey(previousName, chatId)
+    const newKey = this.sessionKey(nextName, chatId)
+    const oldEpoch = this.cancellationEpochBySession.get(oldKey)
+    if (oldEpoch !== undefined) {
+      const nextEpoch = this.cancellationEpochBySession.get(newKey) ?? 0
+      this.cancellationEpochBySession.set(newKey, Math.max(oldEpoch, nextEpoch))
+      this.cancellationEpochBySession.delete(oldKey)
+    }
+    for (const run of this.runs.values()) {
+      if (agentRunOwner(run.snapshot).kind !== 'session') continue
+      if (run.snapshot.chatId !== chatId || run.snapshot.sessionName !== previousName) continue
+      run.snapshot.sessionName = nextName
+      if (run.snapshot.owner) run.snapshot.owner = { ...run.snapshot.owner, name: nextName }
+      if (run.context?.owner.kind === 'session') {
+        run.context = { ...run.context, owner: { ...run.context.owner, name: nextName } }
+      }
+      try { this.persist(run) }
+      catch (error) { logError('agent-service: session rename persist failed', error) }
+    }
+  }
+
   async cancelProjectRunFromCard(runId: string, chatId: string, messageId: string, userId: string): Promise<boolean> {
     const run = this.runs.get(runId)
     if (!run || agentRunOwner(run.snapshot).kind !== 'project' || !userId || !messageId

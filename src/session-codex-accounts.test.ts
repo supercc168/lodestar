@@ -133,7 +133,7 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'session-codex-account-'))
   mkdirSync(join(root, 'native'))
   store = new CodexAccounts(join(root, 'native'), join(root, 'accounts'), join(root, 'state.json'))
-  for (const key of ['list', 'get', 'find', 'ensure', 'remove', 'selected', 'preferred', 'selectAuto', 'select', 'recordLogin', 'home', 'revision'] as const) {
+  for (const key of ['list', 'get', 'find', 'ensure', 'remove', 'selected', 'preferred', 'selectAuto', 'select', 'renameSession', 'recordLogin', 'home', 'revision'] as const) {
     spies.push(spyOn(codexAccounts, key).mockImplementation((...args: any[]) => (store[key] as any)(...args)))
   }
   previous = listTokenSources(); resetTokenSourceRegistry()

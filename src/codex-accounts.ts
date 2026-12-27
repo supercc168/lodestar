@@ -168,6 +168,15 @@ export class CodexAccounts {
     Object.defineProperty(state.selections, sessionName, { value: id, enumerable: true, writable: true, configurable: true })
     writeJsonStateAtomic(this.stateFile, state)
   }
+  renameSession(previousName: string, nextName: string): void {
+    if (previousName === nextName) return
+    const state = this.read()
+    if (!Object.prototype.hasOwnProperty.call(state.selections, previousName)) return
+    const selectedId = state.selections[previousName]
+    delete state.selections[previousName]
+    Object.defineProperty(state.selections, nextName, { value: selectedId, enumerable: true, writable: true, configurable: true })
+    writeJsonStateAtomic(this.stateFile, state)
+  }
   recordLogin(id: string, account: { email?: string | null; planType?: string }): void {
     this.loginEmails.set(id, account.email ?? null)
     const state = this.read()

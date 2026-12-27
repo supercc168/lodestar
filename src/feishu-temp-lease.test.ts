@@ -34,16 +34,24 @@ function runFresh(work: string, leases?: object) {
     import * as feishu from ${JSON.stringify(feishuModule)}
     const {
       bindSessionToChat,
+      bindSessionModel,
+      bindSessionResume,
       clearSessionConversationState,
+      getSessionModelSelection,
+      getSessionResume,
+      getTurnAnchors,
       hasTempSessionLease,
       listTempSessionLeases,
       loadTempSessionLeases,
       mainChatIdForSession,
       mainSessionName,
       registerTempSessionLease,
+      renameSessionConversationState,
+      seedTurnAnchors,
       tempChatName,
       tempProjectName,
       tempRoleChatName,
+      tempSessionLeaseNameForChat,
       withChatNameLock,
     } = feishu
     import { readFileSync } from 'node:fs'
@@ -325,6 +333,110 @@ describe('temporary-session chat API guards', () => {
     expect(result.value.statusError).toContain('dissolved')
     expect(result.value.deletesBeforeMatch).toBe(0)
     expect(result.value.done).toEqual({ chatId: 'oc_temp', disbanded: true })
+    expect(result.value.deleteCalls).toBe(1)
+  })
+
+  test('renameSessionConversationState migrates lease, binding, resume, model and turns without clobbering another chat', () => {
+    const result = runFresh(`
+      const realNow = Date.now
+      Date.now = () => 12345
+      registerTempSessionLease('project*1227-1410', 'oc_temp')
+      Date.now = realNow
+      bindSessionToChat('project*1227-1410', 'oc_temp')
+      bindSessionResume('project*1227-1410', { provider: 'claude', sessionId: 'sid-1', cwd: '/work/project' })
+      bindSessionModel('project*1227-1410', 'claude', 'claude-opus-4', 'high', 'claude-sub')
+      seedTurnAnchors('project*1227-1410', [{
+        checkpoint: { provider: 'claude', source: { provider: 'claude', sessionId: 'sid-1', cwd: '/work/project' }, throughMessageId: 'm1' },
+        preview: 'hello', ts: 1000, writes: [],
+      }])
+
+      const owns = renameSessionConversationState('project*1227-1410', 'project*blood语言研究', 'oc_temp')
+      const migrated = {
+        owns,
+        oldLease: hasTempSessionLease('project*1227-1410', 'oc_temp'),
+        newLease: hasTempSessionLease('project*blood语言研究', 'oc_temp'),
+        leaseName: tempSessionLeaseNameForChat('oc_temp'),
+        leases: listTempSessionLeases(),
+        oldChat: feishu.boundChatIdForSession('project*1227-1410'),
+        newChat: feishu.boundChatIdForSession('project*blood语言研究'),
+        oldResume: getSessionResume('project*1227-1410', 'claude'),
+        newResume: getSessionResume('project*blood语言研究', 'claude'),
+        oldModel: getSessionModelSelection('project*1227-1410'),
+        newModel: getSessionModelSelection('project*blood语言研究'),
+        oldTurns: getTurnAnchors('project*1227-1410').length,
+        newTurns: getTurnAnchors('project*blood语言研究').length,
+      }
+
+      // If the old name was already rebound to another chat, only this chat's lease moves.
+      registerTempSessionLease('other*1227-1410', 'oc_a')
+      bindSessionToChat('other*1227-1410', 'oc_b')
+      bindSessionResume('other*1227-1410', { provider: 'claude', sessionId: 'sid-other', cwd: '/work/other' })
+      bindSessionModel('other*1227-1410', 'claude', 'claude-sonnet-4', 'medium', 'claude-sub')
+      const ownsForeign = renameSessionConversationState('other*1227-1410', 'other*renamed', 'oc_a')
+      out({
+        migrated,
+        ownsForeign,
+        foreignLeaseMoved: hasTempSessionLease('other*renamed', 'oc_a'),
+        foreignChat: feishu.boundChatIdForSession('other*1227-1410'),
+        foreignResume: getSessionResume('other*1227-1410', 'claude'),
+        foreignModel: getSessionModelSelection('other*1227-1410'),
+        movedForeignResume: getSessionResume('other*renamed', 'claude'),
+      })
+    `)
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(result.value.migrated).toEqual({
+      owns: true,
+      oldLease: false,
+      newLease: true,
+      leaseName: 'project*blood语言研究',
+      leases: [{ sessionName: 'project*blood语言研究', chatId: 'oc_temp', createdAt: 12345 }],
+      oldChat: null,
+      newChat: 'oc_temp',
+      oldResume: null,
+      newResume: 'sid-1',
+      oldModel: null,
+      newModel: { provider: 'claude', model: 'claude-opus-4', effort: 'high', tokenSourceId: 'claude-sub' },
+      oldTurns: 0,
+      newTurns: 1,
+    })
+    expect(result.value.ownsForeign).toBe(false)
+    expect(result.value.foreignLeaseMoved).toBe(true)
+    expect(result.value.foreignChat).toBe('oc_b')
+    expect(result.value.foreignResume).toBe('sid-other')
+    expect(result.value.foreignModel).toEqual({ provider: 'claude', model: 'claude-sonnet-4', effort: 'medium', tokenSourceId: 'claude-sub' })
+    expect(result.value.movedForeignResume).toBeNull()
+  })
+
+  test('disbandChatForSessionExact allows sanitized exact matches and rejects different same-base or cross-base names', () => {
+    const result = runFresh(`
+      const calls = { delete: 0 }
+      feishu.client.im.chat.delete = async () => { calls.delete++; return { code: 0 } }
+
+      feishu.client.im.chat.get = async () => ({ code: 0, data: { name: 'project*blood 语言研究', chat_status: 'normal' } })
+      const allowed = await feishu.disbandChatForSessionExact('project*blood_语言研究', 'oc_temp')
+
+      feishu.client.im.chat.get = async () => ({ code: 0, data: { name: 'project*别的群', chat_status: 'normal' } })
+      let sameBaseErr = ''
+      try { await feishu.disbandChatForSessionExact('project*blood_语言研究', 'oc_temp') }
+      catch (value) { sameBaseErr = value instanceof Error ? value.message : String(value) }
+
+      feishu.client.im.chat.get = async () => ({ code: 0, data: { name: 'project', chat_status: 'normal' } })
+      let mainErr = ''
+      try { await feishu.disbandChatForSessionExact('project*1227-1410', 'oc_temp') }
+      catch (value) { mainErr = value instanceof Error ? value.message : String(value) }
+
+      feishu.client.im.chat.get = async () => ({ code: 0, data: { name: 'other*topic', chat_status: 'normal' } })
+      let otherErr = ''
+      try { await feishu.disbandChatForSessionExact('project*1227-1410', 'oc_temp') }
+      catch (value) { otherErr = value instanceof Error ? value.message : String(value) }
+
+      out({ allowed, sameBaseErr, mainErr, otherErr, deleteCalls: calls.delete })
+    `)
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(result.value.allowed).toEqual({ chatId: 'oc_temp', disbanded: true })
+    expect(result.value.sameBaseErr).toContain('refusing to delete')
+    expect(result.value.mainErr).toContain('refusing to delete')
+    expect(result.value.otherErr).toContain('refusing to delete')
     expect(result.value.deleteCalls).toBe(1)
   })
 })
