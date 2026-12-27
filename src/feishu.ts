@@ -53,7 +53,10 @@ import { codexAccounts, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
 import { scrubAgentHostEnv } from './agent-env'
 import { keepUnreadableState, writeJsonStateAtomic } from './state-store'
 import { profileForWorkspace, resolveWorkspaceDir } from './workspace'
-import { SESSION_NAME_MAX, mainSessionName, normalizeTempRole, stripTempSuffix, tempProjectName, tempRoleChatName } from './session-name'
+import {
+  SESSION_NAME_MAX, isSameBaseTempRename, mainSessionName, normalizeTempRole, sanitizeSessionName, stripTempSuffix,
+  tempProjectName, tempRoleChatName,
+} from './session-name'
 import { initProjectRepository } from './worktree'
 import { CARD_JSON_MAX_BYTES, neutralizeMarkdownImagesInCard, sanitizeMarkdownForCardKit } from './cards/elements'
 import {
@@ -145,6 +148,10 @@ export function registerTempSessionLease(sessionName: string, chatId: string): v
 export function hasTempSessionLease(sessionName: string, chatId: string): boolean {
   const lease = tempSessionLeaseByChat.get(chatId)
   return lease?.sessionName === sessionName && lease.chatId === chatId
+}
+
+export function tempSessionLeaseNameForChat(chatId: string): string | null {
+  return tempSessionLeaseByChat.get(chatId)?.sessionName ?? null
 }
 
 export function clearTempSessionLease(sessionName: string, chatId?: string): void {
@@ -1053,7 +1060,7 @@ export function setSessionBranchBase(sessionName: string, base: ConversationBran
 }
 
 // 会话名后缀解析单一真相源在 src/session-name.ts，这里 re-export 保持既有调用方不变。
-export { SESSION_NAME_MAX, mainSessionName, normalizeTempRole, stripTempSuffix, tempProjectName, tempRoleChatName }
+export { SESSION_NAME_MAX, isSameBaseTempRename, mainSessionName, normalizeTempRole, stripTempSuffix, tempProjectName, tempRoleChatName }
 
 // ── 临时群名(*后缀,同目录多会话) ───────────────────────────────────
 // 与 worktree 的 [slug](独立目录 + git 分支)区分:*后缀 = 同一项目目录、新群、
@@ -1259,6 +1266,105 @@ export function clearSessionConversationState(sessionName: string, chatIdHint?: 
     throw failures.length === 1
       ? failures[0]
       : new AggregateError(failures, `failed to clear and restore conversation state for ${sessionName}`)
+  }
+}
+
+/**
+ * Migrate conversation-scoped state when one chat renames within the same
+ * temporary-session base workspace. Returns whether `previousName` belonged
+ * to this chat (or was unbound), so callers only migrate other name-keyed
+ * stores when they do not belong to a different chat.
+ */
+export function renameSessionConversationState(
+  previousName: string,
+  nextName: string,
+  chatId: string,
+): boolean {
+  if (!chatId) throw new Error('cannot rename conversation state without chat_id')
+  if (previousName === nextName) return true
+
+  const prevLease = tempSessionLeaseByChat.get(chatId)
+  const migratingLease = prevLease?.sessionName === previousName
+  if (migratingLease) {
+    if (!tempProjectName(nextName)) {
+      throw new Error(`refusing to rename temporary lease to non-temporary session name "${nextName}"`)
+    }
+    for (const lease of tempSessionLeaseByChat.values()) {
+      if (lease.sessionName === nextName && lease.chatId !== chatId) {
+        throw new Error(`temporary session name "${nextName}" is already leased to ${lease.chatId}`)
+      }
+    }
+  }
+
+  const prevBoundOld = preferredChatForSession.get(previousName)
+  const ownsPreviousName = prevBoundOld === undefined || prevBoundOld === chatId
+  const prevBoundNew = preferredChatForSession.get(nextName)
+  const prevResumeOld = lastSessionRefByName.get(previousName)
+  const prevResumeNew = lastSessionRefByName.get(nextName)
+  const prevModelOld = selectedModelByName.get(previousName)
+  const prevModelNew = selectedModelByName.get(nextName)
+  const prevTurnsOld = turnsBySession.get(previousName)
+  const prevTurnsNew = turnsBySession.get(nextName)
+
+  const changedChat = ownsPreviousName && (prevBoundOld === chatId || prevBoundNew === undefined)
+  const changedResume = ownsPreviousName && prevResumeOld !== undefined
+  const changedModel = ownsPreviousName && prevModelOld !== undefined
+  const changedTurns = ownsPreviousName && prevTurnsOld !== undefined
+
+  if (migratingLease && prevLease) {
+    tempSessionLeaseByChat.set(chatId, { ...prevLease, sessionName: nextName })
+  }
+  if (ownsPreviousName) {
+    if (prevBoundOld === chatId) preferredChatForSession.delete(previousName)
+    if (prevBoundNew === undefined || prevBoundNew === chatId) preferredChatForSession.set(nextName, chatId)
+    if (prevResumeOld !== undefined) {
+      lastSessionRefByName.set(nextName, { ...prevResumeNew, ...prevResumeOld })
+      lastSessionRefByName.delete(previousName)
+    }
+    if (prevModelOld !== undefined) {
+      selectedModelByName.set(nextName, prevModelOld)
+      selectedModelByName.delete(previousName)
+    }
+    if (prevTurnsOld !== undefined) {
+      turnsBySession.set(nextName, prevTurnsOld)
+      turnsBySession.delete(previousName)
+    }
+  }
+
+  const saves: Array<() => void> = []
+  if (changedChat) saves.push(saveSessionChatMapChecked)
+  if (changedResume) saves.push(saveSessionResumeMapChecked)
+  if (changedModel) saves.push(saveSessionModelMapChecked)
+  if (changedTurns) saves.push(saveSessionTurnsMapChecked)
+  if (migratingLease) saves.push(saveTempSessionLeases)
+
+  const restoreMap = <K, V>(map: Map<K, V>, key: K, value: V | undefined): void => {
+    if (value !== undefined) map.set(key, value)
+    else map.delete(key)
+  }
+
+  try {
+    for (const save of saves) save()
+    return ownsPreviousName
+  } catch (error) {
+    if (migratingLease && prevLease) tempSessionLeaseByChat.set(chatId, prevLease)
+    if (ownsPreviousName) {
+      restoreMap(preferredChatForSession, previousName, prevBoundOld)
+      restoreMap(preferredChatForSession, nextName, prevBoundNew)
+      restoreMap(lastSessionRefByName, previousName, prevResumeOld)
+      restoreMap(lastSessionRefByName, nextName, prevResumeNew)
+      restoreMap(selectedModelByName, previousName, prevModelOld)
+      restoreMap(selectedModelByName, nextName, prevModelNew)
+      restoreMap(turnsBySession, previousName, prevTurnsOld)
+      restoreMap(turnsBySession, nextName, prevTurnsNew)
+    }
+    const failures: unknown[] = [error]
+    for (const save of saves) {
+      try { save() } catch (restoreError) { failures.push(restoreError) }
+    }
+    throw failures.length === 1
+      ? failures[0]
+      : new AggregateError(failures, `failed to rename and restore conversation state for ${previousName}`)
   }
 }
 
@@ -1686,7 +1792,8 @@ export async function disbandChatForSessionExact(
 ): Promise<{ chatId: string; disbanded: boolean; left?: boolean }> {
   if (!chatId) throw new Error('cannot disband a temporary session without an exact chat_id')
   const status = await fetchChatStatus(chatId)
-  if (status.name !== sessionName) {
+  const actualSessionName = status.name ? sanitizeSessionName(status.name) : ''
+  if (actualSessionName !== sessionName) {
     throw new Error(`refusing to delete chat ${chatId}: expected name "${sessionName}", got "${status.name ?? ''}"`)
   }
   if (!isNormalChatStatus(status.status)) {

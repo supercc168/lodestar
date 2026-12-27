@@ -87,6 +87,45 @@ describe('same-name group binding', () => {
     expect(h.texts).toEqual([])
   })
 
+  test('cross-workspace rename of a running session blocks ordinary messages and bind without rebinding, while allowing kill and stop', async () => {
+    const h = harness({
+      bindings: { foo: 'oc_one', bar: 'oc_other' },
+      sessions: [fakeSession('foo', 'oc_one', true), fakeSession('bar', 'oc_other', true)],
+    })
+    for (const msg of ['hello', 'bind', 'hi', 'rs']) {
+      expect(await h.runtime.admit('oc_one', 'bar', msg)).toBe(false)
+    }
+    expect(h.bindings.get('bar')).toBe('oc_other')
+    expect(h.bindings.get('foo')).toBe('oc_one')
+    expect(h.texts[0]![1]).toContain('原群名「foo」的会话仍在运行')
+    expect(h.texts[0]![1]).toContain('请先发送 kill 结束原会话')
+    expect(h.reads).toEqual([])
+
+    for (const cmd of ['kill', 'KL', 'stop', 'st']) {
+      expect(await h.runtime.admit('oc_one', 'bar', cmd)).toBe(true)
+    }
+    expect(h.bindings.get('bar')).toBe('oc_other')
+    expect(h.bindings.get('foo')).toBe('oc_one')
+    expect(h.reads).toEqual([])
+  })
+
+  test('same-base temporary group rename binds the new name when free and rejects when occupied', async () => {
+    const free = harness({
+      bindings: { 'proj*1227-1410': 'oc_one' },
+      sessions: [fakeSession('proj*1227-1410', 'oc_one', true)],
+    })
+    expect(await free.runtime.admit('oc_one', 'proj*topic', '继续')).toBe(true)
+    expect(free.bindings.get('proj*topic')).toBe('oc_one')
+
+    const busy = harness({
+      bindings: { 'proj*1227-1410': 'oc_one', 'proj*topic': 'oc_other' },
+      sessions: [fakeSession('proj*1227-1410', 'oc_one', true), fakeSession('proj*topic', 'oc_other', true)],
+    })
+    expect(await busy.runtime.admit('oc_one', 'proj*topic', '继续')).toBe(false)
+    expect(busy.bindings.get('proj*topic')).toBe('oc_other')
+    expect(busy.texts[0]![1]).toContain('群名冲突')
+  })
+
   test('a same-name group never takes the binding while the bound group runs the session', async () => {
     const h = harness({ bindings: { foo: 'oc_original' }, sessions: [fakeSession('foo', 'oc_original', true)] })
     for (const text of ['hi', '帮我看看', 'kill']) expect(await h.runtime.admit('oc_samename', 'foo', text)).toBe(false)

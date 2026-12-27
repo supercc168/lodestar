@@ -68,6 +68,7 @@ import {
 } from './src/agent-project-client'
 import { resolveAgentProject } from './src/agent-project'
 import { agentApiUrl } from './src/agent-runtime'
+import { codexAccounts } from './src/codex-accounts'
 import { codexLogins } from './src/codex-login'
 import { settleCodexAccountCards } from './src/session-codex-accounts'
 import { ensureRelaySkill } from './src/relay-skill'
@@ -110,6 +111,7 @@ import {
 } from './src/temp-session-runtime'
 import { createChatDisbandRuntime, setGoneChatHandler } from './src/chat-disband'
 import { createChatBindingRuntime } from './src/chat-binding'
+import { isRenameStopOrKillCommand, runningRenameErrorText } from './src/session-name'
 import { cardActionRequesterTenant, messageRequesterTenant, shouldSeedDebugContext } from './src/requester-tenant'
 import {
   isP2pMessage, P2P_REFRESH_ANSWER_MS, P2P_REFRESH_SLOW_TOAST, p2pRefreshRefusal, p2pRefreshResponse, refreshP2pPanel, replyP2pPanel,
@@ -350,7 +352,8 @@ function enqueueMessage(data: any): boolean {
   const inbound = data?.message
   if (inbound && !seenMessageIds.has(String(inbound.message_id ?? ''))
     && !isStaleAtReceipt(Number(inbound.create_time ?? 0), Date.now(), STALE_THRESHOLD_MS)) {
-    cancelCompactionOnArrival(sessions.get(String(inbound.chat_id ?? '')), inbound.message_type, inbound.content)
+    const inboundChatId = String(inbound.chat_id ?? '')
+    cancelCompactionOnArrival(sessions.get(inboundChatId), inbound.message_type, inbound.content, feishu.chatNameCache.get(inboundChatId))
   }
   void admitted.completion.catch(e => {
     logError('daemon.inbound.failed', e)
@@ -386,6 +389,14 @@ const tempSessionRuntime = createTempSessionRuntime<Session>({
   disbandChatForSessionExact: feishu.disbandChatForSessionExact,
   chatIdForSession: feishu.chatIdForSession,
   unbindSessionChat: feishu.unbindSessionChat,
+  leasedTempSessionForChat: feishu.tempSessionLeaseNameForChat,
+  renameTempSessionState: (previousName, nextName, chatId) => {
+    const ownsPrevious = feishu.renameSessionConversationState(previousName, nextName, chatId)
+    if (ownsPrevious) codexAccounts.renameSession(previousName, nextName)
+    agentService.renameSession(previousName, nextName, chatId)
+    sessionRecovery.renamePending(previousName, nextName)
+  },
+  onSessionRetired: writeCurrentAliveMarker,
   clearSessionConversationState: feishu.clearSessionConversationState,
   registerTempSessionLease: feishu.registerTempSessionLease,
   hasTempSessionLease: feishu.hasTempSessionLease,
@@ -400,8 +411,8 @@ const tempSessionRuntime = createTempSessionRuntime<Session>({
   log,
 })
 
-function sessionFor(chatId: string, sessionName: string): Session {
-  return tempSessionRuntime.sessionFor(chatId, sessionName)
+function sessionFor(chatId: string, sessionName: string, opts?: { allowRunningControl?: boolean }): Session {
+  return tempSessionRuntime.sessionFor(chatId, sessionName, opts)
 }
 
 async function createTempSession(opts: CreateTempSessionOptions): Promise<CreateTempSessionResult> {
@@ -625,12 +636,22 @@ async function handleMessage(data: any, receivedAt = Date.now()): Promise<void> 
     await feishu.sendText(chatId, '❌ 无法识别群名。请确认：① 机器人已被拉进本群；② 群已设置名称（未命名群拿不到群名，无法映射项目目录）。设置后再发一条消息即可。')
     return
   }
+  const inboundControlText = message.message_type === 'text' ? String(contentObjForDebug.text ?? '').trim() : ''
+  const liveSessionForChat = sessions.get(chatId)
+  if (groupName && (
+    (liveSessionForChat && liveSessionForChat.sessionName !== feishu.sanitizeSessionName(groupName))
+    || /^(?:hi|kill|kl|stop|st|bye|bind)$/i.test(inboundControlText)
+  )) {
+    groupName = (await feishu.fetchChatName(chatId)) ?? groupName
+  }
   const sessionName = feishu.sanitizeSessionName(groupName)
   // 改绑与 `bind` 都在建 Session、记活跃时间和执行命令之前：被拒的同名群不建会话、不接走恢复意图。
   if (!await chatBinding.admit(chatId, sessionName, message.message_type === 'text' ? String(contentObjForDebug.text ?? '') : '')) return
   // 启动时读不出来的状态文件：告诉第一个说话的群，每个文件只说一次。
   for (const notice of takeUnreadableStateNotices()) void feishu.sendTextRaw(chatId, notice)
-  const session = sessionFor(chatId, sessionName)
+  const session = sessionFor(chatId, sessionName, {
+    allowRunningControl: message.message_type === 'text' && isRenameStopOrKillCommand(inboundControlText),
+  })
   try { sessionActivity.recordUserMessage(chatId, createTime, receivedAt) }
   catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
@@ -682,7 +703,13 @@ async function handleMessage(data: any, receivedAt = Date.now()): Promise<void> 
   // for project worktree/group orchestration. Post 富文本整段不可能正好
   // 等于这些 bare word,所以这里只对 text 触发。
   if (msgType === 'text' && text) {
-    if (await session.runCommand(text, userOpenId, msgId, requester, message.parent_id)) return
+    if (await session.runCommand(text, userOpenId, msgId, requester, message.parent_id)) {
+      tempSessionRuntime.retireStoppedRenamedSession(chatId, sessionName)
+      return
+    }
+  }
+  if (session.sessionName !== sessionName) {
+    throw new Error(runningRenameErrorText(session.sessionName, sessionName))
   }
 
   // Pending text is consumed once: notification reply → Agent question.

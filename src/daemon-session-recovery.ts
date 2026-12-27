@@ -60,6 +60,14 @@ export class DaemonSessionRecovery {
     this.pending.delete(session.sessionName)
   }
 
+  renamePending(previousName: string, nextName: string): void {
+    if (!this.pending || previousName === nextName) return
+    if (this.pending.delete(previousName)) {
+      this.pending.add(nextName)
+      this.persist()
+    }
+  }
+
   private currentNames(): string[] {
     const names = new Set(this.pending)
     for (const session of this.deps.sessions()) {

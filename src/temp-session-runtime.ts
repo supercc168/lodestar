@@ -1,4 +1,5 @@
 import { formatLogError } from './log'
+import { isSameBaseTempRename, runningRenameErrorText, sanitizeSessionName } from './session-name'
 import {
   validateConversationLaunch,
   type ConversationLaunch,
@@ -65,6 +66,7 @@ export interface TempSessionHandle {
   readonly sessionName: string
   readonly workDir: string
   isRunning(): boolean
+  renameSession?(sessionName: string): void
   applyConversationRouting(routing: ConversationRouting): void
   start(opts: { announce: boolean }): Promise<boolean>
   onUserMessage(text: string, files: string[], userOpenId: string): Promise<void>
@@ -101,6 +103,9 @@ export interface TempSessionRuntimeDeps<TSession extends TempSessionHandle> {
   chatIdForSession(sessionName: string): string | null
   /** Drops a name → chat binding that a group rename left pointing at this chat. */
   unbindSessionChat?(sessionName: string): void
+  leasedTempSessionForChat?(chatId: string): string | null
+  renameTempSessionState?(previousName: string, nextName: string, chatId: string): void
+  onSessionRetired?(): void
   clearSessionConversationState(sessionName: string, chatId?: string): void
   registerTempSessionLease(sessionName: string, chatId: string): void
   hasTempSessionLease(sessionName: string, chatId: string): boolean
@@ -114,7 +119,8 @@ export interface TempSessionRuntimeDeps<TSession extends TempSessionHandle> {
 }
 
 export interface TempSessionRuntime<TSession extends TempSessionHandle> {
-  sessionFor(chatId: string, sessionName: string): TSession
+  sessionFor(chatId: string, sessionName: string, opts?: { allowRunningControl?: boolean }): TSession
+  retireStoppedRenamedSession(chatId: string, currentSessionName: string): boolean
   createTempSession(opts: CreateTempSessionOptions): Promise<CreateTempSessionResult>
   disbandTempSession(chatName: string, expectedChatId: string, opts?: DisbandTempSessionOptions): Promise<DisbandTempSessionResult>
 }
@@ -148,23 +154,47 @@ function confirmRemoved(
 export function createTempSessionRuntime<TSession extends TempSessionHandle>(
   deps: TempSessionRuntimeDeps<TSession>,
 ): TempSessionRuntime<TSession> {
-  const sessionFor = (chatId: string, sessionName: string): TSession => {
+  const retireSession = (chatId: string, session: TSession): void => {
+    const previousName = session.sessionName
+    session.dispose()
+    deps.registry.delete(chatId)
+    if (deps.chatIdForSession(previousName) === chatId) deps.unbindSessionChat?.(previousName)
+    deps.onSessionRetired?.()
+  }
+
+  const retireStoppedRenamedSession = (chatId: string, currentSessionName: string): boolean => {
+    const session = deps.registry.get(chatId)
+    if (!session || session.sessionName === currentSessionName || session.isRunning()) return false
+    retireSession(chatId, session)
+    return true
+  }
+
+  const sessionFor = (chatId: string, sessionName: string, opts?: { allowRunningControl?: boolean }): TSession => {
     let session = deps.registry.get(chatId)
     if (session && session.sessionName !== sessionName) {
-      // The group was renamed. Work that is still running stays with its project and is
-      // never stopped implicitly; the caller reports this to the chat.
+      if (isSameBaseTempRename(session.sessionName, sessionName)) {
+        const previousName = session.sessionName
+        deps.renameTempSessionState?.(previousName, sessionName, chatId)
+        session.renameSession?.(sessionName)
+        deps.log('temp-session: renamed in place')
+        return session
+      }
+      // The group was renamed across workspaces. Work that is still running stays with its
+      // project and is never stopped implicitly; only an explicit stop/kill may reach it.
       if (session.isRunning()) {
-        throw new Error(`本群已改名为「${sessionName}」，但原群名「${session.sessionName}」的会话仍在运行，本条消息未执行。`
-          + `请把群名改回「${session.sessionName}」并发送 kill 结束该会话，再改为新群名`)
+        if (opts?.allowRunningControl) return session
+        throw new Error(runningRenameErrorText(session.sessionName, sessionName))
       }
       // A stopped session holds no process: retire it so the new name maps to its own project.
-      const previousName = session.sessionName
-      session.dispose()
-      deps.registry.delete(chatId)
-      if (deps.chatIdForSession(previousName) === chatId) deps.unbindSessionChat?.(previousName)
+      retireSession(chatId, session)
       session = undefined
     }
     if (!session) {
+      const leasedName = deps.leasedTempSessionForChat?.(chatId) ?? null
+      if (leasedName && leasedName !== sessionName && isSameBaseTempRename(leasedName, sessionName)) {
+        deps.renameTempSessionState?.(leasedName, sessionName, chatId)
+        deps.log('temp-session: migrated unloaded temp state')
+      }
       session = deps.createSession(sessionName, chatId)
       deps.registry.set(chatId, session)
     }
@@ -280,10 +310,22 @@ export function createTempSessionRuntime<TSession extends TempSessionHandle>(
   }
 
   const disbandTempSessionUnlocked = async (
-    chatName: string,
+    rawChatName: string,
     expectedChatId: string,
     requireIdle: boolean,
   ): Promise<DisbandTempSessionResult> => {
+    const chatName = sanitizeSessionName(rawChatName)
+    if (expectedChatId) {
+      const leasedName = deps.leasedTempSessionForChat?.(expectedChatId) ?? null
+      if (leasedName && leasedName !== chatName && isSameBaseTempRename(leasedName, chatName)) {
+        const existing = deps.registry.get(expectedChatId)
+        if (!existing || existing.sessionName === leasedName) {
+          deps.renameTempSessionState?.(leasedName, chatName, expectedChatId)
+          existing?.renameSession?.(chatName)
+          deps.log('temp-session: migrated before disband')
+        }
+      }
+    }
     const knownChatId = deps.chatIdForSession(chatName)
     if (!expectedChatId || knownChatId !== expectedChatId) {
       const failure = `临时群 chat_id 已变化: expected=${expectedChatId || '-'} bound=${knownChatId ?? '-'}`
@@ -351,5 +393,5 @@ export function createTempSessionRuntime<TSession extends TempSessionHandle>(
     }
   }
 
-  return { sessionFor, createTempSession, disbandTempSession }
+  return { sessionFor, retireStoppedRenamedSession, createTempSession, disbandTempSession }
 }

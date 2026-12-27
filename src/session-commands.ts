@@ -49,8 +49,8 @@ function isControlCommandText(raw: string): boolean {
  * Called as an inbound message arrives, before it is queued: such a command cancels the
  * compaction right away and still runs in order afterwards. */
 export function cancelCompactionOnArrival(
-  s: Pick<Session, 'manualContextCompactionPending' | 'cancelManualCompaction'> | undefined,
-  messageType: unknown, content: unknown,
+  s: Pick<Session, 'sessionName' | 'manualContextCompactionPending' | 'cancelManualCompaction'> | undefined,
+  messageType: unknown, content: unknown, cachedGroupName?: string,
 ): boolean {
   if (!s?.manualContextCompactionPending || messageType !== 'text' || typeof content !== 'string') return false
   let text: unknown
@@ -59,6 +59,13 @@ export function cancelCompactionOnArrival(
   // A restart onto a named account is still a restart.
   const command = NAMED_RESTART.test(line) ? 'restart' : CONTROL_COMMAND_ALIASES.get(line.toLowerCase())
   if (command !== 'stop' && command !== 'kill' && command !== 'restart' && command !== 'clear') return false
+  if (cachedGroupName) {
+    const cachedSessionName = feishu.sanitizeSessionName(cachedGroupName)
+    if (cachedSessionName !== s.sessionName && !feishu.isSameBaseTempRename(s.sessionName, cachedSessionName)
+      && command !== 'stop' && command !== 'kill') {
+      return false
+    }
+  }
   s.cancelManualCompaction(command !== 'stop')
   return true
 }

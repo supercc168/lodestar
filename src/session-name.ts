@@ -69,3 +69,25 @@ export function tempRoleChatName(projectName: string, role: string): string {
   }
   return name
 }
+
+/**
+ * True when both names are temporary sessions (`*` suffix) under the same
+ * non-empty base workspace name (either `<project>` or `<project>[<branch>]`).
+ */
+export function isSameBaseTempRename(previousName: string, nextName: string): boolean {
+  if (previousName === nextName) return false
+  const prevBase = tempProjectName(previousName)
+  const nextBase = tempProjectName(nextName)
+  return Boolean(prevBase) && prevBase === nextBase
+}
+
+export const RENAME_STOP_OR_KILL_COMMAND = /^(?:kill|kl|stop|st)$/i
+
+export function isRenameStopOrKillCommand(raw: string): boolean {
+  return RENAME_STOP_OR_KILL_COMMAND.test(raw.trim())
+}
+
+export function runningRenameErrorText(previousName: string, nextName: string): string {
+  return `本群已改名为「${nextName}」，但原群名「${previousName}」的会话仍在运行，本条消息未执行。`
+    + `请先发送 kill 结束原会话（或把群名改回「${previousName}」继续原会话）`
+}

@@ -27,7 +27,9 @@ import type { TurnAnchor } from './feishu'
 import type { ConversationBranchBase, ConversationRef, PendingConversationLaunch } from './conversation'
 import type { ProjectProfile } from './config'
 import { profileForWorkspace, resolveWorkspaceDir } from './workspace'
-import { SESSION_NAME_MAX, mainSessionName, normalizeTempRole, stripTempSuffix, tempProjectName, tempRoleChatName } from './session-name'
+import {
+  SESSION_NAME_MAX, isSameBaseTempRename, mainSessionName, normalizeTempRole, stripTempSuffix, tempProjectName, tempRoleChatName,
+} from './session-name'
 
 export const sentCards: object[] = []
 export const sentCardUuids: Array<string | undefined> = []
@@ -432,6 +434,7 @@ mock.module('./feishu', () => ({
   // 临时群 / fork / back / rs 相关 stub(V4 容器 + checked 系列,上游 ff44afb/4185808;
   // feishuMockState.turnAnchors 为显式替身,优先于容器返回——01-10 用例零改动)。
   // 剥后缀直接转发真实实现(session-name):与真实语义一致,`*备注` / `*MMDD-HHMM` 都能识别。
+  isSameBaseTempRename,
   tempProjectName,
   mainSessionName,
   normalizeTempRole,
@@ -450,6 +453,52 @@ mock.module('./feishu', () => ({
   SESSION_NAME_MAX,
   tempRoleChatName,
   listTempSessionLeases: () => tempSessionLeases.map(lease => ({ ...lease })),
+  tempSessionLeaseNameForChat: (chatId: string) => tempSessionLeases.find(lease => lease.chatId === chatId)?.sessionName ?? null,
+  renameSessionConversationState: (previousName: string, nextName: string, chatId: string) => {
+    if (!chatId) throw new Error('cannot rename conversation state without chat_id')
+    if (previousName === nextName) return true
+    const lease = tempSessionLeases.find(item => item.chatId === chatId)
+    if (lease?.sessionName === previousName) {
+      if (!tempProjectName(nextName)) {
+        throw new Error(`refusing to rename temporary lease to non-temporary session name "${nextName}"`)
+      }
+      const conflict = tempSessionLeases.find(item => item.sessionName === nextName && item.chatId !== chatId)
+      if (conflict) throw new Error(`temporary session name "${nextName}" is already leased to ${conflict.chatId}`)
+      lease.sessionName = nextName
+    }
+    const prevBoundOld = preferredChatForSession.get(previousName)
+    const ownsPreviousName = prevBoundOld === undefined || prevBoundOld === chatId
+    if (!ownsPreviousName) return false
+    if (prevBoundOld === chatId) preferredChatForSession.delete(previousName)
+    const prevBoundNew = preferredChatForSession.get(nextName)
+    if (prevBoundNew === undefined || prevBoundNew === chatId) preferredChatForSession.set(nextName, chatId)
+    for (const provider of ['codex', 'claude', 'dsh', 'agy'] as const) {
+      const oldKey = `${previousName}:${provider}`
+      const ref = resumeRefs.get(oldKey)
+      if (ref) {
+        resumeRefs.set(`${nextName}:${provider}`, ref)
+        resumeRefs.delete(oldKey)
+      }
+    }
+    const previousModel = modelSelections.get(previousName)
+    if (previousModel) {
+      modelSelections.set(nextName, previousModel)
+      modelSelections.delete(previousName)
+    }
+    if (turnAnchorsBySession.has(previousName)) {
+      turnAnchorsBySession.set(nextName, turnAnchorsBySession.get(previousName)!)
+      turnAnchorsBySession.delete(previousName)
+    }
+    if (branchBaseBySession.has(previousName)) {
+      branchBaseBySession.set(nextName, branchBaseBySession.get(previousName)!)
+      branchBaseBySession.delete(previousName)
+    }
+    if (pendingConversationLaunchBySession.has(previousName)) {
+      pendingConversationLaunchBySession.set(nextName, pendingConversationLaunchBySession.get(previousName)!)
+      pendingConversationLaunchBySession.delete(previousName)
+    }
+    return true
+  },
   appendTurnAnchorChecked: (sessionName: string, anchor: TurnAnchor) => {
     if (turnAnchorWriteError) throw turnAnchorWriteError
     const current = turnAnchorsBySession.get(sessionName) ?? []
