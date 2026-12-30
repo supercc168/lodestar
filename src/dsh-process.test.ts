@@ -17,7 +17,7 @@ const { queryDshRuntime } = await import(realDshRuntimeSpecifier) as typeof impo
 import { sharedTokenSourceConfigs } from './token-source-accounts'
 import { tokenSourceFactories } from './token-source'
 import './token-source-dsh'
-import { emptyBgStore, applyBgTaskStarted, applyBgTaskSettled, applyBgToolUse, applyBgToolResult, promotePendingOnAdvance } from './cards/background'
+import { emptyBgStore, applyBgTaskStarted, applyBgTaskUpdated, applyBgTaskSettled, applyBgToolUse, applyBgToolResult, promotePendingOnAdvance } from './cards/background'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -322,6 +322,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     const proc = f.processFor()
     let store = emptyBgStore()
     proc.on('bg_task_started', e => { store = applyBgTaskStarted(store, e) })
+    proc.on('bg_task_updated', e => { store = applyBgTaskUpdated(store, e) })
     proc.on('assistant_block_stop', e => { if (!e.parentToolUseId) store = promotePendingOnAdvance(store) })
     proc.on('tool_use', e => { if (e.parentToolUseId) store = applyBgToolUse(store, e.parentToolUseId, e.id, e.name, e.input) })
     proc.on('tool_result', e => { if (e.parentToolUseId) store = applyBgToolResult(store, e.parentToolUseId, e.tool_use_id, e.content, e.is_error) })
@@ -339,6 +340,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(store.active[0].status).toBe('completed')
     expect(store.active[0].steps.some(step => step.brief.includes('background-proof'))).toBe(true)
     expect(store.active[0].description).toBe('Background child probe')
+    expect(store.active[0].model).toBe('deepseek-v4-flash')
     expect(store.active[0].title).toBe('Background child probe')
   }, 180_000)
 
@@ -393,6 +395,15 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(updated).toContainEqual(expect.objectContaining({
       task_id: 'child-descriptor', patch: { title: '检查登录流程' },
     }))
+    const header = (reasoningEffort: unknown) => (proc as any).runtime.emit('notification', {
+      method: 'session.event', params: { sessionId: 'child-descriptor', event: {
+        type: 'request/header', data: { header: { config: { model: 'child-model', reasoningEffort } } },
+      } },
+    })
+    header('low')
+    expect(updated.at(-1)).toEqual({ task_id: 'child-descriptor', patch: { model: 'child-model', effort: 'low' } })
+    header('invalid')
+    expect(updated.at(-1)).toEqual({ task_id: 'child-descriptor', patch: { model: 'child-model' } })
     expect(started).toHaveLength(0)
     await proc.kill()
   }, 180_000)

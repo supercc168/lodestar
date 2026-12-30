@@ -193,6 +193,8 @@ export {
   summarizeBackground,
   backgroundLiveSummary,
   backgroundTaskPanel,
+  backgroundTasksPanel,
+  backgroundTaskDetailCard,
   backgroundTaskSummary,
   backgroundTaskKind,
   backgroundFoldPanel,

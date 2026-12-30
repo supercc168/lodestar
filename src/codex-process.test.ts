@@ -2395,6 +2395,7 @@ describe('codex collab agent translation (ultra multi-agent)', () => {
     proc.collabAgentNames = new Map()
     proc.collabAgentTitles = new Map()
     proc.collabAgentSettled = new Set()
+    proc.collabAgentWasActive = new Set()
     proc.collabAgentSummaries = new Map()
     proc.emit = (event: string, payload: unknown) => {
       events.push([event, payload])
@@ -2479,6 +2480,7 @@ describe('codex collab agent translation (ultra multi-agent)', () => {
         tool: 'spawnAgent',
         status: 'inProgress',
         prompt: '调查 history_orders 接口',
+        model: 'gpt-6-mini',
         receiverThreadIds: ['agent-thread-2'],
         agentsStates: { 'agent-thread-2': { status: 'running', message: null } },
       },
@@ -2494,7 +2496,7 @@ describe('codex collab agent translation (ultra multi-agent)', () => {
     // 行标题是子 Agent 的任务(prompt 首行),不是 agentPath 代号,也不被后续步骤覆盖。
     const bgStarted = events.filter(([e]) => e === 'bg_task_started')
     expect(bgStarted.at(-1)?.[1]).toMatchObject({
-      task_id: 'agent-thread-2', description: '调查 history_orders 接口', prompt: '调查 history_orders 接口',
+      task_id: 'agent-thread-2', description: '调查 history_orders 接口', prompt: '调查 history_orders 接口', model: 'gpt-6-mini',
     })
     proc.handleNotification('item/started', {
       item: {
@@ -2528,6 +2530,139 @@ describe('codex collab agent translation (ultra multi-agent)', () => {
     expect(results).toHaveLength(1)
     expect(results[0][1].tool_use_id).toBe('spawn-1')
     expect(results[0][1].content).toContain('agent-thread-2: running')
+  })
+
+  test('child model settings work on either side of the task start and never change the main thread', () => {
+    const { proc, events } = makeProc()
+    proc.sessionId = 'main'
+    proc.lastModel = 'main-model'
+    proc.lastEffort = 'ultra'
+    proc.handleNotification('thread/started', { thread: { id: 'child', parentThreadId: 'main', model: 'initial', reasoningEffort: 'low' } })
+    expect(proc.sessionId).toBe('main')
+    expect(events).toHaveLength(0)
+    proc.handleNotification('item/started', { threadId: 'main',
+      item: { type: 'subAgentActivity', id: 'first', kind: 'started', agentThreadId: 'child', agentPath: '/root/review' },
+    })
+    expect(events.find(([name]) => name === 'bg_task_started')?.[1]).toMatchObject({ task_id: 'child', model: 'initial', effort: 'low' })
+    proc.handleNotification('thread/settings/updated', { threadId: 'child', threadSettings: { model: 'chosen', effort: 'high' } })
+    proc.handleNotification('model/rerouted', { threadId: 'child', fromModel: 'chosen', toModel: 'actual' })
+    proc.handleNotification('item/completed', { threadId: 'main',
+      item: { type: 'collabAgentToolCall', id: 'launch', tool: 'spawnAgent', model: 'requested', reasoningEffort: 'medium',
+        receiverThreadIds: ['child'], agentsStates: {}, status: 'completed' },
+    })
+    expect(events.filter(([name, event]) => name === 'bg_task_updated' && (event.patch.model || event.patch.effort))).toEqual([
+      ['bg_task_updated', { task_id: 'child', patch: { model: 'chosen', effort: 'high' } }],
+      ['bg_task_updated', { task_id: 'child', patch: { model: 'actual' } }],
+    ])
+    expect(proc.lastModel).toBe('main-model')
+    expect(proc.lastEffort).toBe('ultra')
+  })
+
+  test('child effort updates independently of the model, ignoring empty fields and stale creation replays', () => {
+    const { proc, events } = makeProc()
+    proc.sessionId = 'main'
+    proc.lastEffort = 'max'
+    const activity = { threadId: 'main', item: {
+      type: 'subAgentActivity', id: 'a', kind: 'started', agentThreadId: 'child', agentPath: '/root/check',
+      model: 'created', reasoningEffort: 'high',
+    } }
+    proc.handleNotification('item/started', { threadId: 'main', item: {
+      type: 'collabAgentToolCall', id: 'c', tool: 'spawnAgent', reasoningEffort: 'low',
+      receiverThreadIds: ['child'], agentsStates: { child: { status: 'running' } },
+    } })
+    expect(events.find(([e]) => e === 'bg_task_started')?.[1]).toMatchObject({ task_id: 'child', effort: 'low' })
+    proc.handleNotification('model/rerouted', { threadId: 'child', toModel: 'actual' })
+    proc.handleNotification('item/started', activity)
+    for (const effort of ['xhigh', null, ' ', 1, 'xhigh']) {
+      proc.handleNotification('thread/settings/updated', { threadId: 'child', threadSettings: { effort } })
+    }
+    proc.handleNotification('item/completed', activity)
+    expect(events.filter(([e, p]) => e === 'bg_task_updated' && (p.patch.model || p.patch.effort)).map(([, p]) => p.patch))
+      .toEqual([{ model: 'actual' }, { effort: 'high' }, { effort: 'xhigh' }])
+    proc.handleNotification('item/started', { threadId: 'main', item: {
+      ...activity.item, id: 'b', agentThreadId: 'another', reasoningEffort: null,
+    } })
+    expect(events.filter(([e]) => e === 'bg_task_started').at(-1)?.[1].effort).toBeUndefined()
+    expect(proc.lastEffort).toBe('max')
+  })
+
+  test('Code Mode joins the resolved creation model and the exact spawn call, then separates follow-up runs', () => {
+    const { proc, events } = makeProc()
+    proc.sessionId = 'main'
+    const parent = { threadId: 'main', turnId: 'turn' }
+    const call = (id: string, name: string, message: string) => proc.handleNotification('rawResponseItem/completed', {
+      ...parent, item: { type: 'function_call', namespace: 'collaboration', name, call_id: id, arguments: JSON.stringify({ message }) },
+    })
+    const activity = (id: string, kind: string, model: string | null) => ({
+      ...parent, item: { type: 'subAgentActivity', id, kind, agentThreadId: 'child', agentPath: '/root/review',
+        model, reasoningEffort: kind === 'started' ? 'medium' : null },
+    })
+    const status = (type: string) => proc.handleNotification('thread/status/changed', { threadId: 'child', status: { type } })
+    const reply = (text: string) => proc.handleNotification('item/completed', {
+      threadId: 'child', item: { type: 'agentMessage', id: 'msg', phase: 'commentary', text },
+    })
+    call('spawn', 'spawn_agent', '原始任务\n细节')
+    expect(events).toHaveLength(0)
+    proc.handleNotification('item/started', activity('spawn', 'started', 'resolved'))
+    expect(events.find(([name]) => name === 'bg_task_started')).toEqual(['bg_task_started', {
+      task_id: 'child', task_type: 'local_agent', description: '原始任务', model: 'resolved', effort: 'medium', prompt: '原始任务\n细节',
+    }])
+    proc.handleNotification('model/rerouted', { threadId: 'child', toModel: 'rerouted' })
+    proc.handleNotification('item/completed', activity('spawn', 'started', 'resolved'))
+    status('active')
+    reply('任务：简述不能替换正文\n正在检查')
+    expect(events.filter(([e, p]) => e === 'bg_task_updated' && (p.patch.prompt || p.patch.model))).toEqual([
+      ['bg_task_updated', { task_id: 'child', patch: { model: 'rerouted' } }],
+    ])
+    expect(events.at(-1)).toEqual(['bg_task_progress', { task_id: 'child', summary: '正在检查' }])
+    status('idle')
+    call('follow', 'followup_task', '复查任务')
+    proc.handleNotification('item/started', activity('follow', 'interacted', null))
+    expect(events.filter(([name]) => name !== 'subagent_activity').at(-1)?.[0]).toBe('bg_task_settled')
+    status('active')
+    expect(events.filter(([name]) => name === 'bg_task_started').at(-1)?.[1]).toMatchObject({
+      prompt: '复查任务', description: '复查任务', model: 'rerouted', effort: 'medium',
+    })
+    status('idle')
+    expect(events.at(-1)?.[1].summary).toBeUndefined()
+    status('active')
+    reply('任务：再次复查')
+    expect(events.at(-1)).toEqual(['bg_task_updated', { task_id: 'child', patch: { prompt: '再次复查', title: '再次复查' } }])
+    status('idle')
+    expect(events.at(-1)?.[1].summary).toBeUndefined()
+  })
+
+  test('raw responses stay private and only matching collaboration calls supply assignment text', () => {
+    const { proc, events } = makeProc()
+    proc.sessionId = 'main'
+    const parent = { threadId: 'main', turnId: 'turn' }
+    const call = { type: 'function_call', namespace: 'collaboration', name: 'spawn_agent', call_id: 'spawn',
+      arguments: JSON.stringify({ message: 'unrelated task' }) }
+    for (const params of [
+      { ...parent, item: { type: 'message', role: 'developer', text: 'private instructions' } },
+      { ...parent, item: { ...call, namespace: 'other' } },
+      { ...parent, item: { ...call, name: 'send_message' } },
+      { ...parent, item: { ...call, call_id: 'other' } },
+      { ...parent, item: call, turnId: 'other-turn' },
+      { ...parent, item: call, threadId: 'other-parent' },
+      { ...parent, item: { ...call, arguments: JSON.stringify({ message: ' gAAAAABciphertext' }) } },
+    ]) proc.handleNotification('rawResponseItem/completed', params)
+    proc.handleNotification('rawResponse/completed', { ...parent, usageMetadata: 'private' })
+    expect(events).toHaveLength(0)
+    proc.handleNotification('item/completed', { ...parent,
+      item: { type: 'subAgentActivity', id: 'spawn', kind: 'started', agentThreadId: 'child', agentPath: '/root/check' },
+    })
+    expect(events[0][1].prompt).toBeUndefined()
+    expect(events[0][1].model).toBeUndefined()
+    for (const [phase, text] of [['commentary', '任务：检查接口\r\n已读取'], ['commentary', '任务：非首条'], ['final_answer', '最终结果']]) {
+      proc.handleNotification('item/completed', { threadId: 'child', item: { type: 'agentMessage', id: 'msg', phase, text } })
+    }
+    expect(events.filter(([name, p]) => name === 'bg_task_updated' && p.patch.prompt)).toEqual([
+      ['bg_task_updated', { task_id: 'child', patch: { title: '检查接口', prompt: '检查接口' } }],
+    ])
+    expect(events.filter(([name]) => name === 'bg_task_progress').map(([, p]) => p.summary)).toEqual([
+      '已读取', '任务：非首条', '最终结果',
+    ])
   })
 
   test('a later spawn prompt upgrades the agentPath row title to the real task', () => {
@@ -4035,7 +4170,7 @@ describe('codex ConversationLaunch 三分支映射(上游 ff44afb/4185808)', () 
   const codexRef = (sessionId: string, cwd: string) =>
     ({ provider: 'codex', sessionId, cwd }) as const
 
-  test('launch{kind:fresh} → thread/start(experimentalRawEvents/persistExtendedHistory 关)', async () => {
+  test('launch{kind:fresh} → thread/start(experimentalRawEvents 开 / persistExtendedHistory 关)', async () => {
     const workDir = '/tmp'
     const { proc, requests } = launchHarness(workDir, { launch: { kind: 'fresh' } }, method => {
       if (method === 'initialize') return {}
@@ -4046,7 +4181,7 @@ describe('codex ConversationLaunch 三分支映射(上游 ff44afb/4185808)', () 
 
     const start = requests.find(r => r.method === 'thread/start')
     expect(start).toBeDefined()
-    expect(start!.params.experimentalRawEvents).toBe(false)
+    expect(start!.params.experimentalRawEvents).toBe(true)
     expect(start!.params.persistExtendedHistory).toBe(false)
     expect(start!.params.threadId).toBeUndefined()
     expect(requests.some(r => r.method === 'thread/resume' || r.method === 'thread/fork')).toBe(false)

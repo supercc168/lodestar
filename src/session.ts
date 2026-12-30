@@ -35,6 +35,7 @@ import { config } from './config'
 import { createAgentProcess } from './agent-launch'
 import { createAgentCards } from './agent-cards-runtime'
 import type { AgentCards } from './agent-cards'
+import { SessionBackground, type TaskReport } from './session-background'
 import { automaticCodexAccountId, hasOtherCodexAccount, requireUsableCodexAccount } from './codex-account-scheduler'
 import { isCodexLoginDead } from './usage-cache'
 import { waitForLiveCodexUsage } from './codex-live-usage'
@@ -256,6 +257,7 @@ interface TurnOpenOwner {
 
 /** 关卡快照(重置/轮换期间跨 await 的 turn 冻结视图)。 */
 interface TurnCloseSnapshot {
+  previousNotice?: Promise<void>
   turn: TurnState
   lastUserOpenId: string
   proc: AgentProcess | null
@@ -654,8 +656,8 @@ export class Session {
   userInterrupted = false
   private nativeAgentTools = new Map<string, { confirmed: boolean; input: any }>()
   private readonly agentCards: AgentCards
-  private backgroundOwner = randomBytes(16).toString('hex')
-  private backgroundSync: Promise<void> | null = null
+  private readonly backgroundPanel = new SessionBackground()
+  private backgroundSync: Promise<boolean> | null = null
   private readonly backgroundWriteErrors = new Set<string>()
   /** turn 收尾后有后台任务结算 → SDK 会自发开一轮恢复轮(task_notification
    *  合并结果),该轮 init 没有伴随用户消息。置位后,下一个无用户批次的 init
@@ -848,6 +850,7 @@ export class Session {
    * 哨兵 promise 只 resolve——close 自身错误已在其调用点捕获/记录。
    * stop/exit 未接线(首跑无红例,04-05 处置清单记差集)。 */
   private turnCloseInflight = new Set<Promise<void>>()
+  private closingNotice?: Promise<void>
   private fileDeliveries = new Set<Pick<FileDeliveryHandle, 'cancel'>>()
   private volumeMerge?: Promise<void>
   /** 正在合并分卷时才有。`stop` 只取消它，Agent 交付的文件照常传完。 */
@@ -3067,8 +3070,8 @@ export class Session {
       settingsLanded = await cardkit.patchSettingsChecked(cardId, cards.streamingOffSettings({ suffix: short.summary }), onFailure)
     }
     const ok = footerLanded && settingsLanded
-    if (ok) await cardkit.dispose(cardId)
-    else cardkit.disposeLater(cardId)
+    if (!ok) cardkit.disposeLater(cardId)
+    else if (!this.backgroundPanel.retain(cardId)) await cardkit.dispose(cardId)
     return { ok, shortened, failures, detail: `footer=${footerLanded ? 'ok' : 'MISS'}, settings=${settingsLanded ? 'ok' : 'MISS'}` }
   }
 
@@ -5141,6 +5144,8 @@ export class Session {
     this.discardQueuedHumanWork('dispose')
     this.status = 'stopped'
     if (this.currentTurn) this.clearRotateRetry(this.currentTurn)
+    this.stopBackgroundRefresh()
+    this.backgroundPanel.dispose()
     Session.all.delete(this)
     if (pendingProc?.isAlive()) void pendingProc.kill(1_000).catch(() => {})
   }
@@ -6882,7 +6887,7 @@ export class Session {
     }
   }
 
-  // ── 原生子 Agent / 后台任务 → 共享任务面板 ───────────────────────
+  // ── 原生子 Agent / 后台任务 → 主卡底部 ───────────────────────
 
   /** 当前双池快照 —— 喂给纯函数累积器的入参。 */
   private bgStore(): cards.BgStore {
@@ -6941,6 +6946,7 @@ export class Session {
     const entry = cards.resurrectSettled(this.bgArchive, { ...e })
     if (!entry) return
     this.backgroundTasks = [...this.backgroundTasks, entry]
+    this.backgroundPanel.observe(this.backgroundTasks, this.currentTurn, { id: e.task_id, interim: false })
     await this.refreshBackgroundCardFull()
   }
 
@@ -6948,25 +6954,33 @@ export class Session {
     return this.nativeAgentTools.size > 0
   }
 
-  private onBackgroundTaskChanged(immediate = false): void {
-    if (!this.backgroundTasks.length) return
-    // Start and terminal states are published immediately; tool/progress bursts
-    // coalesce within 1.5s. Titles have no ticking clock, so idle jobs need no timer.
-    if (immediate) {
-      if (this.backgroundRefreshTimer) clearTimeout(this.backgroundRefreshTimer)
-      this.backgroundRefreshTimer = null
-      void this.refreshBackgroundCardFull().catch(error => this.reportBackgroundWriteFailure(error))
-    } else {
-      this.scheduleBackgroundRefresh()
-    }
+  private onBackgroundTaskChanged(report?: TaskReport): void {
+    // 详情始终从最新事件取。最近动作、进度等不影响摘要，无需重画折叠面板。
+    if (this.backgroundPanel.observe(this.backgroundTasks, this.currentTurn, report)) this.paintBackground()
   }
 
-  private scheduleBackgroundRefresh(): void {
-    if (this.backgroundRefreshTimer) return
-    this.backgroundRefreshTimer = setTimeout(() => {
-      this.backgroundRefreshTimer = null
-      void this.refreshBackgroundCardFull().catch(error => this.reportBackgroundWriteFailure(error))
-    }, 1500)
+  private stopBackgroundRefresh(): void {
+    if (this.backgroundRefreshTimer) clearTimeout(this.backgroundRefreshTimer)
+    this.backgroundRefreshTimer = null
+  }
+
+  private paintBackground(turn = this.currentTurn, clockOnly = false): void {
+    this.stopBackgroundRefresh()
+    const cardId = turn?.cardId
+    void this.refreshBackgroundCardFull(turn, clockOnly).then(landed => {
+      if (!landed || !turn || this.currentTurn !== turn || turn.cardId !== cardId || this.backgroundRefreshTimer
+        || !this.hasActiveBackgroundWork()) return
+      this.backgroundRefreshTimer = setTimeout(() => {
+        this.backgroundRefreshTimer = null
+        this.paintBackground(turn, true)
+      }, 30_000)
+      this.backgroundRefreshTimer.unref?.()
+    }).catch(error => this.reportBackgroundWriteFailure(error))
+  }
+
+  /** Only a button owned by this session can select a task. */
+  showBackgroundTaskDetail(detailId: string): Promise<void> {
+    return this.backgroundPanel.showDetail(detailId, this.chatId)
   }
 
   hasActiveBackgroundWork(): boolean {
@@ -7031,14 +7045,16 @@ export class Session {
     turn.agentNoticePush = push
   }
 
-  private refreshBackgroundCardFull(): Promise<void> {
-    const owner = this.backgroundOwner
-    const snapshot = [...this.backgroundTasks]
-    const operation = this.agentCards.syncBackground(this.chatId, owner, snapshot)
-    let guarded!: Promise<void>
-    guarded = operation.then(() => {
-      this.backgroundWriteErrors.clear()
-      if (owner === this.backgroundOwner) this.bgArchive = cards.archiveTerminalAgents(this.bgArchive, snapshot)
+  private refreshBackgroundCardFull(turn = this.currentTurn, clockOnly = false): Promise<boolean> {
+    const tasksOwner = this.backgroundTasks
+    const snapshot = [...tasksOwner]
+    const operation = this.backgroundPanel.render(turn, clockOnly)
+    const guarded = operation.then(landed => {
+      if (landed) this.backgroundWriteErrors.clear()
+      if (landed || this.backgroundTasks === tasksOwner) {
+        this.bgArchive = cards.archiveTerminalAgents(this.bgArchive, snapshot)
+      }
+      return landed
     }).finally(() => {
       if (this.backgroundSync === guarded) this.backgroundSync = null
     })
@@ -7061,18 +7077,15 @@ export class Session {
     await feishu.sendTextRaw(this.chatId, `⚠️ 运行任务面板更新失败：${notices.join('; ')}`)
   }
 
-  /** Drain admitted writes and settle only this process's rows. The shared card
-   * stays streaming while other delegated work is still running. */
-  /** `chatGone`：群已不存在，后台任务卡写不进去，不等在途写入、不再刷新，只清本地状态。 */
+  /** Drain admitted writes and settle only this process's rows.
+   * `chatGone`：群已不存在，不等在途写入、不再刷新，只清本地状态。 */
   private async resetBackgroundTasks(lease?: LifecycleLease, chatGone = false): Promise<void> {
-    if (this.backgroundRefreshTimer) clearTimeout(this.backgroundRefreshTimer)
-    this.backgroundRefreshTimer = null
+    this.stopBackgroundRefresh()
     if (lease && !this.ownsLifecycle(lease)) return
-    const owner = this.backgroundOwner
     const now = Date.now()
-    this.backgroundTasks = this.backgroundTasks.map(task => cards.isBgTerminal(task)
-      ? task : { ...task, status: 'killed', endTime: task.endTime ?? now })
-    const tasksOwner = this.backgroundTasks
+    const settledTasks = this.backgroundTasks.map(task => cards.isBgTerminal(task)
+      ? task : { ...task, status: 'killed' as const, endTime: task.endTime ?? now })
+    this.backgroundTasks = settledTasks
     this.pendingBgTasks = []
     // A previous write may have failed, but terminal cleanup still attempts its
     // own authoritative snapshot and propagates any final failure to stop().
@@ -7080,12 +7093,17 @@ export class Session {
       try { await this.backgroundSync }
       catch { /* The terminal refresh below retries the failed presentation. */ }
     }
-    if (!chatGone) await this.refreshBackgroundCardFull()
-    if (this.backgroundRefreshTimer) clearTimeout(this.backgroundRefreshTimer)
-    this.backgroundRefreshTimer = null
-    if ((lease && !this.ownsLifecycle(lease)) || owner !== this.backgroundOwner || this.backgroundTasks !== tasksOwner) return
-    this.agentCards.releaseBackground(owner)
-    this.backgroundOwner = randomBytes(16).toString('hex')
+    if ((lease && !this.ownsLifecycle(lease)) || this.backgroundTasks !== settledTasks) return
+    // 旧写入完成时按当时的状态决定是否释放卡片。等它结束再把剩余任务标为已终止，
+    // 避免它在最后一次面板更新前误以为所有任务都已经收尾。
+    if (!chatGone) {
+      this.backgroundPanel.observe(settledTasks, this.currentTurn)
+      await Promise.all([this.refreshBackgroundCardFull(), this.backgroundPanel.flushDetails()])
+    }
+    this.stopBackgroundRefresh()
+    if ((lease && !this.ownsLifecycle(lease)) || this.backgroundTasks !== settledTasks) return
+    if (chatGone) this.backgroundPanel.dispose()
+    else this.backgroundPanel.reset()
     this.backgroundTasks = []
     this.bgArchive = []
     this.nativeAgentTools.clear()
@@ -7093,7 +7111,15 @@ export class Session {
     this.lastMainTaskToolUseId = null
   }
 
-  private migrateBackgroundCard(): Promise<void> { return this.refreshBackgroundCardFull() }
+  private async migrateBackgroundCard(): Promise<void> {
+    const old = this.backgroundCard
+    this.backgroundCard = null
+    if (old) {
+      await cardkit.patchSettings(old.cardId, cards.streamingOffSettings({}))
+      await cardkit.dispose(old.cardId)
+    }
+    await this.refreshBackgroundCardFull()
+  }
   async openBackgroundCard(): Promise<void> { await this.refreshBackgroundCardFull() }
   stopBackgroundRefreshTick(): void {
     if (this.backgroundRefreshTick) clearTimeout(this.backgroundRefreshTick)
@@ -7664,7 +7690,7 @@ export class Session {
     })
     on('assistant_text', ({ text, parentToolUseId }: { text: string; parentToolUseId: string | null }) => {
       // SDK/CLI 若转发子 Agent assistant 正文，会在 parentToolUseId 上标归属；
-      // 其工具已进共享任务面板，正文同样不得泄漏进主对话卡。后台任务的可见进度/
+      // 其工具已进后台任务详情，正文同样不得泄漏进主对话卡。后台任务的可见进度/
       // 终稿由 task_progress/task_notification 权威事件承载。
       if (parentToolUseId) return
       if (text.trim()) this.observeWatchdogMeaningful(p, 'assistant_text')
@@ -7688,7 +7714,7 @@ export class Session {
       }
       const shownInput = input
       // 子 agent 内的工具调用(parentToolUseId 非空)不上主卡 —— 只累积进对应后台
-      // task 的 steps[](后台卡展开可见)。与 codex 侧 isSubagentThread 分流同构:
+      // task 的 steps[](点击详情可见)。与 codex 侧 isSubagentThread 分流同构:
       // 主卡只承载主 agent,子 agent 过程不把主卡面板数刷爆。parentToolUseId 无
       // 归属 task(如 canUseTool 合成的 AskUserQuestion)不在此列,仍走主卡。
       if (parentToolUseId && this.bgTaskOwns(parentToolUseId)) {
@@ -7713,21 +7739,34 @@ export class Session {
         this.onMainThreadAdvance()
         // A native start can already have bound this tool. Never replace an
         // SDK task id (or resurrect a completed run) with a placeholder.
-        const confirmed = p.provider === 'claude'
-          && this.backgroundTasks.some(task => task.toolUseId === id && task.id !== id)
-        this.nativeAgentTools.set(id, { confirmed, input })
+        const bound = p.provider === 'claude'
+          ? this.backgroundTasks.find(task => task.toolUseId === id && task.id !== id) : undefined
+        this.nativeAgentTools.set(id, { confirmed: !!bound, input })
         // Codex exposes each child separately through collab lifecycle events.
         // Claude's native tool is itself the initial task until task_started
         // supplies its SDK id. Both paths keep launch details off the main card.
-        if (p.provider === 'claude' && !confirmed) {
+        if (p.provider !== 'claude') return
+        const model = input?.model === 'inherit' || input?.subagent_type === 'fork'
+          ? this.currentTurn?.model ?? p.lastModel ?? undefined
+          : typeof input?.model === 'string' ? input.model : undefined
+        if (bound) {
+          const prompt = typeof input?.prompt === 'string' ? input.prompt.trim() : ''
+          if ((!bound.prompt && prompt) || (!bound.model && model)) {
+            this.applyBgStore(cards.applyBgTaskUpdated(this.bgStore(), {
+              task_id: bound.id, patch: { prompt: bound.prompt || prompt, model: bound.model || model },
+            }))
+            this.onBackgroundTaskChanged()
+          }
+        } else {
           this.lastMainTaskToolUseId = id
           this.applyBgStore(cards.applyBgTaskStarted(this.bgStore(), {
             task_id: id, tool_use_id: id, task_type: 'subagent',
             description: shownInput?.description || shownInput?.name || '子 Agent',
             prompt: shownInput?.prompt, subagent_type: input?.subagent_type,
+            model,
             ...(input?.run_in_background === true ? { is_backgrounded: true } : {}),
           }))
-          this.onBackgroundTaskChanged(true)
+          this.onBackgroundTaskChanged()
         }
         return
       }
@@ -7760,6 +7799,16 @@ export class Session {
       if (nativeTool) {
         this.nativeAgentTools.delete(tool_use_id)
         if (this.lastMainTaskToolUseId === tool_use_id) this.lastMainTaskToolUseId = null
+        // Native Agent receipts can identify the selected model before the first child message.
+        if (!is_error && p.provider === 'claude' && typeof structured?.resolvedModel === 'string') {
+          const task = this.backgroundTasks.find(entry => entry.toolUseId === tool_use_id)
+          if (task) {
+            this.applyBgStore(cards.applyBgTaskUpdated(this.bgStore(), {
+              task_id: task.id, patch: { model: structured.resolvedModel },
+            }))
+            this.onBackgroundTaskChanged()
+          }
+        }
         // The SDK can launch asynchronously even when run_in_background was
         // omitted. Its structured receipt also binds the real task id if the
         // start event is missing. Never parse the model-visible receipt text.
@@ -7771,7 +7820,7 @@ export class Session {
             description: nativeTool.input?.description ?? '',
           }))
           nativeTool.confirmed = true
-          this.onBackgroundTaskChanged(true)
+          this.onBackgroundTaskChanged()
         }
         // A background launch receipt is not the child's result. Only an
         // unbound synchronous invocation or a failed launch settles here.
@@ -7790,7 +7839,7 @@ export class Session {
           this.applyBgStore(cards.applyBgTaskSettled(this.bgStore(), {
             task_id: task.id, status: is_error ? 'failed' : 'completed', summary: output,
           }))
-          this.onBackgroundTaskChanged(true)
+          this.onBackgroundTaskChanged()
         }
         renderOnCard(() => sessionTools.startThinkingIfNoToolsRunning(this))
         return
@@ -8120,12 +8169,12 @@ export class Session {
       if (before !== backgroundWatchdogSignature(this.backgroundTasks, this.pendingBgTasks)) {
         this.observeWatchdogMeaningful(p, 'bg_task_started')
       }
-      this.onBackgroundTaskChanged(true)
+      this.onBackgroundTaskChanged()
     })
     p.on('bg_task_progress', (e: BgTaskProgressEvent) => {
       if (this.proc !== p) return
       const before = backgroundWatchdogSignature(this.backgroundTasks, this.pendingBgTasks)
-      this.tryResurrectBgTask(e.task_id, 'progress')
+      if (!this.bgTaskKnown(e.task_id)) this.tryResurrectBgTask(e.task_id, 'progress')
       this.applyBgStore(cards.applyBgTaskProgress(this.bgStore(), { ...e }))
       if (before !== backgroundWatchdogSignature(this.backgroundTasks, this.pendingBgTasks)) {
         this.observeWatchdogMeaningful(p, 'bg_task_progress')
@@ -8136,12 +8185,15 @@ export class Session {
       if (this.proc !== p) return
       const before = backgroundWatchdogSignature(this.backgroundTasks, this.pendingBgTasks)
       logDiagnostic("session: bg_task_updated")
-      this.tryResurrectBgTask(e.task_id, 'updated')
+      if (!this.bgTaskKnown(e.task_id) || (e.patch.status === 'running' && e.patch.waiting !== true)) {
+        this.tryResurrectBgTask(e.task_id, 'updated')
+      }
       this.applyBgStore(cards.applyBgTaskUpdated(this.bgStore(), { ...e, patch: { ...e.patch } }))
       if (before !== backgroundWatchdogSignature(this.backgroundTasks, this.pendingBgTasks)) {
         this.observeWatchdogMeaningful(p, 'bg_task_updated')
       }
-      this.onBackgroundTaskChanged(!!e.patch.status || e.patch.is_backgrounded === true)
+      this.onBackgroundTaskChanged(p.provider === 'claude' && e.patch.status === 'completed'
+        ? { id: e.task_id, interim: true } : undefined)
     })
     p.on('bg_task_settled', (e: BgTaskSettledEvent) => {
       if (this.proc !== p) return
@@ -8172,6 +8224,7 @@ export class Session {
         void this.sendResumedAgentTombstone(e).catch(error => { logError('session: resumed task presentation failed', error) })
       } else {
         this.applyBgStore(cards.applyBgTaskSettled(store, { ...e }))
+        this.bgArchive = cards.archiveTerminalAgents(this.bgArchive, this.backgroundTasks)
       }
       if (before !== backgroundWatchdogSignature(this.backgroundTasks, this.pendingBgTasks)) {
         this.observeWatchdogMeaningful(p, 'bg_task_settled')
@@ -8191,7 +8244,7 @@ export class Session {
       ) {
         this.bgResumePending = true
       }
-      this.onBackgroundTaskChanged(true)
+      this.onBackgroundTaskChanged({ id: e.task_id, interim: false })
     })
     p.on('bg_tasks_level', ({ activeTaskIds }) => {
       // SDK 电平快照:漏掉 task_notification 的僵尸后台项按已完成结算,否则永久挡住完成加急。
@@ -8215,12 +8268,12 @@ export class Session {
       if (changed) {
         logDiagnostic('session: Claude background task reconciled from live list')
         this.applyBgStore(store)
-        this.onBackgroundTaskChanged(true)
+        this.onBackgroundTaskChanged()
       }
     })
     p.on('subagent_step', (e: { thread_id: string; item_id: string; tool: string; phase: 'started' | 'completed'; brief: string }) => {
       if (this.proc !== p) return
-      // Codex 子 agent 的过程步骤 → 后台卡 steps(主卡不承载,见 codex-process
+      // Codex 子 agent 的过程步骤 → 任务详情 steps(主卡不承载,见 codex-process
       // isForeignThread 分流)。未知 thread(先于 started 到达的极早期)丢弃
       // (applySubagentStep 对无归属 thread 返回原 store 引用)。
       this.applyBgStore(cards.applySubagentStep(this.bgStore(), e.thread_id, e.item_id, e.tool, e.phase, e.brief))
@@ -8541,7 +8594,7 @@ export class Session {
     }
     if (changed) {
       this.applyBgStore(store)
-      this.onBackgroundTaskChanged(true)
+      this.onBackgroundTaskChanged()
     }
   }
 
@@ -9590,8 +9643,9 @@ export class Session {
       if (this.currentTurn && !this.openingBackground) {
         this.openingBackground = true
         try {
-          await this.openBackgroundCard()
-          if (this.backgroundCard) this.pendingRebuildBackgroundCard = false
+          this.backgroundPanel.observe(this.backgroundTasks, this.currentTurn)
+          const landed = await this.refreshBackgroundCardFull(this.currentTurn)
+          if (landed) this.pendingRebuildBackgroundCard = false
         } catch (e) {
           logError("session: stale open background rebuild failed", e)
         } finally {
@@ -9758,7 +9812,7 @@ export class Session {
     })
     let messageId: string | null
     let sendFailure: unknown
-    // 上游 v0.21.26:共享任务卡必须留在群尾 —— 主卡发送前清旧卡未完成项、
+    // 委派任务卡必须留在群尾 —— 主卡发送前清旧卡未完成项、
     // 落地后在末尾重建。迁移步骤各自经群消息 actor 排队,但发送保持直连:
     // 本地 watchdog 开卡代次竞态要求更新的开卡能越过仍在途的旧发送,把
     // 迁移+发送包进同一 message-order 事务会与 stale-open 结算互锁
@@ -9943,6 +9997,9 @@ export class Session {
       () => this.onCardWriteSuccess(cardId),
     )
     this.currentTurn = turnState
+    this.backgroundPanel.observe(this.backgroundTasks, null)
+    this.backgroundPanel.open(turnState)
+    if (this.backgroundTasks.length) this.paintBackground()
     // 同步当前会话的任务清单镜像；仅在开卡窗口内已收到 Task 工具更新时才建实时任务总览。
     sessionTools.carryTaskListIntoTurn(this, turnState)
     if (this.proc) this.beginWatchdogTurn(turnState, this.proc)
@@ -10011,7 +10068,7 @@ export class Session {
         const rebuilding = opening && turn.rotating === opening
         if (this.currentTurn !== turn && !(rebuilding && !this.currentTurn && turn.turnNo === this.turnCounter)) return false
         const tools = [...turn.toolByUseId.values()]
-        if (!turn.segmentTexts.has(id) && !tools.some(meta => cards.ELEMENTS.tool(meta.i) === id)) return false
+        if (id !== cards.ELEMENTS.backgroundTasks && !turn.segmentTexts.has(id) && !tools.some(meta => cards.ELEMENTS.tool(meta.i) === id)) return false
         if (rebuilding) {
           const others = new Set(reserved)
           others.delete(id)
@@ -10163,6 +10220,8 @@ export class Session {
     // 诊断文案只用失败分类摘要(错误码+操作类别+元素),绝不内插
     // failure.message/API 响应原文——那里可能回显凭据/raw payload。
     if (!cardkit.isCardCapacityFailure(code, failure)) {
+      // The background panel reports its own checked write, even after turn close.
+      if (failure?.elementId === cards.ELEMENTS.backgroundTasks) return
       logError('session: card write failed', failure)
       this.reportCardWriteFailure(turn, code, failure,
         '该错误不是卡片元素上限，已停止无效换卡；其余输出继续处理。')
@@ -10465,6 +10524,11 @@ export class Session {
         // 后同名段不会被旧卡标记误伤。
         if (carryText) this.startWritingFooter(turn)
         else this.startThinkingFooter(turn)
+        // 后台面板始终在计时页脚之后，普通工具和正文仍插在页脚之前。
+        if (this.currentTurn === turn || !this.currentTurn && turn.turnNo === this.turnCounter) {
+          this.backgroundPanel.open(turn, true)
+          if (this.backgroundTasks.length) this.paintBackground(turn)
+        }
         // 先在新卡重建实时任务总览区(紧贴 footer)。必须在 assistant/tool 重建
         // 之前 —— 后者 insert_before taskLiveAnchor(turn),live 区没建就会指向
         // 不存在的 target 而写入失败。taskLiveInserted 是 turn 级 flag,swap 不重置,
@@ -10532,6 +10596,7 @@ export class Session {
         const carriedIds = new Set<string>([
           cards.ELEMENTS.taskBoardLive,
           cards.ELEMENTS.planLive,
+          cards.ELEMENTS.backgroundTasks,
           ...[...turn.contextCompactionPending.values()].map(pending => cards.ELEMENTS.contextCompact(pending.i)),
         ])
         if (carrySegId) carriedIds.add(carrySegId)
@@ -11856,6 +11921,11 @@ export class Session {
     // 插在 null-out 之前的同步块里 —— 后面 `await turn.rotating` 会等它落定。
     if (!suffix && turn.cardRotationFailed) this.maybeMidTurnRotate()
     sessionAsk.dropOpenRequests(this)
+    this.stopBackgroundRefresh()
+    if (this.backgroundTasks.length) {
+      this.backgroundPanel.observe(this.backgroundTasks, turn)
+      void this.refreshBackgroundCardFull(turn).catch(error => this.reportBackgroundWriteFailure(error))
+    }
     this.currentTurn = null
     if (!opts.unsubmitted) sessionTools.finishTurnTaskList(this, turn.provider)
     else this.taskTouchedBeforeCard = false
@@ -11869,6 +11939,7 @@ export class Session {
     if (!endsNormally(suffix)) turn.agentNotice = undefined
     const proc = this.proc
     const snapshot: TurnCloseSnapshot = {
+      previousNotice: turn.trigger === 'bg_task_resume' ? this.closingNotice : undefined,
       turn,
       lastUserOpenId: this.lastUserOpenId,
       proc,
@@ -11900,6 +11971,13 @@ export class Session {
     }
     const close = this.finishTurnCardClose(snapshot, suffix, opts)
       .finally(() => this.releaseTurnCloseReactions(snapshot))
+    // 后台进程刚启动就结束时，两张卡可能同时收尾。前一张多写了后台面板，
+    // 防止恢复轮的完成通知先于启动通知。没有通知或尚在传文件的轮次不挡后续通知。
+    if (turn.agentNotice && !turn.chatAttachments && !turn.driveDeliveries?.length && !turn.imageDeliveryInflight?.size) {
+      this.closingNotice = close
+      const clear = () => { if (this.closingNotice === close) this.closingNotice = undefined }
+      void close.then(clear, clear)
+    }
     this.trackTurnClose(close)
     return close
   }
@@ -12101,6 +12179,7 @@ export class Session {
     const urgent = notice ?? errorNotice(suffix)
     const footer = footerLine2 ? `${footerLine1}\n${footerLine2}` : footerLine1
     const shortSummary = notice ?? (suffix ? '已结束' : '✅')
+    this.backgroundPanel.close(cardId)
     const result = await this.settleTerminalCard(cardId, footer, cards.streamingOffSettings(urgent ? {
       suffix: cards.urgentPreview(this.sessionName, urgent),
     } : {
@@ -12136,6 +12215,7 @@ export class Session {
     // A daemon restart also clears the in-memory sender, so fall back to the
     // last person who actually wrote in this chat (read live, never persisted).
     if (opts.forcePush || notice) {
+      if (notice && !opts.forcePush && snapshot.previousNotice) await Promise.allSettled([snapshot.previousNotice])
       const recipient = turn.userOpenId || snapshot.lastUserOpenId || this.lastUserOpenId
         || (turn.messageId ? await this.lastMessageSender() : '')
       const noticeFields = { provider: turn.provider, trigger: turn.trigger }

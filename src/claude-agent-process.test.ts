@@ -124,6 +124,7 @@ describe('Claude native initialization and shared writer ownership', () => {
       await expect(control.listModels()).resolves.toEqual([])
       await expect(control.readSubscriptionUsage()).resolves.toMatchObject({ rate_limits_available: false })
       expect(sdk.captures[0].sessionId).toBeUndefined()
+      expect(sdk.captures[0].hooks).toBeUndefined()
       const errors: Error[] = []
       control.on('error', error => errors.push(error))
       control.sendUserText('must not reach native input')
@@ -131,6 +132,53 @@ describe('Claude native initialization and shared writer ownership', () => {
       expect((control as any).input.items).toHaveLength(0)
       await expect(control.compactThread()).rejects.toThrow('控制查询')
     } finally { await control.kill(); writer.release(); sdk.spy.mockRestore(); d.cleanup() }
+  })
+
+  test('only a tracked child can report its applied effort through SubagentStop', async () => {
+    const sdk = sdkFixture(), d = directories()
+    const proc = new ClaudeAgentProcess({ workDir: d.root, effort: 'max', model: 'claude-opus-5-5',
+      transformEnv: env => ({ ...env, CLAUDE_CONFIG_DIR: d.a }) }) as any
+    const updates: unknown[] = []
+    proc.on('bg_task_updated', (event: unknown) => updates.push(event))
+    try {
+      await proc.initializationPromise()
+      const { hooks } = sdk.captures[0]
+      expect(Object.keys(hooks)).toEqual(['SubagentStop', 'PostToolUse', 'PostToolUseFailure'])
+      const observe = hooks.SubagentStop[0].hooks[0]
+      const start = (id: string, extra = {}) => proc.handleMessage({
+        type: 'system', subtype: 'task_started', task_id: id, task_type: 'local_agent', description: '检查', ...extra,
+      })
+      start('child')
+      start('ambient', { ambient: true })
+      start('command', { task_type: 'local_bash' })
+      const stop = { hook_event_name: 'SubagentStop', agent_id: 'child', effort: { level: 'low' } }
+      for (const event of [
+        { ...stop, hook_event_name: 'Stop' }, { ...stop, agent_id: 'missing' }, { ...stop, agent_id: 'ambient' },
+        { ...stop, agent_id: 'command' }, { ...stop, effort: undefined }, { ...stop, effort: { level: 'default' } },
+        { ...stop, effort: { level: 'invalid' } },
+      ]) expect(await observe(event)).toEqual({})
+      expect(updates).toEqual([])
+      const child = { ...stop, model: 'claude-haiku-5-5' }
+      expect(await observe(child)).toEqual({})
+      expect(await observe(child)).toEqual({})
+      expect(updates).toEqual([{ task_id: 'child', patch: { model: 'claude-haiku-5-5', effort: 'low' } }])
+      expect(proc.lastEffort).toBe('max')
+      expect(proc.lastModel).toBe('claude:claude-opus-5-5')
+      start('child', { run_id: 'next' })
+      proc.handleMessage({ type: 'assistant', agent_id: 'child', parent_tool_use_id: 'tool',
+        message: { model: 'claude-haiku-5-5', content: [] } })
+      await observe(child)
+      expect(updates.at(-1)).toEqual({ task_id: 'child', patch: { effort: 'low' } })
+    } finally { await proc.kill(); sdk.spy.mockRestore(); d.cleanup() }
+  })
+
+  test('text-only queries do not install subagent hooks', async () => {
+    const sdk = sdkFixture()
+    const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'low', textOnly: true })
+    try {
+      await proc.initializationPromise()
+      expect(sdk.captures[0].hooks).toBeUndefined()
+    } finally { await proc.kill(); sdk.spy.mockRestore() }
   })
 
   test('initialization waits for async account validation and preserves its rejection', async () => {
@@ -3586,6 +3634,31 @@ describe('Claude safety refusal fallback', () => {
     expect(proc.lastModel).toBe('claude:claude-opus-5-5')
     proc.handleMessage({ type: 'assistant', uuid: 'main', message: { model: 'claude-opus-5-5-20261101', content: [] } })
     expect(proc.lastModel).toBe('claude:claude-opus-5-5-20261101')
+  })
+
+  test('a child reply patches only its task, including older SDK replies with just the parent tool id', () => {
+    const { proc } = capture()
+    const updates: unknown[] = []
+    proc.on('bg_task_updated', (event: unknown) => updates.push(event))
+    const start = (tool: string) => proc.handleMessage({ type: 'system', subtype: 'task_started',
+      task_id: 'child', tool_use_id: tool, task_type: 'local_agent', description: '检查' })
+    const reply = (tool: string, model: string, agentId?: string) => proc.handleMessage({
+      type: 'assistant', parent_tool_use_id: tool, agent_id: agentId, message: { model, content: [] },
+    })
+    start('launch')
+    reply('launch', 'claude-haiku-5-5', 'child')
+    reply('launch', 'claude-haiku-5-5', 'child')
+    reply('launch', '<synthetic>', 'child')
+    reply('launch', 'claude-sonnet-5-5')
+    start('resume')
+    reply('launch', 'stale', 'child')
+    reply('resume', 'claude-opus-5-5', 'child')
+    expect(updates).toEqual([
+      { task_id: 'child', patch: { model: 'claude-haiku-5-5' } },
+      { task_id: 'child', patch: { model: 'claude-sonnet-5-5' } },
+      { task_id: 'child', patch: { model: 'claude-opus-5-5' } },
+    ])
+    expect(proc.lastModel).toBe('claude:claude-opus-5-5')
   })
 })
 

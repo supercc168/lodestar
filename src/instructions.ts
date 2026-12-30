@@ -26,8 +26,8 @@ export function withoutSteeringNote(text: string): string {
   return start < 0 ? text : text.slice(0, start).trimEnd()
 }
 
-/** The same channel contract applies to every backend and delivery mode; only the question tool is named per backend,
- * and Claude models get one more line for the tool that carries mid-task messages verbatim. */
+/** The same channel contract applies to every backend and delivery mode; only the question tool and progress
+ * conventions differ per backend, and Claude models get one more line for the tool that carries mid-task messages verbatim. */
 export function channelInstructions(provider: AgentProvider = 'codex', userMessageTool?: string | null): string {
   return [
     '你现在通过飞书 / Lark 通道插件与用户协作，需要遵守以下约定',
@@ -38,6 +38,7 @@ export function channelInstructions(provider: AgentProvider = 'codex', userMessa
     ...(userMessageTool ? [`- 任务还没结束、后面还要继续调用工具时，回答用户插进来的提问，或发带 \`[[notice: …]]\`、\`[[send: …]]\` 的消息，都用 \`${userMessageTool}\` 工具：直接写在两次工具调用之间的话，稍长就会被改写成摘要，标签也会丢。任务结束时的回复照常直接写`] : []),
     '- Bash / shell 命令首行写 `# desc: <一句中文说明>`',
     '- 工具原始输出（日志、命令回显、长列表）不要整段贴进对话；只给结论和必要的几行证据，需要明细时再贴',
+    ...(provider === 'codex' ? ['- 派发原生子代理任务时，请让子代理在第一条进度消息首行写「任务：<一句简短的中文任务说明>」，供任务卡展示。说明只写工作目标，不含凭据和私密内容。'] : []),
     '- 所有飞书 / Lark 相关的内容由通道插件处理，除了以上约定，你不需要做任何额外的事情',
   ].join('\n')
 }
