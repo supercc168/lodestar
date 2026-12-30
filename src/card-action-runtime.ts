@@ -2,7 +2,7 @@
  * 卡片动作运行时原语:按 key FIFO(PerKeyActor)+ 动作幂等(ActionDeduper)+
  * 准入校验(validateCardActionAdmission)。上游 ec149d7 按线移植(近原样),
  * 适配点:SUPPORTED_CARD_ACTION_KINDS 与语义 key 取并集 —— 本地 daemon.ts
- * 实际分发 kind(host_ask、gsd_* 系列、agy_forward_codex、agent_run_cancel 等本地功能)
+ * 实际分发 kind(host_ask、agy_forward_codex、agent_run_cancel 等本地功能)
  * ∪ 上游模型面板 kind(provider_select/model_custom_prompt/model_panel_cancel/
  * model_page/model_list_open/model_add/model_remove/model_custom_remove)。
  * 两个显式取舍:token_source_enable 不收(本地保护线 D-02,本地测试锁定);
@@ -23,8 +23,7 @@ export const SUPPORTED_CARD_ACTION_KINDS = new Set([
   'temp_fork_select', 'temp_back_select', 'temp_resume_select',
   'agent_identity_page', 'model_page', 'notify_callback', 'notify_reply', 'notify_reply_cancel',
   'model_list_open', 'model_add', 'model_remove', 'model_custom_remove',
-  'agent_run_cancel', 'agent_project_cancel', 'gsd_refresh', 'gsd_select', 'gsd_continue',
-  'gsd_pause', 'gsd_complete', 'gsd_new_prompt', 'agy_forward_codex', 'p2p_panel_refresh',
+  'agent_run_cancel', 'agent_project_cancel', 'agy_forward_codex', 'p2p_panel_refresh',
 ])
 
 /** Admission validation runs synchronously before actor/dedupe reservation;
@@ -264,12 +263,6 @@ function cardActionSemanticKey(data: any): string {
     case 'temp_fork_select':
     case 'temp_back_select':
     case 'temp_resume_select': resource = { panel_id: value.panel_id }; break
-    case 'gsd_refresh':
-    case 'gsd_select':
-    case 'gsd_continue':
-    case 'gsd_pause':
-    case 'gsd_complete':
-    case 'gsd_new_prompt': resource = { task_slug: value.task_slug, panel_gen: value.panel_gen }; break
     case 'agy_forward_codex': resource = { result_id: value.result_id }; break
     // 本地语义(测试锁定):agent_identity_page 按 panel_id 收敛,同面板翻页
     // 共用一个 key —— 快速连点第二下按 inflight 抑制,不重复派发。

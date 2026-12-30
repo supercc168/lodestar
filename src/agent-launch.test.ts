@@ -505,13 +505,12 @@ describe('hostEnv survives credential scrub', () => {
         workDir: '/tmp',
         effort: 'max',
         model: 'claude:fable',
-        // 合并架构:凭据清洗(ANTHROPIC_*)与 GSD_RUNTIME 基线在 launch 层注入的
+        // 合并架构:凭据清洗(ANTHROPIC_*)在 launch 层注入的
         // transformEnv(token-source.spawnEnv)执行;seam 只保证 hostEnv 合并在其后
         // 且仅覆盖同名键 —— fake 里预置 'clobbered' 锁死这个顺序不变式。
         transformEnv: env => {
           const out = { ...env }
           delete out.ANTHROPIC_API_KEY
-          out.GSD_RUNTIME = 'claude'
           out.LODESTAR_AGENT_CAPABILITY = 'clobbered'
           return out
         },
@@ -524,7 +523,6 @@ describe('hostEnv survives credential scrub', () => {
       expect(env.ANTHROPIC_API_KEY).toBeUndefined()
       expect(env.LODESTAR_AGENT_CAPABILITY).toBe('cap-secret')
       expect(env.LODESTAR_AGENT_URL).toBe('http://127.0.0.1:9876')
-      expect(env.GSD_RUNTIME).toBe('claude')
     } finally {
       if (prevKey === undefined) delete process.env.ANTHROPIC_API_KEY
       else process.env.ANTHROPIC_API_KEY = prevKey
@@ -533,10 +531,9 @@ describe('hostEnv survives credential scrub', () => {
 
   test('Codex spawn env merges hostEnv after provider env lock', () => {
     const env = codexProcess.buildCodexSpawnEnv(
-      { GSD_RUNTIME: 'claude', LODESTAR_TEST_PROVIDER_KEY: 'set' },
+      { LODESTAR_TEST_PROVIDER_KEY: 'set' },
       { LODESTAR_AGENT_CAPABILITY: 'cap-secret' },
     )
-    expect(env.GSD_RUNTIME).toBe('codex')
     expect(env.LODESTAR_TEST_PROVIDER_KEY).toBe('set')
     expect(env.LODESTAR_AGENT_CAPABILITY).toBe('cap-secret')
   })

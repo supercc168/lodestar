@@ -104,7 +104,7 @@ const DEFAULT_CLAUDE_MODELS: Record<string, DefaultClaudeModelConfig> = {
   },
 }
 
-// Claude Code/GSD 会按角色选择模型 alias。
+// Claude Code 会按角色选择模型 alias。
 // 第一方登录档：飞书当前选定模型当主力（Fable 5 或 Opus 5），light/haiku 固定
 // Sonnet 5；选 Opus 时四个 alias 都不注入 Fable。
 // 第三方 API 路由把 alias 锁回档位真实模型，避免官方 model id 泄漏到 GLM

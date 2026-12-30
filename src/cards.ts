@@ -142,11 +142,6 @@ export {
   agentRunSummary,
 } from './cards/agents'
 export {
-  type GsdPanelNotice,
-  type GsdPanelOpts,
-  gsdPanelCard,
-} from './cards/gsd'
-export {
   type TaskBoardEntry,
   type TaskBoardOp,
   type TaskListMirror,

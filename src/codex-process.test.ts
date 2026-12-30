@@ -3862,12 +3862,10 @@ describe('buildCodexAppServerArgs', () => {
 })
 
 describe('buildSpawnPath', () => {
-  test('Codex child environment locks GSD runtime after provider overrides', () => {
+  test('Codex child environment keeps provider overrides', () => {
     const env = buildCodexSpawnEnv({
-      GSD_RUNTIME: 'claude',
       LODESTAR_TEST_PROVIDER_KEY: 'set',
     })
-    expect(env.GSD_RUNTIME).toBe('codex')
     expect(env.LODESTAR_TEST_PROVIDER_KEY).toBe('set')
   })
 

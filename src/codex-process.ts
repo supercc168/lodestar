@@ -133,18 +133,15 @@ export function buildSpawnPath(inherited: string = process.env.PATH ?? ''): stri
   return buildCodexSpawnPath(inherited)
 }
 
-/** Environment passed to the Codex app-server. GSD Core resolves its runtime
- * from this child environment before persisted defaults; keep the lock last
- * so a stale Claude value cannot route a GPT Feishu session elsewhere. */
+/** Environment passed to the Codex app-server. */
 export function buildCodexSpawnEnv(
   providerEnv: Record<string, string> = {},
   hostEnv?: Record<string, string | undefined>,
 ): Record<string, string> {
   const env: Record<string, string> = {
-    ...scrubAgentHostEnv({ ...(process.env as Record<string, string>), NPM_CONFIG_LOGLEVEL: 'error', PATH: buildSpawnPath() }),
+    ...scrubAgentHostEnv({ ...(process.env as Record<string, string>), NPM_CONFIG_LOGLEVEL: 'error', PATH: buildSpawnPath() }) as Record<string, string>,
     ...config.codex.env,
     ...providerEnv,
-    GSD_RUNTIME: 'codex',
   }
   if (hostEnv) {
     for (const [key, value] of Object.entries(hostEnv)) {

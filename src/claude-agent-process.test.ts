@@ -936,7 +936,7 @@ describe('Claude model profiles', () => {
       expect(claudeModelEnv('claude:glm')).toEqual({
         ANTHROPIC_BASE_URL: 'https://open.bigmodel.cn/api/anthropic',
         ANTHROPIC_AUTH_TOKEN: 'glm-secret-token',
-        // 所有 GSD/Task tier alias 都锁到当前选择的同一个真实模型。
+        // 所有 Task tier alias 都锁到当前选择的同一个真实模型。
         ANTHROPIC_DEFAULT_FABLE_MODEL: 'glm-4.6',
         ANTHROPIC_DEFAULT_OPUS_MODEL: 'glm-4.6',
         ANTHROPIC_DEFAULT_SONNET_MODEL: 'glm-4.6',

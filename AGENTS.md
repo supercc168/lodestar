@@ -78,12 +78,6 @@ Codex、Claude Code 订阅、reclaude、GLM、DeepSeek、OpenRouter、通用中�
 - npmjs 未配置凭据：2026-11-04 v0.21.24 发布时用户决定**暂跳过 npmjs**（无账号，`supercc168` 尚未注册），仅发布 GitHub Packages；该偏差只对当次生效，后续版本若已注册 npmjs 须按清单双仓库补发。
 - `prepublishOnly`（`bun run ci`）含 `test:randomized`，单进程 bun 的 mock 注册顺序敏感导致长期隔离失败（v0.21.24 前基线 276 个、发布时 52 个），本地发布须 `npm publish --ignore-scripts` 跳过钩子，且仅在其余清单验证全绿后使用。
 
-## GSD / 长任务
-- 多阶段、长任务、TRACKER/阶段推进：用项目 skill **`yiui-gsd`**（canonical `.agents/skills/yiui-gsd`；Claude 入口 `.claude/skills/yiui-gsd`）。
-- 操作前先读 `.gsd/TRACKER.md`；任务 STATE 的 canonical 路径是 `.gsd/<slug>/.planning/STATE.md`，底层 GSD 命令必须显式带 `--ws <slug>`。
-- 根 `.planning/` 是稳定路由目录：`.planning/workstreams/<slug>` 指向对应 canonical planning；不要把根 `.planning` 当作某个任务的 STATE 目录。
-- 允许多个任务同时为运行中；飞书 **gsd 卡**的单字 `选` 只绑定当前 session，暂停/完成/继续只作用于所选 slug，不得隐式暂停其它任务。继续时以磁盘为准，勿重复创建冲突任务。
-
 ## UI Design Notes
 - Card Kit 里的操作按钮要优先按手机窄屏设计；高频、重复出现的选择类按钮文案必须尽量短，`model`/effort 这类选择按钮固定用单字 `选`，不要写成 `选择`、`重选` 等多字按钮。
 - 生产路径使用 `WSClient + EventDispatcher` 接收 `card.action.trigger`；需要 3 秒内立即更新 JSON 卡片时必须 return `{ card: { type: "raw", data: newCard } }`，不要 return 裸卡片 JSON 或 `{ card: newCard }`；不要在回调 ACK 前调用 `message.patch` / `feishu.updateCard()`，这会导致客户端闪烁或回滚。确需延时更新时先 ACK，再用回调 token 调 `/interactive/v1/card/update`。

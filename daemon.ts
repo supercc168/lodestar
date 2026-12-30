@@ -801,8 +801,6 @@ function cardActionLabel(kind: string): string {
     ask: '问题回答', host_ask: '宿主问题回答',
     worktree_disband: 'worktree 解散', temp_fork_select: '会话分叉',
     temp_back_select: '会话回滚', temp_resume_select: '会话恢复',
-    gsd_refresh: 'GSD 面板刷新', gsd_select: 'GSD 任务选择', gsd_continue: 'GSD 任务继续',
-    gsd_pause: 'GSD 任务暂停', gsd_complete: 'GSD 任务完成', gsd_new_prompt: 'GSD 新指令',
     agy_forward_codex: 'agy 结果转交',
     agent_identity_page: 'Agent 身份翻页',
     agent_run_cancel: '取消 Agent 委派',
@@ -1254,42 +1252,6 @@ async function handleCardAction(data: any, answer: CardActionAnswer<object> = as
         message: result.message,
         ok: result.ok,
       })), result.ok, result.message)
-    }
-    case 'gsd_refresh': {
-      const result = await session.onGsdRefresh(String(value.task_slug ?? ''), String(value.panel_gen ?? ''))
-      return result.card
-        ? actionCardResponse(result.card)
-        : { toast: { type: result.ok ? 'success' : 'error', content: result.message } }
-    }
-    case 'gsd_select': {
-      const result = await session.onGsdSelect(String(value.task_slug ?? ''), String(value.panel_gen ?? ''))
-      return result.card
-        ? actionCardResponse(result.card)
-        : { toast: { type: result.ok ? 'success' : 'error', content: result.message } }
-    }
-    case 'gsd_continue': {
-      const result = await session.onGsdContinue(String(value.task_slug ?? ''), String(value.panel_gen ?? ''))
-      return result.card
-        ? actionCardResponse(result.card)
-        : { toast: { type: result.ok ? 'success' : 'error', content: result.message } }
-    }
-    case 'gsd_pause': {
-      const result = await session.onGsdPause(String(value.task_slug ?? ''), String(value.panel_gen ?? ''))
-      return result.card
-        ? actionCardResponse(result.card)
-        : { toast: { type: result.ok ? 'success' : 'error', content: result.message } }
-    }
-    case 'gsd_complete': {
-      const result = await session.onGsdComplete(String(value.task_slug ?? ''), String(value.panel_gen ?? ''))
-      return result.card
-        ? actionCardResponse(result.card)
-        : { toast: { type: result.ok ? 'success' : 'error', content: result.message } }
-    }
-    case 'gsd_new_prompt': {
-      const result = await session.onGsdNewPrompt(String(value.task_slug ?? ''), String(value.panel_gen ?? ''))
-      return result.card
-        ? actionCardResponse(result.card)
-        : { toast: { type: result.ok ? 'success' : 'error', content: result.message } }
     }
     case 'agy_forward_codex': {
       const result = beginAgyForwardToCodex(session, String(value.result_id ?? ''), userId)

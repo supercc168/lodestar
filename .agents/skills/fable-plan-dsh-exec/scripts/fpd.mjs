@@ -10,7 +10,7 @@
  * 设计约定:
  *   - 只读 lodestar-agent CLI 的公开输出,不直连 daemon(env 解析交给 CLI)。
  *   - 身份每次任务开始时现查,不落盘缓存;STATUS.md 只记"本任务用了谁"供审计。
- *   - 无第三方依赖,与 yiui-gsd/scripts 同一 node >= 18 基线。
+ *   - 无第三方依赖,基于 node >= 18 标准库运行。
  */
 
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'

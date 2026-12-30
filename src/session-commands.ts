@@ -2,7 +2,6 @@ import type { Session } from './session'
 import * as feishu from './feishu'
 import { formatChatFeishuError } from './feishu-errors'
 import { logError } from './log'
-import { clearGsdAwaitingName, isGsdBareword, runGsdTextCommand } from './session-gsd'
 import { diagnosticIdLabel, messageOf } from './session-util'
 import type { RequesterTenant } from './requester-tenant'
 
@@ -22,27 +21,6 @@ const CONTROL_COMMAND_ALIASES = new Map<string, ControlCommand>([
  * Only the short form: an instruction or an answer to a question that begins with the
  * word "restart" has to stay an ordinary message. */
 const NAMED_RESTART = /^rs[ \t]+([^\r\n]+)$/i
-
-/**
- * True when `raw` is a reserved control bareword (or wt/agy with args) that
- * runCommand will consume. Used so awaiting_name is cancelled before the
- * control side-effects run.
- */
-function isControlCommandText(raw: string): boolean {
-  const t = raw.trim()
-  if (!t) return false
-  if (NAMED_RESTART.test(t)) return true
-  if (/^(?:wt|worktree)(?:\s+.*)?$/i.test(t)) return true
-  if (/^btw$/i.test(t)) return true
-  if (/^bye$/i.test(t)) return true
-  if (/^(?:fk|fork)$/i.test(t)) return true
-  if (/^(?:bk|back)$/i.test(t)) return true
-  if (/^agy(?:\s+[\s\S]*)?$/i.test(t)) return true
-  if (/^(?:agents|agent)$/i.test(t)) return true
-  if (t.toLowerCase() === 'task') return true
-  if (isGsdBareword(t)) return true
-  return CONTROL_COMMAND_ALIASES.has(t.toLowerCase())
-}
 
 /** `compact` holds its chat's queue until the native compaction ends, so a stop, kill,
  * restart or clear sent meanwhile would wait behind the very thing it is meant to end.
@@ -213,15 +191,8 @@ export async function runCommand(
   requester?: RequesterTenant,
   parentMessageId?: string,
 ): Promise<boolean> {
-  // Spec: explicit non-task control commands cancel awaiting_name.
-  // Daemon routes controls here before onUserMessage / maybeConsumeGsdTaskName,
-  // so clear on every consumed control (including bare `gsd` panel open).
-  if (isControlCommandText(raw)) {
-    clearGsdAwaitingName(s)
-  }
   const merge = raw.trim().match(/^合并分卷(?:[ \t]+(\d+))?$/)
   if (merge) {
-    clearGsdAwaitingName(s)
     s.startVolumeMerge(userOpenId, parentMessageId ?? '', merge[1] ? Number(merge[1]) : undefined)
     return true
   }
@@ -328,10 +299,6 @@ export async function runCommand(
   }
   if (raw.trim().match(/^(?:agents|agent)$/i)) {
     await s.showAgentIdentityPanel(userOpenId)
-    return true
-  }
-  if (isGsdBareword(raw)) {
-    await runGsdTextCommand(s, raw)
     return true
   }
   const relaySetup = raw.trim().match(/^relay-setup(?:\s+([\s\S]+))?$/i)

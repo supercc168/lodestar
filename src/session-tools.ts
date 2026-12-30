@@ -322,7 +322,7 @@ export function addTool(s: Session, source: AgentProcess, toolUseId: string, nam
 }
 
 /** 与 toolCallElement 的面板 header 同构的预览行(⏳ 状态、不带 resolvedNote)。
- * 只在主 turn 卡的工具渲染完成点调用;agy/gsd/bg 等非主 turn 卡路径不进这里。
+ * 只在主 turn 卡的工具渲染完成点调用;agy/bg 等非主 turn 卡路径不进这里。
  * 导出仅为测试锁定(上游 8de138c 中为模块私有函数,行为一致)。 */
 export function toolSummaryToPreview(turn: TurnState | null, name: string, input: any): void {
   if (!turn || turn.agentNoticePush) return

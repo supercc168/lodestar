@@ -9,8 +9,8 @@ description: 跨模型工作流——claude:fable 档做规划与方案审阅,de
 
 ## 定位与边界
 
-- fpd 是**单任务跨模型编排**,不接管 GSD 状态:任务带 TRACKER/阶段/里程碑语义、或用户话术含"创建任务/切换/继续 GSD 任务",仍走 yiui-gsd,不要用 fpd 绕过。
-- 目录隔离:fpd 只写 `.fpd/<slug>/`(已 gitignore);不写 `.gsd/`、`.planning/`。
+- fpd 是**单任务跨模型编排**。
+- 目录隔离:fpd 只写 `.fpd/<slug>/`(已 gitignore)。
 - 机制依赖:daemon 的 `/agents/*` 端点 + `lodestar-agent` CLI(身份目录、run/follow-up、单层委派三层强制)。fpd helper 只做身份解析、目录初始化、限时等待三个机械动作。
 
 ## 机制速览(为什么这样设计)

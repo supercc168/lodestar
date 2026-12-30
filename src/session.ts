@@ -100,8 +100,6 @@ import { watchdogFooterContent } from './cards/turn'
 import * as feishu from './feishu'
 import * as sessionAgy from './session-agy'
 import * as sessionHostAsk from './session-host-ask'
-import * as sessionGsd from './session-gsd'
-import type { GsdActionResult } from './session-gsd'
 import { DEFAULT_CODEX_WATCHDOG, TurnWatchdog, type WatchdogLogEvent, type WatchdogSafetySnapshot, type WatchdogSettings, type WatchdogVerdict } from './turn-watchdog'
 import { ToolFailureLoopGuard, type ToolFailureLoopVerdict } from './tool-failure-loop'
 
@@ -877,20 +875,6 @@ export class Session {
    *  null = 未配 token source,走旧路径(provider/model 自治)。 */
   selectedTokenSourceId: string | null = null
   modelPanels = new Map<string, sessionModel.ModelPanelState>()
-  /** Feishu message id of the live GSD status panel (session-memory only). */
-  gsdPanelMessageId: string | null = null
-  /** Generation stamp for GSD panel buttons; actions must match or are stale. */
-  gsdPanelGen = ''
-  /** Until-ms for “new task name” capture; 0 = off. */
-  gsdAwaitingNameUntil = 0
-  /** Session-local selected GSD workstream; task status remains disk-backed. */
-  gsdSelectedTaskSlug = ''
-  /**
-   * Session-local: this chat is currently executing GSD for `taskSlug`.
-   * Set on GSD inject / `[Lodestar GSD]` user text; cleared on pause/complete/
-   * stop, or when a non-GSD message opens its own turn. Not persisted.
-   */
-  gsdExecution: { taskSlug: string; source: 'inject' | 'message'; at: number } | null = null
   modelSettingsChange: sessionModel.ModelSettingsChange | null = null
   modelSettingsChangesClosed = false
   modelPanelRefreshEpoch = 0
@@ -3942,8 +3926,6 @@ export class Session {
     this.toolFailureLoopAction = null
     this.clearToolFailureLoop()
     this.discardQueuedHumanWork('stop')
-    // stop ends any in-session GSD execution signal (panel fine-progress gate).
-    sessionGsd.clearGsdExecution(this)
     // 同上:带 lease 的嵌套 stop(回滚事务)直进,避免与外层 lifecycle 互等。
     // stopLifecycleActive 覆盖整个执行窗口(kill/agy 等待在内):在途消息直进
     // (见字段注释 + onUserMessage 豁免),stop 自身的 discard 照常吞掉它们。
@@ -4537,8 +4519,6 @@ export class Session {
     this.stopFooterStatus(this.currentTurn)
     if (!opts.preserveCurrentTurn) {
       this.currentTurn = null
-      // Ordinary restart ends session-local GSD execution signal.
-      sessionGsd.clearGsdExecution(this)
     }
     this.pendingUserMessageCount = 0
     if (!opts.preserveQueuedHumanWork) {
@@ -5274,42 +5254,6 @@ export class Session {
 
   onAgentIdentityPage(panelId: string, page: unknown, userOpenId: string): ModelActionResult {
     return sessionAgentIdentities.onAgentIdentityPage(panelId, page, userOpenId)
-  }
-
-  showGsdPanel(): Promise<void> {
-    return sessionGsd.showGsdPanel(this)
-  }
-
-  onGsdRefresh(taskSlug: string, panelGen: string | null = null): Promise<GsdActionResult> {
-    return sessionGsd.onGsdRefresh(this, taskSlug, panelGen)
-  }
-
-  onGsdSelect(taskSlug: string, panelGen: string | null = null): Promise<GsdActionResult> {
-    return sessionGsd.onGsdSelect(this, taskSlug, panelGen)
-  }
-
-  onGsdContinue(taskSlug: string, panelGen: string | null = null): Promise<GsdActionResult> {
-    return sessionGsd.onGsdContinue(this, taskSlug, panelGen)
-  }
-
-  onGsdPause(taskSlug: string, panelGen: string | null = null): Promise<GsdActionResult> {
-    return sessionGsd.onGsdPause(this, taskSlug, panelGen)
-  }
-
-  onGsdComplete(taskSlug: string, panelGen: string | null = null): Promise<GsdActionResult> {
-    return sessionGsd.onGsdComplete(this, taskSlug, panelGen)
-  }
-
-  onGsdNewPrompt(taskSlug: string, panelGen: string | null = null): Promise<GsdActionResult> {
-    return sessionGsd.onGsdNewPrompt(this, taskSlug, panelGen)
-  }
-
-  maybeConsumeGsdTaskName(text: string): Promise<boolean> {
-    return sessionGsd.maybeConsumeGsdTaskName(this, text)
-  }
-
-  refreshGsdPanelIfPresent(): Promise<void> {
-    return sessionGsd.refreshGsdPanelIfPresent(this)
   }
 
   runCompactCommand(): Promise<void> {
@@ -6276,7 +6220,7 @@ export class Session {
    * backends without steering retain the explicit pending batch. */
   async onUserMessage(text: string, files: string[] = [], userOpenId = '', msgId = ''): Promise<void> {
     // 合并吸收(上游 onUserMessage 串行化,4185808)+ 本地并发消息语义调和:
-    // ① 消息与 restart/model-select/gsd 等生命周期事务互斥排队(上游 17230
+    // ① 消息与 restart/model-select 等生命周期事务互斥排队(上游 17230
     //    'a user message owns the lifecycle mutex before a subsequently queued
     //    restart':重启不得在消息校验/开卡窗口里杀掉进程);
     // ② 并发用户消息之间不互相排队 —— 本地收据系统让首条消息 handler await 到
@@ -6382,15 +6326,6 @@ export class Session {
     // 真人新消息优先:清空 capacity 重试的本地镜像;进程层在本次 sendUserText 内
     // 自行取消退避计时器(调度权在进程层,D-07),session 不越权取消。
     this.clearCapacityRetryState('user_message')
-    // GSD “new task” name capture must run before agent forward when armed.
-    // Only pure text (no files) is treated as a candidate name.
-    if (!files.length && this.gsdAwaitingNameUntil > Date.now()) {
-      if (await sessionGsd.maybeConsumeGsdTaskName(this, text)) return
-    }
-    // Inject templates may arm gsdExecution immediately. Do NOT clear
-    // execution on early-return paths below (agy busy / watchdog hold) —
-    // those messages never open a real superseding user turn.
-    sessionGsd.noteGsdInjectIfAny(this, text)
     if (this.startingAgy || this.runningAgy) {
       await feishu.sendText(this.chatId, '⏳ agy 任务正在执行；请等待完成，或发送 stop 打断后再继续。')
       return
@@ -6430,8 +6365,6 @@ export class Session {
       !this.pendingHumanDelivery &&
       this.pendingMidTurnMsgs.length > 0
     ) {
-      // Batch will open a new turn via drain — non-GSD text ends execution mark.
-      sessionGsd.noteGsdUserMessage(this, text, { startsOwnTurn: true })
       this.queueHumanMessage(text, wireText, userOpenId, msgId)
       await this.drainMidTurnAndOpen()
       return
@@ -6463,7 +6396,6 @@ export class Session {
         return
       }
       // Cold start opens a real turn for this text.
-      sessionGsd.noteGsdUserMessage(this, text, { startsOwnTurn: true })
       const message = { text, wireText, userOpenId, msgId }
       const batch = [...this.pendingMidTurnMsgs, message]
       this.pendingMidTurnMsgs = []
@@ -6478,7 +6410,6 @@ export class Session {
       // so writing here would leave the msg stuck until the next user msg
       // arrives. Drain happens in the `result` handler, which both wakes
       // the SDK and opens a fresh card for the new batch turn.
-      // Do not clear gsdExecution: in-flight GSD may still be active.
       this.queueHumanMessage(text, wireText, userOpenId, msgId)
       this.steerPendingInputs()
       return
@@ -6497,8 +6428,6 @@ export class Session {
     // awaiting its receipt — eager-opening over one would double-render
     // the input and make its later ACK look owner-lost (replay).
     if (!this.openingTurn && this.initCount >= 1 && !this.pendingHumanDelivery) {
-      // This message owns the next turn card — non-GSD chat ends execution mark.
-      sessionGsd.noteGsdUserMessage(this, text, { startsOwnTurn: true })
       const openingToken = this.beginTurnOpening()
       try {
         // openTurnCard 内部读 pendingTurnInputs 渲染 "📥 收到" panel,要在
@@ -6563,8 +6492,6 @@ export class Session {
       this.queueHumanMessage(text, wireText, userOpenId, msgId)
       return
     }
-    // Cold first write that wakes SDK — this text will own the turn after init.
-    sessionGsd.noteGsdUserMessage(this, text, { startsOwnTurn: true })
     this.pendingTurnInputs.push(text)
     // 上游 v0.23.x 在此加了 sendClaimedUserText 预投递；本地投递收据机
     // (beginHumanDelivery/dispatchHumanBatch)是最终形态,重复投递会把同一句送两次,
@@ -12220,12 +12147,6 @@ export class Session {
         log(formatLogDiagnostic(turn.messageId ? 'session: urgent push has no recipient'
           : 'session: urgent push skipped without card message id', noticeFields))
       }
-    }
-
-    // After a natural/successful turn close, refresh the GSD panel if one is live.
-    // Ignore errors — panel refresh must never block turn teardown.
-    if (!suffix || opts.hasFreshResult) {
-      void sessionGsd.refreshGsdPanelIfPresent(this)
     }
 
     // Release the OneSecond reactions on every queued Feishu message

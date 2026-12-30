@@ -187,17 +187,6 @@ describe('card action identity', () => {
       .not.toBe(cardActionDedupeKey(data({ kind: 'ask', tool_use_id: 't', question_idx: 0 })))
   })
 
-  test('keeps gsd panel rows distinct by task_slug and panel generation (本地 kind)', () => {
-    expect(cardActionDedupeKey(data({ kind: 'gsd_select', task_slug: 'a', panel_gen: 'g1' })))
-      .not.toBe(cardActionDedupeKey(data({ kind: 'gsd_select', task_slug: 'b', panel_gen: 'g1' })))
-    expect(cardActionDedupeKey(data({ kind: 'gsd_select', task_slug: 'a', panel_gen: 'g1' })))
-      .not.toBe(cardActionDedupeKey(data({ kind: 'gsd_select', task_slug: 'a', panel_gen: 'g2' })))
-    expect(cardActionDedupeKey(data({ kind: 'gsd_continue', task_slug: 'a', panel_gen: 'g1' })))
-      .toBe(cardActionDedupeKey(data({ kind: 'gsd_continue', task_slug: 'a', panel_gen: 'g1' })))
-    expect(cardActionDedupeKey(data({ kind: 'gsd_pause', task_slug: 'a', panel_gen: 'g1' })))
-      .not.toBe(cardActionDedupeKey(data({ kind: 'gsd_continue', task_slug: 'a', panel_gen: 'g1' })))
-  })
-
   test('admits global Agent identity pagination and collapses same-panel pages (本地语义)', () => {
     expect(validateCardActionAdmission(data({ kind: 'agent_identity_page', panel_id: 'p', page: 1 }))).toBeNull()
     // 本地保护线:agent_identity_page 按 panel_id 收敛为单一 businessKey ——
@@ -263,7 +252,7 @@ describe('card action identity', () => {
     })).toContain('message_id')
     expect(validateCardActionAdmission({
       context: { open_message_id: 'message' },
-      action: { value: { kind: 'gsd_refresh' } },
+      action: { value: { kind: 'menu' } },
     })).toContain('chat_id')
     expect(validateCardActionAdmission(data({
       kind: 'permission', request_id: 'r', decision: 'deny',
@@ -276,7 +265,6 @@ describe('card action identity', () => {
     expect(validateCardActionAdmission(data({ kind: 'token_source_enable', source_id: 's' }))).toContain('不支持的操作')
     expect(validateCardActionAdmission(data({ kind: '' }))).toContain('无效操作')
     // 本地功能 kind 通过准入
-    expect(validateCardActionAdmission(data({ kind: 'gsd_refresh', task_slug: 'a', panel_gen: 'g1' }))).toBeNull()
     expect(validateCardActionAdmission(data({ kind: 'host_ask', tool_use_id: 't', question_idx: 0 }))).toBeNull()
     expect(validateCardActionAdmission(data({ kind: 'agy_forward_codex', result_id: 'r' }))).toBeNull()
     expect(validateCardActionAdmission(data({ kind: 'agent_identity_page', panel_id: 'p', page: 1 }))).toBeNull()

@@ -16,7 +16,6 @@
 
 - `turn-watchdog.ts`：Codex 回合卡顿/沉默看门狗与自动恢复状态机，保留本地 `beginTurnInterrupt` / `settleTurnInterrupt` / `hasPreservedWatchdogRecovery` 契约。
 - `tool-failure-loop.ts`：Claude/Codex 连续相同工具失败检测器（第 2 次纠错、第 3 次熔断）。
-- `session-gsd.ts` / `gsd-*.ts` / `cards/gsd.ts`：GSD 任务仓库、TRACKER 与飞书 GSD 卡片交互。
 - `session-agy.ts` / `agy-task.ts` / `cards/agy.ts`：外部 `agy --print` 任务与仓库快照（与内置 ACP `agy` 来源并列）。
 - `session-host-ask.ts`：解析 Codex 输出中的 `[[askusr: ...]]` 主机澄清标记并维护独立问答卡。
 - `claude-models.ts` / `codex-models.ts`：旧 `[claude.models.*]` / `[codex.models.*]` 档位与路由兼容层。

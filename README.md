@@ -122,25 +122,7 @@ lodestar
 | `clear` / `cl` | 用状态卡展示杀进程并开新 thread(等价 `/clear`)|
 | `compact` / `cm` | 主动触发当前 thread 的上下文压缩,完成后状态卡收束 |
 | `model` / `md` | 展示固定档位(Claude·Fable 5 / Opus 5 / GLM / Grok · Codex·GPT-5.6 Sol),一键生效,按群持久化 |
-| `gsd` | 打开 GSD 状态卡(未完成任务/选/进度/继续/暂停/完成/新任务);选择只绑定当前会话,跟随当前 model,规划只走 yiui-gsd |
 | `agents` / `agent` | 打开只读身份目录卡(本地已配置固定档位、默认 effort、MISS 如实);人不在卡上点选开跑 |
-
-**GSD / yiui-gsd(其它设备 checkout 后)**
-
-仓库会带上项目 skill(`.agents/skills/yiui-gsd`),但全局 GSD 运行时(`~/.codex/gsd-core`、`gsd-*` skills/agents)不会随 git 走。新机器在仓库根执行:
-
-```bash
-bash install/yiui-gsd/install.sh          # macOS / Linux
-# 或
-pwsh -NoProfile -File install/yiui-gsd/install.ps1
-bash install/yiui-gsd/verify.sh           # 装完校验
-```
-
-安装器默认用 Node.js >= 18 重放并校验 Codex / Claude 子 agent 策略，不依赖 macOS 的 `pwsh`；Codex 全部使用 GPT-5.6 Sol，Claude 第一方以飞书当前主力填 fable/opus/sonnet alias、light/haiku 固定 Sonnet 5（选 Opus 不注入 Fable，选 Fable 不注入 Opus），第三方 Claude API 档四个 alias 始终锁当前模型。`pwsh` 入口仅保留给 Windows 或旧脚本调用。
-
-任务真相源是 `.gsd/TRACKER.md` 与 `.gsd/<slug>/.planning/STATE.md`。允许多个 slug 同时为运行中；根 `.planning/` 只提供稳定的 `workstreams/<slug>` 路由和共享 `PROJECT.md`，不再指向单个任务。
-
-说明与参数见 [`install/yiui-gsd/README.md`](install/yiui-gsd/README.md)。Lodestar daemon 仍需 `bun run build` + 重启;飞书侧发 `gsd` 开状态卡。
 
 **并发 worktree 群**
 
