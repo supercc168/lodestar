@@ -28,6 +28,7 @@ import {
   boundedResultBytes, cardJsonBytes, compactTaskContent, diagnosticPreview,
   TASK_ERROR_PREVIEW_BYTES, TASK_MIN_PREVIEW_BYTES, TASK_PANEL_MAX_BYTES, TASK_RESULT_PREVIEW_BYTES,
 } from './task-content'
+import { inlineCodeSpan } from '../markdown-code'
 
 export type { AgentCardTaskKind } from './task-kind'
 
@@ -485,7 +486,7 @@ function runDisplayContext(run: AgentRunSnapshot): { description: string; prompt
 }
 
 function inlineCode(value: string): string {
-  return '`' + value.replace(/`/g, '\\`') + '`'
+  return inlineCodeSpan(value)
 }
 
 function escapeMarkdown(value: string): string {

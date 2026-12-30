@@ -29,7 +29,8 @@ import { queryDshRuntime } from './dsh-runtime'
 import { DshProcess } from './dsh-process'
 import { fetchDeepseekBalance } from './token-source-deepseek'
 import { isAgentSession } from './agent-session-registry'
-import { CLAUDE_EFFORT, agentProviderLabel, isAgyReasoningEffort, isClaudeReasoningEffort, type AgyReasoningEffort, type AgentProcess, type AgentProcessEventMap, type AgentProvider, type AgentReasoningEffort, type ClaudeReasoningEffort, type ModelRefusalNotice, type ModelReroutedNotice, isDshReasoningEffort, type AgentResultEvent, type AgentTurnRetry, type CodexUserTextSettlement, type CollabAgentStates, type DshReasoningEffort, type UserTextDispatch, usageSourceForAgent } from './agent-process'
+import { CLAUDE_EFFORT, SESSION_INIT_TIMEOUT_MS, agentProviderLabel, isAgyReasoningEffort, isClaudeReasoningEffort, type AgyReasoningEffort, type AgentProcess, type AgentProcessEventMap, type AgentProvider, type AgentReasoningEffort, type ClaudeReasoningEffort, type ModelRefusalNotice, type ModelReroutedNotice, isDshReasoningEffort, type AgentResultEvent, type AgentTurnRetry, type CodexUserTextSettlement, type CollabAgentStates, type DshReasoningEffort, type UserTextDispatch, usageSourceForAgent } from './agent-process'
+import { RestartContinuationQuotaWaitError } from './daemon-session-recovery'
 import { config } from './config'
 import { createAgentProcess } from './agent-launch'
 import { createAgentCards } from './agent-cards-runtime'
@@ -418,15 +419,7 @@ const FOOTER_WRITING = 'Writing...'
 const FOOTER_WORKING = 'Working...'
 /** Raw characters fed to the sanitizer for the 40-character chat-list preview. */
 const SUMMARY_SOURCE_CHARS = 512
-/** Final transaction guard: two 30s control RPCs plus a materialization read
- * of up to 10 minutes. Leave a minute for local lifecycle work so the exact
- * method timeout can surface before this outer guard. */
-const CODEX_INIT_NOTICE_MS = 10_000
-const CODEX_INIT_TIMEOUT_MS = 12 * 60_000
-// 恢复路径 init 提示护栏原为独立常量 RESUME_INIT_NOTICE_MS(10s);上游会话
-// 恢复优化后恢复与 start 同走 waitForCodexInitialization(其 notice 计时用
-// CODEX_INIT_NOTICE_MS),常量已无引用,定点清理(TS6133)。语义不变:两侧
-// notice 仍为 10s,超时仍由 CODEX_INIT_TIMEOUT_MS 兜底。
+const SESSION_INIT_NOTICE_MS = 10_000
 /** 提前换卡，为在途写入和复杂嵌套元素留出余量。
  * Feishu 的容量按卡片结构计数；实际 300305 容量错误另触发换卡。 */
 const CARD_ELEMENT_SOFT_LIMIT = 50
@@ -3325,11 +3318,12 @@ export class Session {
     return `旧 ${this.backendLabel(proc.provider)} 进程尚未确认退出，会话已阻断: ${this.blockedProcReason ?? '未知原因'}`
   }
 
-  private async stopOwnedProc(proc: AgentProcess, timeoutMs: number): Promise<boolean> {
+  private async stopFailedInitialization(proc: AgentProcess): Promise<boolean> {
     if (this.proc !== proc) return !proc.isAlive()
     this.beginProcStop(proc)
     let error: unknown = null
-    try { await proc.kill(timeoutMs) }
+    // Claude SDK 的 close() 自身会等 2 秒。沿用 Claude 的正常退出时限，避免提前误报终止未确认。
+    try { await proc.kill(proc.provider === 'claude' ? undefined : 1_000) }
     catch (e) { error = e }
     return this.finishProcStop(proc, error)
   }
@@ -3616,76 +3610,45 @@ export class Session {
     }
     this.attachProc(proc)
     const backend = this.backendLabel()
-    // Claude can emit a synchronous startup error, so install its event
-    // waiter before sendInitialize. Codex instead returns the exact readiness
-    // Promise for initialize + thread/start; awaiting that transaction avoids
-    // a shorter Session timer killing the process before its method-specific
-    // RPC error can surface.
-    const claudeInitWait = this.selectedProvider === 'claude'
-      ? this.waitForProcEarlyFailure(proc, CLAUDE_STARTUP_GRACE_MS)
-      : null
     report?.(this.selectedProvider === 'claude'
       ? this.withModelAndAccount(`⏳ 检查 ${backend} 启动`, proc)
       : this.withModelAndAccount(`⏳ 等待 ${backend} init`, proc))
-    let initialization: Promise<void> | undefined
-    let initializeThrown: unknown = null
-    try {
-      proc.sendInitialize()
-      initialization = proc.initializationPromise?.()
-    } catch (error) {
-      initialization = undefined
-      initializeThrown = error
-    }
-    // Codex: 等 `system/init` 落地再认定 ready —— sendInitialize 只把 RPC
-    // 写进 app-server 之前 proc.sessionId 还是 null,这时候 showConsole()
-    // 看到 null 会 fallback 到磁盘上**上一次**会话的 lastSessionId,
-    // 面板就把陈年 thread_id 当成"当前会话"贴出去。
-    //
-    // Claude: SDK 的 streaming-input 模式在第一条 user message 到达前
-    // 不发 stream `init`。这里不能硬等 init,否则 `hi` 和冷启动首条消息
-    // 都会超时;只短暂等待同步/早期 error 或 exit,首条输入触发的 init
-    // 仍由 wireProc 正常处理。监听必须先于 sendInitialize 注册,否则
-    // Claude wrapper 内同步暴露的启动失败会被错过。
-    const init = initializeThrown
-      ? { state: 'error' as const, error: initializeThrown }
-      : this.selectedProvider === 'claude'
-        ? initialization ? await this.waitForClaudeInitialization(initialization, claudeInitWait!) : await claudeInitWait!
-        : await this.waitForCodexInitialization(
-            this.requireCodexInitializationPromise(initialization),
-            () => {
-              report?.(this.withModelAndAccount(`⏳ 仍在等待 ${backend} init 确认`, proc))
-            },
-          )
-    if (!this.ownsLifecycle(lease) || this.proc !== proc) {
+    const init = await this.initializeProcess(proc, () => {
+      report?.(this.withModelAndAccount(`⏳ 仍在等待 ${backend} 启动`, proc))
+    })
+    if (!this.ownsLifecycle(lease) || (this.proc !== proc && this.proc !== null)) {
       await this.discardLocalProcess(lease, proc)
       return false
     }
     if (init.state === 'error' || init.state === 'exit') {
       const detail = init.error ? messageOf(init.error) : init.state
       logError('session: init failed', detail)
-      const stopConfirmed = await this.stopOwnedProc(proc, 1000)
+      const stopConfirmed = await this.stopFailedInitialization(proc)
       const cleanup = stopConfirmed
         ? ''
         : `；进程终止未确认: ${this.blockedProcReason ?? '未知原因'}`
       const failure = `❌ ${backend} 启动失败: ${detail}${cleanup}`
       report?.(failure)
       if (announce) await feishu.sendText(this.chatId, failure)
-      if (!this.ownsLifecycle(lease)) return false
+      if (!this.ownsLifecycle(lease) || (this.proc !== null && this.proc !== proc)) return false
+      this.clearPendingSpawn(lease, proc)
       this.clearCodexProcessActivityState()
       this.status = 'stopped'
       this.opts.onLifecycleChange?.()
       return false
     }
     if (init.state === 'timeout') {
-      const timeoutMs = this.selectedProvider === 'claude' ? 30_000 : CODEX_INIT_TIMEOUT_MS
       logDiagnostic('session: init wait timeout')
-      const stopConfirmed = await this.stopOwnedProc(proc, 1000)
+      const stopConfirmed = await this.stopFailedInitialization(proc)
       const cleanup = stopConfirmed
         ? ''
         : `；进程终止未确认: ${this.blockedProcReason ?? '未知原因'}`
-      const message = `❌ ${backend} 启动超时: ${timeoutMs / 1000} 秒内初始化事务未完成${cleanup}`
+      const message = `❌ ${backend} 启动超时（${SESSION_INIT_TIMEOUT_MS / 60_000} 分钟）${cleanup}`
       report?.(message)
       if (announce) await feishu.sendText(this.chatId, message)
+      if (!this.ownsLifecycle(lease) || (this.proc !== null && this.proc !== proc)) return false
+      this.clearPendingSpawn(lease, proc)
+      this.clearCodexProcessActivityState()
       this.status = 'stopped'
       this.opts.onLifecycleChange?.()
       return false
@@ -3743,34 +3706,6 @@ export class Session {
     return true
   }
 
-  private requireCodexInitializationPromise(value: Promise<void> | undefined): Promise<void> {
-    if (!value || typeof value.then !== 'function') {
-      return Promise.reject(new Error('Codex process did not expose its initialization transaction'))
-    }
-    return Promise.resolve(value)
-  }
-
-  private waitForClaudeInitialization(initialization: Promise<void>, early: Promise<{
-    state: string; error?: unknown
-  }>): Promise<{
-    state: 'ready' | 'error' | 'exit' | 'timeout'; error?: unknown
-  }> {
-    return new Promise(resolve => {
-      const timer = setTimeout(() => resolve({ state: 'timeout' }), 30_000)
-      // An immediate error/exit event can precede the readiness Promise.
-      // The old grace period's successful expiry must never bypass auth.
-      void early.then(result => {
-        if (result.state === 'error' || result.state === 'exit') {
-          clearTimeout(timer); resolve({ state: result.state, error: result.error })
-        }
-      })
-      void initialization.then(
-        () => { clearTimeout(timer); resolve({ state: 'ready' }) },
-        error => { clearTimeout(timer); resolve({ state: 'error', error }) },
-      )
-    })
-  }
-
   private captureAuthenticatedClaudeRevision(proc: AgentProcess): void {
     if (proc.provider === 'claude' && proc.tokenSourceId === 'claude-sub' && processClaudeAccount(proc)) {
       const source = getTokenSourceForAccount('claude-sub', processClaudeAccount(proc)!)
@@ -3778,13 +3713,28 @@ export class Session {
     }
   }
 
-  private async waitForCodexInitialization(
-    initialization: Promise<void>,
-    onStillWaiting?: () => void,
-  ): Promise<{ state: 'init' | 'error' | 'timeout' | 'waiting_quota'; error?: unknown }> {
-    return await new Promise(resolve => {
+  /** 新建、恢复与分叉共用一个就绪时限。Claude 的 stream init 要到第一条输入才来，
+   * 所以等 SDK 初始化（含订阅账号校验），其他后端等原生会话打开。 */
+  private async initializeProcess(
+    proc: AgentProcess,
+    onStillWaiting: () => void,
+  ): Promise<{ state: 'init' | 'ready' | 'error' | 'exit' | 'timeout' | 'waiting_quota'; error?: unknown }> {
+    // Claude 可能在 sendInitialize 里同步报错，须先监听。短暂观察期结束不能跳过账号校验。
+    const early = proc.provider === 'claude' ? this.waitForProcEarlyFailure(proc, CLAUDE_STARTUP_GRACE_MS) : null
+    let initialization: Promise<void> | undefined
+    try {
+      proc.sendInitialize()
+      initialization = proc.initializationPromise?.()
+    } catch (error) {
+      return { state: 'error', error }
+    }
+    if (!initialization || typeof initialization.then !== 'function') {
+      if (early) return early
+      return { state: 'error', error: new Error(`${this.backendLabel(proc.provider)} 初始化未提供确认事务`) }
+    }
+    return new Promise(resolve => {
       let settled = false
-      const finish = (state: 'init' | 'error' | 'timeout' | 'waiting_quota', error?: unknown) => {
+      const finish = (state: 'init' | 'ready' | 'error' | 'exit' | 'timeout' | 'waiting_quota', error?: unknown) => {
         if (settled) return
         settled = true
         clearTimeout(noticeTimer)
@@ -3793,17 +3743,18 @@ export class Session {
       }
       const noticeTimer = setTimeout(() => {
         if (settled) return
-        try { onStillWaiting?.() }
+        try { onStillWaiting() }
         catch (error) { finish('error', error) }
-      }, CODEX_INIT_NOTICE_MS)
-      const timeoutTimer = setTimeout(() => {
-        finish('timeout', new Error(`codex init timed out after ${CODEX_INIT_TIMEOUT_MS / 1000}s`))
-      }, CODEX_INIT_TIMEOUT_MS)
+      }, SESSION_INIT_NOTICE_MS)
+      const timeoutTimer = setTimeout(() => finish('timeout'), SESSION_INIT_TIMEOUT_MS)
+      void early?.then(result => {
+        if (result.state === 'error' || result.state === 'exit') finish(result.state, result.error)
+      })
       void initialization.then(
-        () => finish('init'),
+        () => finish(early ? 'ready' : 'init'),
         error => finish('error', error),
       )
-      void this.proc?.quotaWaitPromise?.().then(() => finish('waiting_quota'), error => finish('error', error))
+      void proc.quotaWaitPromise?.().then(() => finish('waiting_quota'), error => finish('error', error))
     })
   }
 
@@ -4276,6 +4227,10 @@ export class Session {
         || this.modelSelectionNeedsProcessStop()
         || this.currentTurn || this.openingTurn || this.steeringSend
         || this.pendingUserMessageCount > 0 || this.pendingMidTurnMsgs.length > 0) {
+        if (this.daemonRestoreRequired && this.status === 'starting' && proc?.isAlive() && proc.provider === 'codex'
+          && proc.quotaWaitPromise && proc.turnRetry?.reason === 'quota') {
+          throw new RestartContinuationQuotaWaitError()
+        }
         throw new Error('原会话尚未恢复为空闲可用状态，未发送自动续接请求')
       }
       // 重启后进程里已经没有发送者：续接轮的加急通知，以及它交付大文件时的
@@ -4710,42 +4665,17 @@ export class Session {
         if (ownedReplacement) this.proc = null
         if (recovery?.replacementProc === proc) recovery.replacementProc = null
         this.clearPendingSpawn(lease, proc)
-        if (proc.isAlive()) await proc.kill(1000).catch(() => {})
+        if (proc.isAlive()) await proc.kill(proc.provider === 'claude' ? undefined : 1_000).catch(() => {})
         return ownedReplacement && this.ownsLifecycle(lease) && this.proc === null
       }
       const backend = this.backendLabel(provider)
-      const claudeInitWait = provider === 'claude'
-        ? this.waitForProcEarlyFailure(proc, CLAUDE_STARTUP_GRACE_MS)
-        : null
       report?.(provider === 'claude'
         ? this.withModelAndAccount(`⏳ 检查 ${backend} 恢复启动`, proc)
         : this.withModelAndAccount(`⏳ 等待 ${backend} init 确认`, proc))
-      let initialization: Promise<void> | undefined
-      let initializeThrown: unknown = null
-      try {
-        proc.sendInitialize()
-        initialization = proc.initializationPromise?.()
-      } catch (error) {
-        initialization = undefined
-        initializeThrown = error
-      }
-      // 合并吸收(上游 session 恢复优化,2162-2183 同位):codex/dsh 恢复路径改走
-      // waitForCodexInitialization —— 等 initialize+thread/start 事务 promise(含
-      // quotaWaitPromise 收口),与 start 路径同一求值入口。main 的事件版
-      // waitForProcResumeInit 退役:其 'exit' 快速失败面由「事务 promise reject →
-      // state 'error'」与随后的 isAlive/身份校验覆盖;上游用例通过覆写
-      // waitForCodexInitialization 模拟恢复传输失败,注册表链路才能一致收口。
-      const init = initializeThrown
-        ? { state: 'error' as const, error: initializeThrown }
-        : provider === 'claude'
-          ? initialization ? await this.waitForClaudeInitialization(initialization, claudeInitWait!) : await claudeInitWait!
-          : await this.waitForCodexInitialization(
-              this.requireCodexInitializationPromise(initialization),
-              () => {
-                logDiagnostic("session: resume init still pending after")
-                report?.(this.withModelAndAccount(`⏳ 仍在等待 ${backend} init 确认 thread=${prevThreadLabel}`, proc))
-              },
-            )
+      const init = await this.initializeProcess(proc, () => {
+        logDiagnostic('session: resume init still pending after')
+        report?.(this.withModelAndAccount(`⏳ 仍在等待 ${backend} 恢复 thread=${prevThreadLabel}`, proc))
+      })
       if (!this.ownsLifecycle(lease)) {
         await this.discardLocalProcess(lease, proc)
         return false
@@ -4765,23 +4695,24 @@ export class Session {
           .filter(Boolean)
           .join('；')
         logError('session: resume failed', detail)
-        const stopConfirmed = await this.stopOwnedProc(proc, 1000)
+        const stopConfirmed = await this.stopFailedInitialization(proc)
+        if (recovery?.replacementProc === proc) recovery.replacementProc = null
+        this.clearPendingSpawn(lease, proc)
         const cleanup = stopConfirmed
           ? ''
           : `；进程终止未确认: ${this.blockedProcReason ?? '未知原因'}`
         const finalStatus = init.state === 'timeout'
-          ? `❌ ${backend} 恢复超时${cleanup}`
+          ? `❌ ${backend} 恢复超时（${SESSION_INIT_TIMEOUT_MS / 60_000} 分钟）${cleanup}`
           : `❌ ${backend} 恢复失败: ${detail}${cleanup}`
         report?.(finalStatus)
         if (announceText) {
           await feishu.sendText(this.chatId, finalStatus)
-          if (!this.ownsLifecycle(lease) || this.proc !== proc) {
+          if (!this.ownsLifecycle(lease) || (this.proc !== null && this.proc !== proc)) {
             await this.discardLocalProcess(lease, proc)
             return false
           }
         }
-        const mayMutateSession = await cleanupFailedReplacement()
-        if (!mayMutateSession) {
+        if (!this.ownsLifecycle(lease) || (this.proc !== null && this.proc !== proc)) {
           await closeInternalStatusCard(finalStatus)
           return false
         }
@@ -6415,9 +6346,15 @@ export class Session {
       }
     }
     if (this.daemonRestoreRequired) {
-      await feishu.sendText(this.chatId, '❌ daemon 重启后的会话恢复尚未成功，这条消息未送给 Agent。请发送 rs 选择历史会话，或 hi 明确启动新会话，然后重发消息。')
-      if (resumedProc) throw new Error('daemon 会话恢复尚未成功')
-      return
+      const waiting = this.proc
+      if (this.status === 'starting' && waiting?.isAlive() && waiting.provider === 'codex' && waiting.quotaWaitPromise
+        && waiting.turnRetry?.reason === 'quota' && !resumedProc) {
+        await feishu.sendText(this.chatId, '⏳ 正在等待 Codex 额度恢复，恢复后在原会话中处理这条消息；发送 stop 可取消等待。')
+      } else {
+        await feishu.sendText(this.chatId, '❌ daemon 重启后的会话恢复尚未成功，这条消息未送给 Agent。请发送 rs 选择历史会话，或 hi 明确启动新会话，然后重发消息。')
+        if (resumedProc) throw new Error('daemon 会话恢复尚未成功')
+        return
+      }
     }
 
     // File hint **inline 在 wireText 内部**,而不是依赖 sendUserText 把

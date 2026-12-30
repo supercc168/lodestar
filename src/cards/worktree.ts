@@ -1,3 +1,4 @@
+import { inlineCodeSpan } from '../markdown-code'
 import { listCardPages, sanitizeMarkdownForCardKit } from './elements'
 import { boundedResultBytes } from './task-content'
 export interface WorktreeCardEntry {
@@ -156,5 +157,5 @@ export function worktreeNoticeCard(opts: WorktreeNoticeCardOpts): object {
 }
 
 function inlineCode(s: string): string {
-  return '`' + s.replace(/`/g, '\\`') + '`'
+  return inlineCodeSpan(s)
 }

@@ -13,7 +13,7 @@ import { agentProviderLabel, type AgentProvider } from '../agent-process'
 import { listCardPages } from './elements'
 import { diagnosticPreview } from './task-content'
 import { diagnosticIdLabel } from '../session-util'
-import { fencedCodeBlock, sliceWholeCharacters } from '../markdown-code'
+import { fencedCodeBlock, inlineCodeSpan, sliceWholeCharacters } from '../markdown-code'
 import { sessionWorkloadLabel, type SessionWorkload } from './task-kind'
 
 export interface TurnListEntry {
@@ -583,7 +583,7 @@ function fmtTime(ts: number): string {
 }
 
 function inlineCode(s: string): string {
-  return '`' + escapeHtml(s.replace(/`/g, '\\`').replace(/\n/g, ' ')) + '`'
+  return inlineCodeSpan(escapeHtml(s))
 }
 
 function compactSessionId(value: string | null): string {

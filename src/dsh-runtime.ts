@@ -266,8 +266,8 @@ export class DshRuntime extends EventEmitter {
 
   get pid(): number | undefined { return this.child.pid }
   isAlive(): boolean { return !this.exited }
-  initialize(): Promise<void> {
-    return this.initTask ??= this.request('initialize', {}, dshRequestTimeoutMs()).then(result => {
+  initialize(timeoutMs?: number): Promise<void> {
+    return this.initTask ??= this.request('initialize', {}, timeoutMs).then(result => {
       // 只校验桥接协议；运行时沿用安装器所选的最新版本。
       if (result.protocolVersion !== DSH_PROTOCOL_VERSION || typeof result.runtimeVersion !== 'string' || !result.runtimeVersion) {
         throw new Error(`DSH handshake version mismatch: ${JSON.stringify(result)}`)

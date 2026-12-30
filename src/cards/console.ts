@@ -6,6 +6,7 @@ import { agentProviderLabel } from '../agent-process'
  */
 
 import { SERVICE_LABEL, type CpuInfo, type SysInfo } from '../sysinfo'
+import type { ProcessUsage } from '../top-processes'
 import type { UsageSnapshot } from '../usage'
 import type { GlmUsageSnapshot } from '../glm-usage'
 import type { ClaudeProviderUsageSnapshot } from '../claude-provider-usage'
@@ -13,6 +14,7 @@ import type { UsageSnapshotUnified, TokenSourceModelCatalogState } from '../toke
 import type { AgentProvider, AgentUsageSource } from '../agent-process'
 import { ELEMENTS } from './elements'
 import { diagnosticPreview } from './task-content'
+import { inlineCodeSpan } from '../markdown-code'
 import { formatDuration } from './duration'
 import { codexCreditsSummary, fmtCountdown, fmtResetIn } from './usage'
 import type { AccountUsage } from '../account-usage'
@@ -404,8 +406,12 @@ export function failedServiceCount(sysinfo?: SysInfo): number {
   return sysinfo && !sysinfo.servicesError ? sysinfo.services.filter(service => service.active === 'failed').length : 0
 }
 
-/** 原生 1m/5m/15m 三个平均负载配核数才能判断轻重，不做百分比折算；核数或数值无效时 MISS。 */
+/** 原生 1m/5m/15m 三个平均负载配核数才能判断轻重，不做百分比折算；Windows 没有平均负载，写 CPU 占用。
+ * 核数或数值无效时 MISS。 */
 function loadLine(cpu: CpuInfo): string {
+  if ('percent' in cpu) {
+    return cpu.cores > 0 && Number.isFinite(cpu.percent) ? `**CPU**　${Math.round(cpu.percent)}% (${cpu.cores}核)` : '**CPU**　MISS'
+  }
   const { cores, load1, load5, load15 } = cpu
   if (!(cores > 0) || ![load1, load5, load15].every(n => Number.isFinite(n))) return '**负载**　MISS'
   return `**负载**　${load1.toFixed(2)} / ${load5.toFixed(2)} / ${load15.toFixed(2)} (${cores}核)`
@@ -428,12 +434,13 @@ export function errorDetailsElement(title: string, lines: string[]): object {
   return foldedElement(`⚠️ ${title}`, lines.join('\n\n'))
 }
 
-/** 主机区要折叠的错误：服务列表整体读不到、服务运行时长读不到时把原因（转义后）收起来；
+/** 主机区要折叠的错误：进程占用、服务列表整体、服务运行时长读不到时把原因（转义后）收起来；
  * 一次 ps 失败会落在每个运行中的服务上，同一原因只写一次。 */
 function hostErrorDetails(sysinfo?: SysInfo): string[] {
   if (!sysinfo) return []
   const uptimeErrors = [...new Set(sysinfo.services.flatMap(service => service.error ? [service.error] : []))]
   return [
+    ...sysinfo.processes.errors.map(reason => `进程占用：${escapeInlineMarkdown(reason)}`),
     ...(sysinfo.servicesError ? [`服务列表：${escapeInlineMarkdown(sysinfo.servicesError)}`] : []),
     ...uptimeErrors.map(reason => `运行时长：${escapeInlineMarkdown(reason)}`),
   ]
@@ -448,7 +455,22 @@ function diskLine(disks: SysInfo['disks']): string {
   return `**硬盘**　占用 ${Math.round(disk.percent)}% · 剩余 ${fmtBytes(disk.availBytes)}`
 }
 
-/** 主机区正文：负载、内存、硬盘各一行。服务列表读不到或没有服务时也写成一行；有服务时另放默认折叠的面板。 */
+/** 占 CPU 或内存最多的几个进程，各占一行，接在负载、内存那一行下面。程序名来自本机任意进程，放进行内代码按字面量显示。 */
+function processLines(processes: ProcessUsage[] | null, usage: (value: number) => string): string[] {
+  if (!processes) return ['　· 占用最多的进程　MISS']
+  if (!processes.length) return ['　· 各进程都空闲']
+  return processes.map(({ name, value, detail, uptimeMs }) => {
+    const hint = detail ? inlineCode(detail) : uptimeMs != null ? `已运行 ${fmtUptime(uptimeMs)}` : ''
+    return `　· ${inlineCode(name)} ${usage(value)}${hint ? ` · ${hint}` : ''}`
+  })
+}
+
+/** 不到 10% 时留一位小数：Windows 按全部核心折算，占满一个核也只有几个百分点。 */
+function fmtCpu(percent: number): string {
+  return `${percent < 9.95 ? percent.toFixed(1) : Math.round(percent)}%`
+}
+
+/** 主机区正文：负载（Windows 为 CPU 占用）、内存、硬盘各一行，前两行下面接占用最多的进程。服务列表读不到或没有服务时也写成一行；有服务时另放默认折叠的面板。 */
 export function consoleHostContent(sysinfo?: SysInfo): string {
   if (!sysinfo) {
     return [
@@ -459,13 +481,17 @@ export function consoleHostContent(sysinfo?: SysInfo): string {
     ].join('\n')
   }
 
-  const lines: string[] = [sysinfo.cpu ? loadLine(sysinfo.cpu) : '**负载**　MISS']
+  const lines: string[] = [
+    sysinfo.cpu ? loadLine(sysinfo.cpu) : '**负载**　MISS',
+    ...processLines(sysinfo.processes.cpu, fmtCpu),
+  ]
 
   if (sysinfo.mem) {
     lines.push(`**内存**　${sysinfo.mem.percent}% (${fmtBytes(sysinfo.mem.usedBytes)}/${fmtBytes(sysinfo.mem.totalBytes)})`)
   } else {
     lines.push('**内存**　MISS')
   }
+  lines.push(...processLines(sysinfo.processes.mem, fmtBytes))
   lines.push(diskLine(sysinfo.disks))
 
   if (sysinfo.servicesError) {
@@ -476,6 +502,12 @@ export function consoleHostContent(sysinfo?: SysInfo): string {
   }
 
   return lines.join('\n')
+}
+
+/** 上一次的退出状态。Windows 的系统错误是 32 位值，按惯例写十六进制（`0xC0000005`）。 */
+function exitStatusText(status: number): string {
+  if (status < 0) return `终止信号 ${-status}`
+  return `退出码 ${status > 0xffff ? `0x${status.toString(16).toUpperCase().padStart(8, '0')}` : status}`
 }
 
 /** 服务列表，一个服务一行。 */
@@ -507,7 +539,7 @@ export function consoleServicesContent(services: SysInfo['services']): string {
     // 只有什么都不写时才退回英文状态；运行时长读不到时写明 MISS。
     if (!parts.length && !s.error) parts.push(s.active)
     if (s.active !== 'active' && s.lastExitStatus !== undefined) {
-      parts.push(s.lastExitStatus < 0 ? `终止信号 ${-s.lastExitStatus}` : `退出码 ${s.lastExitStatus}`)
+      parts.push(exitStatusText(s.lastExitStatus))
     }
     // 行内只留 MISS：原因可能多行、含尖括号，转义后收进默认折叠的「主机读取失败」。
     if (s.error) parts.push('运行时长 MISS')
@@ -558,7 +590,7 @@ export function consoleProjectElement(
   }
 }
 
-/** 单聊面板的主机区：默认展开，标题只写「主机」，负载、内存、硬盘在正文里，服务列表另收进默认折叠的面板。 */
+/** 单聊面板的主机区：默认展开，标题只写「主机」，负载、内存、占用最多的进程、硬盘在正文里，服务列表另收进默认折叠的面板。 */
 export function consoleHostElement(sysinfo?: SysInfo, elementId = ELEMENTS.consoleHost): object {
   return {
     tag: 'collapsible_panel',
@@ -1198,7 +1230,7 @@ function escapeMarkdown(s: string): string {
 }
 
 function inlineCode(s: string): string {
-  return '`' + s.replace(/`/g, '\\`') + '`'
+  return inlineCodeSpan(s)
 }
 
 /** 手机加急和群列表共用的那段预览（卡片摘要，或文字消息的开头）：要说的话在前，群全名（含分支、备注）放在首行末尾的括号里，

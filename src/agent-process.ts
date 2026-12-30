@@ -26,6 +26,8 @@ import type { ConversationCheckpoint } from './conversation'
 /** 后端协议联合(上游 722e45a):codex / claude / dsh / agy。联合由本数组派生,
  *  新后端只在数组上加一项;`isAgentProvider` 是会话/面板判定 provider 的唯一守卫。 */
 export const AGENT_PROVIDERS = ['codex', 'claude', 'dsh', 'agy'] as const
+/** 主会话从发起初始化到就绪的总时限。打开历史的原生请求也要给足时间，避免提前打断长会话。 */
+export const SESSION_INIT_TIMEOUT_MS = 10 * 60_000
 export type AgentProvider = typeof AGENT_PROVIDERS[number]
 export type AgentTurnTrigger = 'user_message' | 'bg_task_resume' | 'scheduled_wakeup' | 'watchdog_resume'
 export function isAgentProvider(value: unknown): value is AgentProvider {

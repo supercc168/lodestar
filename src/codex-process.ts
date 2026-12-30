@@ -35,6 +35,7 @@ import {
 import { usageFromTokenUsagePayload } from './codex-usage'
 import {
   PERSISTENT_EFFORT,
+  SESSION_INIT_TIMEOUT_MS,
   type AgentReasoningEffort,
   type AgentTurnRetry,
   type CodexUserTextSettlement,
@@ -162,12 +163,10 @@ const CODEX_REQUEST_TIMEOUT_MS = (() => {
   const override = Number(process.env.LODESTAR_CODEX_TIMEOUT_MS)
   return Number.isFinite(override) && override > 0 ? override : 30_000
 })()
-// materialization 验证(4185808):thread/read 确认 rollout 落盘的专用短超时。
 // `thread/backgroundTerminals/list` feeds an instant hi/bl snapshot: keep each page short.
 const BACKGROUND_TERMINAL_LIST_TIMEOUT_MS = 3_000
 const BACKGROUND_TERMINAL_PAGE_SIZE = 100
 const BACKGROUND_TERMINAL_MAX_PAGES = 10
-const CODEX_MATERIALIZATION_VERIFY_TIMEOUT_MS = 10 * 60_000
 // ── 自动重试引擎(上游 2e6e1e0;fork 把容量变体并入 codexTurnRetryReason)──────
 const CODEX_TURN_RETRY_BASE_MS = 5_000
 const CODEX_TURN_RETRY_MAX_MS = 60_000
@@ -2011,10 +2010,10 @@ export class CodexProcess extends EventEmitter {
 
   /** Initialize this app-server transport exactly once, then complete the
    * JSON-RPC handshake before any catalog or thread request is sent. */
-  private async ensureInitialized(): Promise<void> {
+  private async ensureInitialized(timeoutMs = CODEX_REQUEST_TIMEOUT_MS): Promise<void> {
     if (this.startupPromise) await this.startupPromise
     if (!this.initializePromise) {
-      this.initializePromise = this.request('initialize', this.initializeParams()).then(async () => {
+      this.initializePromise = this.request('initialize', this.initializeParams(), timeoutMs).then(async () => {
         // 本地 write 返回 Error | null，上游/测试替身可能返回 boolean：两种语义都按失败判定。
         const initializedWrite = this.write({ method: 'initialized' }) as unknown
         if (initializedWrite instanceof Error || initializedWrite === false) {
@@ -2023,7 +2022,7 @@ export class CodexProcess extends EventEmitter {
         // Before any thread or catalog request can reach the relay: its provider must be
         // exactly Lodestar's definition, not merged with a same-named local one.
         const provider = this.opts.apiProvider
-        if (provider) assertCodexProviderIsolated(await this.request('config/read', { includeLayers: true, cwd: this.opts.workDir }), provider)
+        if (provider) assertCodexProviderIsolated(await this.request('config/read', { includeLayers: true, cwd: this.opts.workDir }, timeoutMs), provider)
       })
     }
     await this.initializePromise
@@ -2031,7 +2030,7 @@ export class CodexProcess extends EventEmitter {
 
   private async initializeAndStartThread(): Promise<void> {
     const launch = this.conversationLaunch()
-    await this.ensureInitialized()
+    await this.ensureInitialized(SESSION_INIT_TIMEOUT_MS)
 
     const params = this.threadParams()
     let method: 'thread/start' | 'thread/resume' | 'thread/fork'
@@ -2043,7 +2042,7 @@ export class CodexProcess extends EventEmitter {
         ...params,
         excludeTurns: true,
         persistExtendedHistory: false,
-      })
+      }, SESSION_INIT_TIMEOUT_MS)
     } else if (launch.kind === 'fork') {
       method = 'thread/fork'
       res = await this.request(method, {
@@ -2051,14 +2050,14 @@ export class CodexProcess extends EventEmitter {
         ...(launch.through ? { lastTurnId: launch.through.id } : {}),
         ...params,
         excludeTurns: true,
-      })
+      }, SESSION_INIT_TIMEOUT_MS)
     } else {
       method = 'thread/start'
       res = await this.request(method, {
         ...params,
         experimentalRawEvents: false,
         persistExtendedHistory: false,
-      })
+      }, SESSION_INIT_TIMEOUT_MS)
     }
     const thread = res?.thread
     if (typeof thread?.id !== 'string' || !thread.id) {
@@ -2158,7 +2157,7 @@ export class CodexProcess extends EventEmitter {
     const res = await this.request('thread/read', {
       threadId: sessionId,
       includeTurns: true,
-    }, CODEX_MATERIALIZATION_VERIFY_TIMEOUT_MS)
+    }, SESSION_INIT_TIMEOUT_MS)
     const thread = res?.thread
     if (
       thread?.id !== sessionId

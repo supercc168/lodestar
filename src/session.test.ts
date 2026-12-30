@@ -18490,12 +18490,12 @@ describe('Session lifecycle reliability', () => {
     resumeRefs.set(`${session.sessionName}:${provider}`, ref)
     let fail = true
     let spawnCount = 0
-    session.spawnAgent = () => { spawnCount++; return new FakeAgentProc(provider, ref.sessionId) }
-    const init = async () => fail
-      ? { state: 'error', error: new Error('resume transport failed') }
-      : { state: 'init' }
-    session.waitForCodexInitialization = init
-    session.waitForProcEarlyFailure = init
+    session.spawnAgent = () => {
+      spawnCount++
+      const proc = new FakeAgentProc(provider, ref.sessionId)
+      if (fail) proc.initializationPromise = async () => { throw new Error('resume transport failed') }
+      return proc
+    }
 
     expect(await session.restoreAfterDaemonRestart()).toBe(false)
     expect(session.shouldRevive()).toBe(true)
@@ -18527,6 +18527,67 @@ describe('Session lifecycle reliability', () => {
     expect(session.shouldRevive()).toBe(false)
   })
 
+  test('a daemon restore waiting for Codex quota says so and queues messages for the original conversation instead of reporting a failed restore', async () => {
+    const session = new Session('daemon-restore-quota', 'chat_id') as any
+    session.selectedProvider = 'codex'
+    const ref = { provider: 'codex' as const, sessionId: 'thread-quota', cwd: session.workDir }
+    session.lastSessionRef = ref
+    session.lastSessionId = ref.sessionId
+    resumeRefs.set(`${session.sessionName}:codex`, ref)
+    // 全部账号都在等额度：进程续接原会话，还没选出账号。
+    const proc = new FakeAgentProc('codex') as any
+    proc.quotaWaitPromise = () => Promise.resolve()
+    proc.turnRetry = { reason: 'quota', phase: 'waiting', attempt: 0, delayMs: 60_000, message: '暂无可用账号 · 自动等待恢复' }
+    let spawns = 0
+    session.spawnAgent = (resumeRef: any) => { spawns++; expect(resumeRef).toEqual(ref); return proc }
+    proc.initialization = new Promise<void>(() => {})
+    try {
+      expect(await session.restoreAfterDaemonRestart()).toBe(true)
+      expect(session.status).toBe('starting')
+      expect(session.daemonRestoreRequired).toBe(true)
+      await session.onUserMessage('额度恢复后接着做')
+      expect(sentTexts.join('\n')).not.toContain('恢复尚未成功')
+      expect(sentTexts.at(-1)).toContain('正在等待 Codex 额度恢复')
+      // 交给续接原会话的进程排队，不新建会话。
+      expect(spawns).toBe(1)
+      expect(proc.sentTexts).toEqual(['额度恢复后接着做'])
+      expect(session.lastSessionId).toBe(ref.sessionId)
+      // 等待以失败结束（不再处于额度等待）：仍按恢复失败处理，消息不送出。
+      proc.turnRetry = null
+      await session.onUserMessage('不得送出')
+      expect(proc.sentTexts).toHaveLength(1)
+      expect(sentTexts.at(-1)).toContain('恢复尚未成功')
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
+  test('restart continuation during the Codex quota wait sends nothing and names the wait instead of a failed restore', async () => {
+    const { RestartContinuationQuotaWaitError, restartContinuationFailureText } = await import('./daemon-session-recovery')
+    const session = new Session('daemon-continue-quota', 'chat_id') as any
+    session.selectedProvider = 'codex'
+    const ref = { provider: 'codex' as const, sessionId: 'thread-continue-quota', cwd: session.workDir }
+    session.lastSessionRef = ref
+    session.lastSessionId = ref.sessionId
+    resumeRefs.set(`${session.sessionName}:codex`, ref)
+    const proc = new FakeAgentProc('codex') as any
+    proc.quotaWaitPromise = () => Promise.resolve()
+    proc.turnRetry = { reason: 'quota', phase: 'waiting', attempt: 0, delayMs: 60_000, message: '暂无可用账号 · 自动等待恢复' }
+    session.spawnAgent = () => proc
+    proc.initialization = new Promise<void>(() => {})
+    try {
+      expect(await session.restoreAfterDaemonRestart()).toBe(true)
+      const waiting = await session.continueAfterDaemonRestart().then(() => undefined, (error: unknown) => error)
+      expect(waiting).toBeInstanceOf(RestartContinuationQuotaWaitError)
+      expect(restartContinuationFailureText(waiting))
+        .toBe('⚠️ 重启后未自动续接：所有 Codex 账号额度暂时用尽，额度恢复后在本群发一条消息即可在原会话继续。')
+      expect(proc.sentTexts).toEqual([])
+      // 等待以失败结束（不再处于额度等待）：其他原因的提示照旧。
+      proc.turnRetry = null
+      const failed = await session.continueAfterDaemonRestart().then(() => undefined, (error: unknown) => error)
+      expect(failed).not.toBeInstanceOf(RestartContinuationQuotaWaitError)
+      expect(restartContinuationFailureText(failed)).toBe('⚠️ 重启自动续接失败：原会话尚未恢复为空闲可用状态，未发送自动续接请求')
+      expect(proc.sentTexts).toEqual([])
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
   test('explicit fresh start clears a failed daemon recovery guard', async () => {
     const session = new Session('daemon-restore-fresh', 'chat_id') as any
     session.selectedProvider = 'codex'
@@ -18539,51 +18600,82 @@ describe('Session lifecycle reliability', () => {
     await session.stop('测试收尾', { announce: false })
   })
 
-  test('the outer initialization guard allows a ten-minute materialization read to finish', async () => {
-    const session = new Session('daemon-restore-slow', 'chat_id') as any
-    let now = 0
-    let nextId = 1
-    const timers = new Map<number, { due: number; callback: () => void }>()
-    const timeout = spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delay: number) => {
-      const id = nextId++
-      timers.set(id, { due: now + delay, callback })
-      return id as unknown as ReturnType<typeof setTimeout>
-    }) as typeof setTimeout)
-    const clear = spyOn(globalThis, 'clearTimeout').mockImplementation(((id: number) => { timers.delete(id) }) as typeof clearTimeout)
-    let ready!: () => void
-    const initialization = new Promise<void>(resolve => { ready = resolve })
-    let outcome: unknown = null
-    let notices = 0
-    try {
-      const waiting = session.waitForCodexInitialization(initialization, () => { notices++ })
-      void waiting.then((result: unknown) => { outcome = result })
-      for (const elapsed of [120_000, 660_000]) {
-        now = elapsed
-        for (const [id, timer] of timers) {
-          if (timer.due > now) continue
-          timers.delete(id)
-          timer.callback()
+  for (const provider of ['claude', 'codex', 'dsh', 'agy'] as const) {
+    for (const outcome of ['ready', 'timeout'] as const) {
+      test(`${provider} 恢复共用十分钟时限，截止前保持等待，${outcome}`, async () => {
+        const session = new Session(`slow-resume-${provider}`, 'chat_id') as any
+        const ref = { provider, sessionId: 'saved-session', cwd: session.workDir }
+        session.selectedProvider = provider
+        session.selectedTokenSourceId = null
+        session.lastSessionRef = ref
+        session.lastSessionId = ref.sessionId
+        const proc = new FakeAgentProc(provider)
+        proc.resumedSessionId = ref.sessionId
+        session.spawnAgent = () => proc
+        let ready!: () => void
+        proc.initialization = new Promise<void>(resolve => { ready = resolve })
+        const started = new Promise<void>(resolve => { proc.sendInitialize = resolve })
+        const statuses: string[] = []
+        const kill = spyOn(proc, 'kill')
+        let now = 0
+        let nextId = 1
+        const timers = new Map<number, { due: number; callback: () => void }>()
+        const timeout = spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delay: number) => {
+          const id = nextId++
+          timers.set(id, { due: now + delay, callback })
+          return id as unknown as ReturnType<typeof setTimeout>
+        }) as typeof setTimeout)
+        const clear = spyOn(globalThis, 'clearTimeout').mockImplementation(((id: number) => { timers.delete(id) }) as typeof clearTimeout)
+        const advanceTo = async (elapsed: number) => {
+          now = elapsed
+          for (const [id, timer] of timers) {
+            if (timer.due > now) continue
+            timers.delete(id)
+            timer.callback()
+          }
+          await Bun.sleep(0)
         }
-        await Promise.resolve()
-        expect(outcome).toBeNull()
-      }
-      ready()
-      expect(await waiting).toEqual({ state: 'init', error: undefined })
-      expect(notices).toBe(1)
-      expect(timers.size).toBe(0)
-    } finally {
-      timeout.mockRestore()
-      clear.mockRestore()
+        try {
+          const waiting = session.restart(true, { announce: false, onStatus: (status: string) => statuses.push(status) })
+          await started
+          await advanceTo(599_999)
+          expect(session.status).toBe('starting')
+          expect(kill).not.toHaveBeenCalled()
+          expect(statuses.filter(status => status.includes('仍在等待'))).toHaveLength(1)
+          if (outcome === 'ready') {
+            ready()
+            expect(await waiting).toBe(true)
+            expect(session.status).toBe('idle')
+            expect(kill).not.toHaveBeenCalled()
+          } else {
+            await advanceTo(600_000)
+            expect(await waiting).toBe(false)
+            expect(session.status).toBe('stopped')
+            expect(session.proc).toBeNull()
+            expect(session.lastSessionRef).toEqual(ref)
+            expect(statuses.at(-1)).toContain('恢复超时（10 分钟）')
+            expect(kill).toHaveBeenCalledTimes(1)
+            expect(kill).toHaveBeenCalledWith(provider === 'claude' ? undefined : 1_000)
+          }
+          expect(timers.size).toBe(0)
+        } finally {
+          timeout.mockRestore()
+          clear.mockRestore()
+          kill.mockRestore()
+          ready()
+          if (session.proc) await session.stop('测试收尾', { announce: false })
+        }
+      })
     }
-  })
+  }
 
-  test('Codex init timeout is a failed start and never reports ready', async () => {
+  test('a fresh startup timeout shows the same ten-minute limit and never reports ready', async () => {
     const session = new Session('codex-timeout', 'chat_id') as any
     const proc = new FakeAgentProc('codex', null)
     const statuses: string[] = []
     session.selectedProvider = 'codex'
     session.spawnAgent = () => proc
-    session.waitForCodexInitialization = async () => ({ state: 'timeout' })
+    session.initializeProcess = async () => ({ state: 'timeout' })
 
     const ok = await session.start({
       announce: false,
@@ -18594,8 +18686,7 @@ describe('Session lifecycle reliability', () => {
     expect(proc.killCalls).toBe(1)
     expect(session.proc).toBeNull()
     expect(session.status).toBe('stopped')
-    expect(statuses.some(status => status.includes('启动超时'))).toBe(true)
-    expect(statuses.some(status => status.includes('720 秒'))).toBe(true)
+    expect(statuses.at(-1)).toContain('启动超时（10 分钟）')
     expect(statuses.some(status => status.includes('已就绪'))).toBe(false)
   })
 

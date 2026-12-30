@@ -29,7 +29,7 @@
 | `audit-production.ts` | 发布门禁生产审计：打包 tarball 到私有临时目录实装（`--ignore-scripts`）后 `npm audit --omit=dev`，发现漏洞退出非零；不检查源码目录锁文件，不读凭据，结束清理临时目录 |
 | `check-installed-package.ts` | 在明确的 npm prefix 验收 tarball、自动安装的最新 Agent、命令链接及原生目录，使用私有临时目录，不连接飞书或模型 API |
 | `obfuscate-dist.mjs` | `bun run build` 的最后一步，原地改写 `dist/` 中 build 脚本声明的打包产物（字符串数组 + 标识符重命名，种子取包版本，同版本可复现）；`dist/` 里有其他 `.js` 或产物已混淆过时报错退出，不处理随包的 `.cjs`；不联网 |
-| `check-installed-package.ts` | 在明确的 npm prefix 验收 tarball、自动安装的最新 Agent、命令链接及原生目录，使用私有临时目录，不连接飞书或模型 API；Agent 运行目录的 `npm audit` 由外层脚本按 `agent-audit.ts` 判定，`AGENT_AUDIT_EXCEPTIONS` 只临时放行上游无修复版本的个别公告（规则见 `docs/release.md`） |
+| `check-installed-package.ts` | 在明确的 npm prefix 验收 tarball、自动安装的最新 Agent、命令链接及原生目录，使用私有临时目录，不连接飞书或模型 API。每次发布按 `agent-audit.ts` 和 `docs/release.md` 逐条复查 `AGENT_AUDIT_EXCEPTIONS`，只放行仍无可用修复的已批准公告，核对并清理不再需要的豁免 |
 | `publish-verified-package.mjs` | 发布工作流专用：核对已验收 tarball 的完整性后发布到明确指定的 npm/GitHub Packages；等待 npm 平台异步校验，同版本续发只核对完全相同的远端包，不重复上传已接收的版本 |
 
 ## Key Files（本地专有脚本）
