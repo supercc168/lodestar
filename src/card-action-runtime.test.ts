@@ -221,15 +221,24 @@ describe('card action identity', () => {
       .not.toBe(cardActionDedupeKey(data({ kind: 'agent_project_cancel', run_id: 'run_b' })))
   })
 
-  test('admits the 1:1 panel refresh exactly as its card emits it', () => {
+  test('admits the 1:1 panel buttons and rejects unbound or forwarded statistics', () => {
     const values: Array<Record<string, unknown>> = []
     JSON.stringify(p2pConsoleCard({ peers: [], chatId: 'oc_p2p' }), (_key, node) => {
       if (node && typeof node === 'object' && node.type === 'callback' && node.value) values.push(node.value)
       return node
     })
-    expect(values).toEqual([{ kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' }])
-    // Rejected at admission, the button would only toast 不支持的操作.
-    expect(validateCardActionAdmission(data(values[0]!))).toBeNull()
+    expect(values).toEqual([
+      { kind: 'p2p_token_stats', chat_id: 'oc_p2p' }, { kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' },
+    ])
+    const click = { ...data(values[0]!), context: { open_chat_id: 'oc_p2p', open_message_id: 'message' } }
+    expect(validateCardActionAdmission(click)).toBeNull()
+    expect(validateCardActionAdmission(data(values[1]!))).toBeNull()
+    expect(validateCardActionAdmission(data(values[0]!))).toContain('原单聊')
+    expect(validateCardActionAdmission(data({ kind: 'p2p_token_stats' }))).toContain('原单聊')
+    expect(cardActionDedupeKey(click)).toBe(cardActionDedupeKey({
+      ...click, context: { ...click.context, open_message_id: 'second-panel' },
+    }))
+    expect(cardActionDedupeKey(click)).not.toBe(cardActionDedupeKey(data(values[1]!)))
   })
 
   test('uses event_id and semantic keys together', () => {
@@ -586,11 +595,11 @@ describe('CardActionAdmission integration', () => {
     expect(h.admission.accept(event)).toEqual({ state: 'completed' })
   })
 
-  test('task details require a valid token and merge simultaneous clicks only for the selected row', async () => {
+  test.each(['background_detail', 'background_detail_refresh'])('%s requires a valid token and merges simultaneous clicks only for the selected row', async kind => {
     const gate = deferred<void>()
     const h = admissionHarness({ afterAck: () => gate.promise })
     const click = (eventId: string, detail_id: unknown) =>
-      actionEvent(eventId, 'chat-a', { kind: 'background_detail', detail_id })
+      actionEvent(eventId, 'chat-a', { kind, detail_id })
     for (const id of [undefined, null, 1, ['row-a'], '', ' row-a']) {
       expect(h.admission.accept(click('invalid', id))).toMatchObject({ state: 'invalid' })
     }

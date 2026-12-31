@@ -1,6 +1,6 @@
 {
   "name": "@supercc168/lodestar",
-  "version": "0.26.14",
+  "version": "0.26.16",
   "publishConfig": {
     "access": "public"
   },
@@ -37,10 +37,11 @@
     "audit:production": "bun scripts/audit-production.ts",
     "check:feishu-proxy": "node scripts/check-feishu-proxy.cjs",
     "build:daemon": "bun run check:feishu-proxy && bun build cli.ts --target=node --packages=external --minify --banner='#!/usr/bin/env node' --outfile=dist/lodestar.js",
-    "build": "bun run build:daemon && bun run build:dsh && bun run build:obfuscate",
+    "build": "bun run build:daemon && bun run build:dsh && bun run build:token-stats && bun run build:obfuscate",
     "prepublishOnly": "bun run ci",
     "postinstall": "node scripts/postinstall.cjs",
     "build:dsh": "bun build src/dsh-bridge.ts --target=node --packages=external --minify --outfile=dist/dsh-bridge.js",
+    "build:token-stats": "bun build src/token-stats/worker.ts --target=node --packages=external --minify --outfile=dist/token-stats-worker.js",
     "build:obfuscate": "node scripts/obfuscate-dist.mjs"
   },
   "bin": {
@@ -83,7 +84,7 @@
     "proxy-addr": "2.0.8",
     "qs": "6.16.1",
     "uqr": "0.1.3",
-    "ws": "8.23.1",
+    "ws": "8.23.2",
     "zod": "4.6.6"
   },
   "bundleDependencies": [
@@ -105,7 +106,7 @@
     "protobufjs": "7.6.6",
     "proxy-addr": "2.0.8",
     "qs": "6.16.1",
-    "ws": "8.23.1",
+    "ws": "8.23.2",
     "follow-redirects": "1.16.2",
     "body-parser": "2.4.0",
     "zod": "4.6.6"

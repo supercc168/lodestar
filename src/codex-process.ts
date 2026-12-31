@@ -33,6 +33,7 @@ import {
   logUnhandledAppServerEvent,
 } from './codex-compaction'
 import { usageFromTokenUsagePayload } from './codex-usage'
+import { isSubagentReadTool, subagentReadInput, subagentReadResult } from './cards/subagent-read'
 import {
   PERSISTENT_EFFORT,
   SESSION_INIT_TIMEOUT_MS,
@@ -585,6 +586,8 @@ export class CodexProcess extends EventEmitter {
   // parent's call in the same turn. Never retain the full raw event.
   private collabCalls?: Map<string, string>
   private collabFollowups?: Map<string, string>
+  /** Only ids, never paths or contents. A completion can omit the command actions. */
+  private subagentReadItems?: Set<string>
   // agentThreadId → 已 emit 的终态,防同一 agent 的多次 wait item 重复结算。
   private collabAgentSettled = new Set<string>()
   // agentThreadId → 是否见过 active(thread/status/changed)。子线程首个 idle 是
@@ -1429,7 +1432,9 @@ export class CodexProcess extends EventEmitter {
     if (!patch.model && !patch.effort) return
     settings.set(threadId, current)
     if (settings.size > 5000) settings.delete(settings.keys().next().value!)
-    if (this.collabAgentNames?.has(threadId)) {
+    // Settings can change while idle, before the next active notification.
+    // Keep them for startCollabAgent without mutating the previous run.
+    if (this.collabAgentNames?.has(threadId) && !this.collabAgentSettled.has(threadId)) {
       this.emit('bg_task_updated', { task_id: threadId, patch } satisfies BgTaskUpdatedEvent)
     }
   }
@@ -1524,6 +1529,25 @@ export class CodexProcess extends EventEmitter {
    *  字符预算刷满,挤掉真正有用的 Bash/FileChange 记录(trimSteps 保新丢旧)。 */
   private emitSubagentStep(item: any, phase: 'started' | 'completed', params: any): void {
     const threadId = typeof params?.threadId === 'string' ? params.threadId : ''
+    // Read actions can share a shell pipeline with other commands. Its
+    // aggregated output cannot be separated safely. Do not serialize it.
+    const read = subagentReadSelection(item)
+    const key = JSON.stringify([threadId, item.id])
+    const startedAsRead = phase === 'completed' && this.subagentReadItems?.delete(key)
+    if (read !== undefined || startedAsRead) {
+      if (phase === 'started') {
+        const pending = this.subagentReadItems ??= new Set()
+        pending.add(key)
+        if (pending.size > 4096) pending.delete(pending.values().next().value!)
+      }
+      const failed = item.status === 'failed' || item.status === 'declined' || item.success === false
+        || !!item.error || item.exitCode != null && item.exitCode !== 0
+      this.emit('subagent_step', {
+        thread_id: threadId, item_id: item.id, tool: 'Read', phase,
+        brief: phase === 'started' ? read ?? '' : `→ ${subagentReadResult(failed)}`,
+      })
+      return
+    }
     const mapped = phase === 'started'
       ? mapStartedItem(item, this.opts.workDir)
       : mapCompletedItem(item, this.opts.workDir, this.sessionId ?? undefined)
@@ -3232,6 +3256,18 @@ function collabPromptText(prompt: unknown): string | undefined {
   if (prompt.trimStart().startsWith('gAAAA')) return '(继承主线程历史的密文任务书)'
   return prompt
 }
+
+/** An empty selection still denotes a read, even if the input is malformed. */
+function subagentReadSelection(item: any): string | undefined {
+  if (item.type === 'commandExecution' && Array.isArray(item.commandActions)) {
+    const reads = item.commandActions.filter((action: any) => action?.type === 'read')
+    if (reads.length) return subagentReadInput({ paths: reads.map((action: any) => action.path) })
+  }
+  if ((item.type === 'dynamicToolCall' || item.type === 'mcpToolCall') && isSubagentReadTool(item.tool)) {
+    return subagentReadInput(item.arguments)
+  }
+}
+
 
 /** v2 wire 的 receiver 线程 id 列表(receiverThreadIds;内部 proto 的
  *  receiver_agents 在 v2 转换时被丢弃,agentPath/nickname 不下发)。 */

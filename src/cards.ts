@@ -194,6 +194,7 @@ export {
   backgroundLiveSummary,
   backgroundTaskPanel,
   backgroundTasksPanel,
+  backgroundTransferNote,
   backgroundTaskDetailCard,
   backgroundTaskSummary,
   backgroundTaskKind,
